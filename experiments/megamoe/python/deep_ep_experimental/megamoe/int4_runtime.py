@@ -1,0 +1,304 @@
+"""Eager integer bring-up. The process group owns transport, the buffer owns input storage.
+
+Host split lists and dynamic exchanges make this a diagnostic path outside ACLGraph.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from .int4_compute import expert_forward, quantize_rows, reduce_slots
+from .int4_weights import Int4Weights, IntWeightSpec
+from .validation import check_routing, collective_check
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+
+SHAPES = {"case3": (3840, 1280, 24), "case4": (4096, 1536, 40)}
+SMALL_BATCHES = range(1, 11)
+LARGE_BATCHES = range(448, 513)
+
+
+def check_batch(bs, capacity):
+    if type(bs) is not int or bs > capacity or (bs not in SMALL_BATCHES and bs not in LARGE_BATCHES):
+        raise ValueError(f"Expected integer BS in [1, 10] or [448, 512] within capacity {capacity}, got {bs}")
+
+
+def check_config(group, experts, capacity, topk, hidden, intermediate, spec, schedule):
+    import torch.distributed as dist
+
+    if not isinstance(group, dist.ProcessGroup) or dist.get_backend(group) != "hccl":
+        raise ValueError("int8xint4 eager execution requires an HCCL ProcessGroup")
+    if group.size() != 16 or topk != 8 or not 1 <= capacity <= LARGE_BATCHES.stop - 1:
+        raise ValueError(f"Expected EP16, TopK=8, capacity in [1, 512], got {group.size()}, {topk}, {capacity}")
+    if (hidden, intermediate, experts // 16) not in SHAPES.values():
+        raise ValueError(f"Expected case3 or case4, got H={hidden}, I={intermediate}, E={experts}")
+    if not isinstance(spec, tuple) or len(spec) != 2 or not all(isinstance(s, IntWeightSpec) for s in spec):
+        raise TypeError("quant_spec must be the prepared integer weights.spec")
+    if schedule not in ("eager", "grouped", "urma", "static"):
+        raise ValueError(f"Expected integer schedule 'eager', 'grouped', 'urma' or 'static', got {schedule!r}")
+    if schedule != "eager" and any(s.encoding != "liquid256" for s in spec):
+        raise ValueError(f"The {schedule} schedule requires two liquid256 projections")
+
+
+class EagerRuntime:
+    """Serialize submissions on the creating stream. Process group lifetime is caller-owned."""
+
+    def __init__(self, stream, schedule):
+        self.kernels = None
+        if schedule == "grouped":
+            from .int4_native import LiquidKernels
+
+            self.kernels = LiquidKernels()
+        self.stream = stream
+        self.closed = False
+
+    def ensure_alive(self):
+        if self.closed:
+            raise RuntimeError("Integer SymmBuffer has been destroyed")
+
+    def close(self):
+        if not self.closed:
+            self.stream.synchronize()
+            self.closed = True
+
+
+@dataclass(frozen=True)
+class Routes:
+    slots: Tensor
+    counts: Tensor
+
+    @classmethod
+    def build(cls, ids, world, local):
+        import torch
+
+        flat = ids.flatten().long()
+        valid = torch.where(flat >= 0)[0]
+        experts = flat[valid]
+        slots = valid[torch.argsort(experts, stable=True)]
+        counts = torch.bincount(experts, minlength=world * local).reshape(world, local)
+        return cls(slots, counts)
+
+
+@dataclass(frozen=True)
+class Exchange:
+    send: list[int]
+    receive: list[int]
+    order: Tensor
+    inverse: Tensor
+    counts: list[int]
+
+    @classmethod
+    def build(cls, outgoing, group, device):
+        import torch
+        import torch.distributed as dist
+
+        remote = torch.empty_like(outgoing, device=device, dtype=torch.int32)
+        dist.all_to_all_single(remote, outgoing.to(device=device, dtype=torch.int32), group=group)
+        incoming = remote.cpu().long()
+        local = incoming.shape[1]
+        # Received rows are source-major, then expert-major within one source.
+        experts = torch.arange(local).repeat(group.size()).repeat_interleave(incoming.flatten())
+        order = torch.argsort(experts, stable=True)
+        return cls(
+            outgoing.sum(1).tolist(),
+            incoming.sum(1).tolist(),
+            order.to(device),
+            torch.argsort(order).to(device),
+            incoming.sum(0).tolist(),
+        )
+
+    def transfer(self, data, group, *, returning=False):
+        import torch.distributed as dist
+
+        send, recv = (self.receive, self.send) if returning else (self.send, self.receive)
+        if returning:
+            data = data.index_select(0, self.inverse)
+        out = data.new_empty((sum(recv), *data.shape[1:]))
+        dist.all_to_all_single(out, data.contiguous(), recv, send, group=group)
+        return out if returning else out.index_select(0, self.order)
+
+
+def _tensor(value, name, device, dtype, shape):
+    import torch
+
+    if not isinstance(value, torch.Tensor) or value.device != device or not value.is_contiguous():
+        raise ValueError(f"{name} must be a contiguous tensor on {device}")
+    if value.dtype not in dtype or tuple(value.shape) != shape:
+        raise ValueError(f"{name} expected {dtype} {shape}, got {value.dtype} {tuple(value.shape)}")
+
+
+def _inputs(buf, bs, x):
+    import torch
+
+    capacity, hidden = buf.num_max_tokens_per_rank, buf.hidden
+    check_batch(bs, capacity)
+    device = buf._device
+    _tensor(buf.topk_idx, "topk_idx", device, (torch.int32, torch.int64), (capacity, 8))
+    _tensor(buf.topk_weights, "topk_weights", device, (torch.float32,), (capacity, 8))
+    if x is None:
+        _tensor(buf.x, "x", device, (torch.int8,), (capacity, hidden))
+        _tensor(buf.x_sf, "x_sf", device, (torch.float32,), (capacity,))
+        if (buf.x[:bs] == -128).any().item() or not (torch.isfinite(buf.x_sf[:bs]) & (buf.x_sf[:bs] > 0)).all().item():
+            raise ValueError("Expected INT8 [-127,127] with finite positive FP32 scales")
+    else:
+        _tensor(x, "x", device, (torch.bfloat16,), (bs, hidden))
+        if not torch.isfinite(x).all().item():
+            raise ValueError("x must be finite")
+    ids = buf.topk_idx[:bs].cpu()
+    check_routing(ids.tolist(), buf.topk_weights[:bs].cpu().tolist(), buf.num_experts, 8, allow_invalid=True)
+    return ids
+
+
+def preflight(buf, bs, x, *, outputs=None, capturing=False):
+    import torch
+
+    error = None
+    smooth_signature = None
+    try:
+        buf._runtime.ensure_alive()
+        if buf._session_backend != "urma" and torch.npu.current_stream(buf._device) != buf._runtime.stream:
+            raise RuntimeError("Use the integer buffer on its creating stream")
+        if capturing:
+            if bs is None:
+                raise ValueError("Prepare URMA before capture")
+            ids = None
+        else:
+            ids = _inputs(buf, bs, x)
+        if outputs is not None:
+            y, weights, stats = outputs
+            if buf._plan_bs != bs:
+                raise ValueError(f"Call prepare({bs}) before integer execution")
+            _tensor(y, "y", buf._device, (torch.bfloat16,), (bs, buf.hidden))
+            local = buf.num_experts // buf.group.size()
+            if not isinstance(weights, Int4Weights) or weights.spec != buf.quant_spec:
+                raise ValueError("Expected prepared INT4 weights matching buffer.quant_spec")
+            inputs = [buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights]
+            if x is not None:
+                inputs.append(x)
+            for layer, n, k, gate in (
+                (weights.w1, 2 * buf.intermediate_hidden, buf.hidden, True),
+                (weights.w2, buf.hidden, buf.intermediate_hidden, False),
+            ):
+                shape = (local, n // 256, k // 256)
+                _tensor(layer.tiles, "tiles", buf._device, (torch.uint8,), (*shape, 8, 16, 16, 16))
+                liquid = layer.spec.encoding == "liquid256"
+                if layer.gate_up != gate or (layer.zeros is None) != (layer.spec.zero_mode == "none"):
+                    raise ValueError("INT4 projection layout or zero mode mismatch")
+                if liquid:
+                    _tensor(layer.scales, "channel_scale", buf._device, (torch.float32,), (*shape[:2], 256))
+                    _tensor(layer.params, "step/offset", buf._device, (torch.uint8,), (*shape, 256, 2))
+                    _tensor(layer.smooth, "smooth", buf._device, (torch.float32,), (k,))
+                    if not layer.smooth_hash:
+                        raise ValueError("Expected a prepared Smooth identity")
+                else:
+                    _tensor(layer.scales, "scales", buf._device, (torch.float32,), (*shape, 256))
+                    if layer.params is not None or layer.smooth is not None:
+                        raise ValueError("Unexpected LiquidQuant metadata")
+                if layer.zeros is not None:
+                    dtype = torch.int8 if layer.spec.encoding == "signed_group" else torch.uint8
+                    _tensor(layer.zeros, "zeros", buf._device, (dtype,), (*shape, 256))
+                inputs.extend(layer.tensors())
+            smooth_signature = (weights.w1.smooth_hash, weights.w2.smooth_hash)
+            if stats is not None:
+                _tensor(stats, "stats", buf._device, (torch.int32,), (local,))
+            storage = {t.untyped_storage().data_ptr() for t in inputs}
+            for dest in (y, stats):
+                if dest is not None:
+                    address = dest.untyped_storage().data_ptr()
+                    if address in storage:
+                        raise ValueError("Integer output or stats overlap input or other output")
+                    storage.add(address)
+    except Exception as failure:
+        if capturing:
+            raise
+        error = str(failure)
+    if capturing:
+        return
+    collective_check(buf._control_group, "integer preflight", error, (bs, x is None, outputs is not None, smooth_signature))
+    return ids
+
+
+def _experts(q, sx, counts, weights):
+    import torch
+
+    result = torch.empty_like(q)
+    scales = torch.empty_like(sx)
+    start = 0
+    for expert, count in enumerate(counts):
+        end = start + count
+        # Bound temporary activations even under extreme skew.
+        for row in range(start, end, 256):
+            span = slice(row, min(row + 256, end))
+            result[span], scales[span] = expert_forward(q[span], sx[span], weights, expert)
+        start = end
+    return result, scales
+
+
+def int8_int4_mega_moe(y, weights, sym_buffer, *, x=None, cumulative_local_expert_recv_stats=None,
+                       pipeline_trace=None):
+    """EP16 forward. Optional PipelineTrace records a prepared static large batch."""
+    import torch
+    from .api import SymmBuffer
+
+    buf = sym_buffer
+    if not isinstance(buf, SymmBuffer) or buf.mma_type != "int8xint4":
+        raise TypeError("Use SymmBuffer(mma_type='int8xint4') for integer MegaMoE")
+    if pipeline_trace is not None:
+        from .int4_pipeline_trace import PipelineTrace
+
+        if not isinstance(pipeline_trace, PipelineTrace):
+            raise TypeError('pipeline_trace must be a PipelineTrace')
+    if buf._session_backend == "urma":
+        from .int4_urma import forward
+
+        with buf._lock, torch.no_grad():
+            if pipeline_trace is not None:
+                pipeline_trace.validate(buf)
+            return forward(buf, y, weights, x, cumulative_local_expert_recv_stats, trace=pipeline_trace)
+    if pipeline_trace is not None:
+        raise ValueError('Pipeline tracing requires static URMA execution')
+    if buf._stream_is_capturing():
+        raise RuntimeError("Integer eager execution requires host split lists and cannot run in ACLGraph")
+    stats = cumulative_local_expert_recv_stats
+    with buf._lock, torch.no_grad():
+        bs = buf._plan_bs
+        ids = preflight(buf, bs, x, outputs=(y, weights, stats))
+        group, device = buf.group, buf._device
+        routes = Routes.build(ids, group.size(), buf.num_experts // group.size())
+        exchange = Exchange.build(routes.counts, group, device)
+        kernels = buf._runtime.kernels
+        quantize = kernels.quantize if kernels else quantize_rows
+        q, sx = quantize(x, weights.w1.smooth) if x is not None else (buf.x[:bs], buf.x_sf[:bs])
+        tokens = (routes.slots // buf.num_topk).to(device)
+        rx_q = exchange.transfer(q.index_select(0, tokens), group)
+        rx_s = exchange.transfer(sx.index_select(0, tokens), group)
+        if kernels:
+            ret_q, ret_s = kernels.experts(rx_q, rx_s, exchange.counts, weights, small=bs in SMALL_BATCHES)
+        else:
+            ret_q, ret_s = _experts(rx_q, rx_s, exchange.counts, weights)
+        returned = exchange.transfer(ret_q, group, returning=True)
+        scales = exchange.transfer(ret_s, group, returning=True)
+
+        slots = routes.slots.to(device)
+        rows = bs * buf.num_topk
+        ordered = returned.new_zeros((rows, buf.hidden))
+        ordered_scales = scales.new_zeros(rows)
+        if slots.numel():
+            ordered.index_copy_(0, slots, returned)
+            ordered_scales.index_copy_(0, slots, scales)
+        if kernels:
+            kernels.reduce(ordered, ordered_scales, buf.topk_weights[:bs], y)
+        else:
+            output = reduce_slots(
+                ordered.view(bs, buf.num_topk, buf.hidden),
+                ordered_scales.view(bs, buf.num_topk),
+                buf.topk_weights[:bs],
+                round_bf16=weights.w2.params is not None,
+            )
+            y.copy_(output)
+        if stats is not None:
+            stats.add_(torch.tensor(exchange.counts, dtype=torch.int32, device=device))
+        buf._last_integer_backend = f"hccl_{buf.schedule}"

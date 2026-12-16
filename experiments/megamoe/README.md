@@ -5,6 +5,84 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
+## INT8×INT4 static 基线与设备流水（2026-12-16）
+
+`mma_type="int8xint4"` 的默认 `schedule="static"` 采用 DeepEP-gpt6.3 冻结基线。
+冻结清单、迁移前源码备份和动态库身份保存于
+`/data03/rrh/code/improve/DeepEP-gpt/build/migration-static-20261216T152043/`。
+此前 DeepEP-gpt 的 `urma_gate_*` 调度保留为实验候选；其历史性能结论不适用于当前 static 基线。
+INT8×INT4 保留 `MegaGate` 接口和 INT64 专家 ID；CPU 控制组使用 Gloo，设备数据通过 URMA 传输。
+
+低开销设备流水使用独立 trace 动态库，不改变关闭打点时的源头文件或编译身份。
+参考 [DeepGEMM-Ascend-public release/v0.1.0](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/release/v0.1.0)
+的设备 cycle 与逐核缓冲设计，采集 route、smooth/pack、dispatch、map、gather、FC1/FC2 GMM、epilogue、return 和 combine。
+每个 rank 的缓冲按阶段和物理核分槽，溢出或缺少阶段会令采集失败。
+
+公开接口可在 `buf.prepare(448)` 和普通前向预热后使用：
+
+```python
+trace = megamoe.PipelineTrace.create(buf, cores=28)
+megamoe.int8_int4_mega_moe(y, weights, buf, x=x, pipeline_trace=trace)
+records = trace.read(rank)  # 完成设备工作后读取；放在计时窗口外
+```
+
+trace 绑定到创建时的 buffer、设备和 batch，仅支持 static 的 BS=448..512。
+在 ACLGraph 捕获前创建，随后在公开接口传入；graph 持有 trace 缓冲。
+`detail=True` 额外观测握手中的 `PublishDone` 与 `WaitStartAtLeast`，tag 高位区分 reuse(0) 与 final(1)，低 8 位是 peer。
+详细模式独立计时验收；默认模式的 1% 结果不能替代详细模式验收。
+每次独立采集前 `trace.reset()`，每个缓冲只保留最后一次前向，清零和读取均须在计时外。
+各 rank 在同一调用位置创建并传入 trace，捕获和执行时保持原有单流与资源顺序。
+
+### 可选 epilogue 实验
+
+创建 buffer 前设置 `DEEPEP_MEGAMOE_PROJECTION_MODE=cache` 可启用连续行分配及两份 expert channel 缓存；
+`contiguous` 只改变行分配，`baseline` 为默认冻结实现。所有 rank 使用相同设置。
+该选择只影响 static 的向量 epilogue，小批量计算路径保持原有实现。
+`PipelineTrace.create` 使用 buffer 实际选择的版本，OFF/ON 的计算实现相同。
+
+双缓存已经通过合成 EP16 Golden 和随机 expert 的 codes/scale 逐位对照。
+case3 BS448 两次完整前向的 P50 下降约2.1%～2.6%，但一次 P95 上升0.71%，因此保持默认 baseline。
+不同设备状态下的收益存在波动，使用候选前按实际 fixture 重新验证 P50/P95。
+
+```bash
+# 在原有已配置的 EP16 环境中，单独比较一个候选与冻结基线。
+torchrun --standalone --nproc-per-node=16 experiments/megamoe/scripts/bench_pipeline_trace.py \
+  --epilogue-mode cache --case case3 --bs 448 --blocks 64 --output /新结果目录
+```
+
+候选比较会固定 A 为原始 baseline，不受该环境变量影响；`comparison.json` 保存所有正式样本。
+
+在已配置 SHMEM、URMA、Torch NPU 和 `PYTHONPATH` 的 EP16 环境中运行：
+
+```bash
+torchrun --standalone --nproc-per-node=16 \
+  experiments/megamoe/scripts/bench_pipeline_trace.py \
+  --trace-cores 28 --blocks 64 --collect-blocks 8 --output /新结果目录
+```
+
+ubx1 的专用入口还会检查 16 卡全部健康空闲，并在私有 mount namespace 中适配 SHMEM topology：
+
+```bash
+bash /data03/rrh/code/improve/DeepEP-gpt/analysis/migration-static-1216/run-ep16.sh \
+  golden static --control-cpu --bs 1 3 448 512 1
+bash /data03/rrh/code/improve/DeepEP-gpt/analysis/migration-static-1216/run-ep16.sh pipeline 28 64
+```
+
+`--trace-cores 1..28` 控制 GMM 与普通阶段的核采样密度；dispatch/return 的 15 个 peer owner 全部采集。
+完整前向包括打点指令及设备端写回。清零、CPU 读取、控制组通信在 Event 计时外。
+正式计时交替使用 OFF/ON/ON/OFF 和 ON/OFF/OFF/ON，每次取 16 rank 中最长的 Event 时间，保留全部样本。
+每个配对块前默认固定重放 32 次 OFF，使随后完整计时窗口在设备预热工作执行期间完成下发。
+此预热对所有块一致，未删除或替换正式样本；输出填充 NaN 与 trace 清零仍在正式计时外。
+`overhead.json` 分别报告 P50、P95 以及两种顺序的 P50 比值，只有所有比值均不超过 1.01 才返回 `passes_1pct=true`。
+编译和 CPU 测试不能替代此设备验收。
+
+输出包含各 rank 的身份、完成标志和原始样本，`pipeline.json` 保存最后 8 轮的设备 cycle，
+`trace_block_*.json` 可在 Chrome trace/Perfetto 中查看。
+各 rank 使用自己的起点，跨 rank 时钟没有校准；不能据此推断卡间绝对先后顺序。
+`kernel_scalar_envelope` 是标量观测范围；AIV produce 和 peer payload 是提交区间。
+AIC 的全 K 区间结束于原有 M_FIX 等待，FIX 完成只在下一次原有 FIX_M 等待处观测，
+这些区间均不直接等同于引擎忙时。打点没有增加 drain、同步等待或 kernel launch。
+
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |

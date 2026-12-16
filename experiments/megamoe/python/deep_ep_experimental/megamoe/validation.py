@@ -26,6 +26,18 @@ def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=Fals
             raise ValueError(f"token={token}: invalid routes require zero weight")
 
 
+def host_check_group(group, control):
+    """Host checks may use an explicitly matched Gloo group."""
+    if control is None:
+        return group
+    import torch.distributed as dist
+    if isinstance(group, StoreGroup) or dist.get_backend(control) != "gloo":
+        raise ValueError("control_group requires a Gloo group for a torch device group")
+    if dist.get_process_group_ranks(control) != dist.get_process_group_ranks(group):
+        raise ValueError("control_group must have the same ordered ranks as the device group")
+    return control
+
+
 def collective_check(group, stage, error, signature=None):
     if isinstance(group, StoreGroup):
         peers = group.all_gather((error, signature), f"check:{stage}")
