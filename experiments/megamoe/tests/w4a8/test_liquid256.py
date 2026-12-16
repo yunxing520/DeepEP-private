@@ -1,0 +1,88 @@
+"""Cross-check logical CPU weights against the physical tiles and routing contract."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from deep_ep_experimental.megamoe import IntWeightSpec, prepare_int8_int4_weights
+from deep_ep_experimental.megamoe.int4_compute import _decode_groups, expert_forward, quantize_rows, reduce_slots
+from deep_ep_experimental.megamoe.int4_reference import forward, liquid_quantize, restore
+from deep_ep_experimental.megamoe.int4_runtime import Routes, check_batch
+
+
+def test_batch_ranges_and_capacity():
+    for bs in (*range(1, 11), *range(448, 513)):
+        check_batch(bs, bs)
+        check_batch(bs, 512)
+        with pytest.raises(ValueError, match="capacity"):
+            check_batch(bs, bs - 1)
+    for invalid in (None, True, 1.0, 0, 11, 447, 513):
+        with pytest.raises(ValueError, match="BS"):
+            check_batch(invalid, 512)
+
+
+@pytest.mark.parametrize("high_first", [False, True])
+def test_liquid_forward(high_first):
+    generator = torch.Generator().manual_seed(195)
+    x = torch.randn(5, 512, generator=generator).bfloat16()
+    x[0].zero_()
+    m1 = torch.linspace(0.25, 1.5, 512)
+    m2 = torch.linspace(1.25, 0.25, 256)
+    w1 = liquid_quantize(torch.randn(2, 512, 512, generator=generator) / 32, high_first=high_first)
+    w2 = liquid_quantize(torch.randn(2, 512, 256, generator=generator) / 32)
+    order = "high_first" if high_first else "low_first"
+    weights = prepare_int8_int4_weights(
+        w1, w2, spec1=IntWeightSpec.liquid256(2, "in", nibble_order=order),
+        spec2=IntWeightSpec.liquid256(2, "down"), smooth1=m1, smooth2=m2,
+    )
+    for raw, layer in ((w1, weights.w1), (w2, weights.w2)):
+        for logical, inverse in zip(raw, layer.unpack(), strict=True):
+            assert torch.equal(logical, inverse)
+    ids = torch.tensor([[0, 1], [1, -1], [-1, -1], [1, 0], [0, 1]])
+    probs = torch.randn(5, 2, generator=generator).masked_fill(ids < 0, 0.0)
+    expected = forward(x, ids, probs, w1, w2, m1, m2, high_first=(high_first, False))
+    q, sx = quantize_rows(x, weights.w1.smooth)
+    assert sx[0] == torch.tensor(1e-12) / 127
+    slots = torch.zeros(5, 2, 512, dtype=torch.int8)
+    scales = torch.zeros(5, 2)
+    for e in (0, 1):
+        rows, cols = torch.where(ids == e)
+        slots[rows, cols], scales[rows, cols] = expert_forward(q[rows], sx[rows], weights, e)
+    actual = reduce_slots(slots, scales, probs, round_bf16=True)
+    assert torch.equal(actual, expected)
+    assert not actual[:1].any() and not actual[2].any() and actual[3:].any()
+    routes = Routes.build(ids, 1, 2)
+    assert routes.slots.tolist() == [0, 7, 8, 1, 2, 6, 9]
+    assert routes.counts.tolist() == [[3, 4]]
+
+
+def test_liquid_carry_and_smooth_checks():
+    raw = liquid_quantize(torch.zeros(1, 512, 256))
+    down = liquid_quantize(torch.zeros(1, 256, 256))
+    cfg = dict(spec1=IntWeightSpec.liquid256(0, "in"), spec2=IntWeightSpec.liquid256(0, "out"),
+               smooth1=torch.ones(256), smooth2=torch.ones(256))
+    raw[0][0, 0, 0] = 0xEF
+    raw[2][0, 0, 0] = 15
+    raw[3][0, 0, 0] = 24
+    weights = prepare_int8_int4_weights(raw, down, **cfg)
+    assert restore(raw, 0)[0, :2].tolist() == [121, 106]
+    assert _decode_groups(weights.w1, 0)[0, 0, :2].tolist() == [121, 106]
+    raw[3][0, 0, 0] = 31
+    with pytest.raises(ValueError, match="overflow"):
+        prepare_int8_int4_weights(raw, down, **cfg)
+    raw[3][0, 0, 0] = 24
+    for bad in (torch.ones(1, 256), torch.zeros(256), torch.full((256,), float("nan"))):
+        with pytest.raises(ValueError, match="Smooth"):
+            prepare_int8_int4_weights(raw, down, **{**cfg, "smooth2": bad})
+    with pytest.raises(ValueError, match="same layer"):
+        prepare_int8_int4_weights(raw, down, **{**cfg, "spec2": IntWeightSpec.liquid256(1, "out")})
+
+
+def test_integer_group_compatibility():
+    packed = torch.full((1, 512, 128), 0x78, dtype=torch.uint8)
+    scales = torch.ones(1, 512, 1)
+    weights = prepare_int8_int4_weights(
+        (packed, scales), (packed[:, :256], scales[:, :256]), spec1=IntWeightSpec(), spec2=IntWeightSpec()
+    )
+    assert _decode_groups(weights.w1, 0)[0, 0, :2].tolist() == [-8, 7]
+    assert torch.equal(weights.w1.unpack()[0], packed)
