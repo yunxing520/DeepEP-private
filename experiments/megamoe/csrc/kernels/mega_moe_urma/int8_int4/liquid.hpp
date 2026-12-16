@@ -1,0 +1,511 @@
+#pragma once
+
+#include <kernel_operator.h>
+#include <simt_api/device_functions.h>
+#include "liquid_trace.hpp"
+
+namespace liquid256 {
+using namespace AscendC;
+
+constexpr int threads = 256;
+constexpr int blocks = 56;
+
+// One thread expands two adjacent K values. Each product plus offset fits a
+// byte by the checkpoint invariant, so the low byte cannot carry into the high.
+__simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
+                                       __gm__ uint16_t* matrix, int j, int groups)
+{
+    const int tile = j / 32768;
+    const int row = (j / 16) % 256;
+    const int kPair = (j / 4096) % 8 * 16 + j % 16;
+    const int meta = (tile * 256 + row) * 2;
+    const uint32_t byte = packed[j];
+    const uint32_t codes = (byte & 15) | ((byte & 240) << 4);
+    const uint32_t value = codes * params[meta] + 257u * params[meta + 1];
+    const int outRow = tile / groups * 256 + row;
+    matrix[(outRow * groups + tile % groups) * 128 + kPair] = value ^ 0x8080u;
+}
+
+template <bool sparse>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Decode(
+    __gm__ const uint8_t* packed, __gm__ const uint8_t* params, __gm__ uint16_t* matrix,
+    __gm__ const int64_t* ends, int pairs, int groups, int experts)
+{
+    const int tid = Simt::GetBlockIdx() * threads + Simt::GetThreadIdx<0>();
+    // The group list can change on each graph replay. Empty groups consume no
+    // matrix rows, so their weight spans can be skipped without compacting IDs.
+    const int spans = sparse ? experts : 1;
+    const int span = pairs / spans;
+    for (int e = 0; e < spans; ++e) {
+        if constexpr (sparse) {
+            if (ends[e] == (e == 0 ? 0 : ends[e - 1])) continue;
+        }
+        for (int j = e * span + tid; j < (e + 1) * span; j += blocks * threads) {
+            DecodePair(packed, params, matrix, j, groups);
+        }
+    }
+}
+
+enum Stage { Input, Activation, Return };
+
+template <int stage>
+__simt_callee__ inline float ReadValue(
+    __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
+    __gm__ const float* smooth, int row, int col, int width, int expert, float rowScale)
+{
+    if constexpr (stage == Input) {
+        float x = static_cast<float>(input[row * width + col]);
+        return smooth == nullptr ? x : x * smooth[col];
+    } else if constexpr (stage == Activation) {
+        const int gate = col / 128 * 256 + col % 128;
+        const int src = row * width * 2 + gate;
+        const int scale = expert * width * 2 + gate;
+        const float g = static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(
+            static_cast<float>(dot[src]) * rowScale * channels[scale]));
+        const float u = static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(
+            static_cast<float>(dot[src + 128]) * rowScale * channels[scale + 128]));
+        const float z = Simt::Exp(-Simt::Abs(g));
+        const float sigmoid = (g >= 0.0f ? 1.0f : z) / (1.0f + z);
+        const auto act = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(g * sigmoid * u);
+        return static_cast<float>(act) * smooth[col];
+    } else {
+        const float value = static_cast<float>(dot[row * width + col]) * rowScale * channels[expert * width + col];
+        return static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(value));
+    }
+}
+
+__simt_callee__ inline float RowScale(float maximum)
+{
+    const float approx = maximum / 127.0f;
+    return Simt::Fma(Simt::Fma(-approx, 127.0f, maximum), 1.0f / 127.0f, approx);
+}
+
+__simt_callee__ inline int8_t RowCode(float value, float scale, float reciprocal)
+{
+    // Correct reciprocal lowering before RNE, including exact half-code ties.
+    const float ratio = value * reciprocal;
+    const float remainder = Simt::Fma(-ratio, scale, value);
+    const float code = Simt::Rint(Simt::Fma(remainder, reciprocal, ratio));
+    return static_cast<int8_t>(Simt::Max(-127.0f, Simt::Min(127.0f, code)));
+}
+
+template <int stage>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Quant(
+    __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
+    __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
+    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count, int width)
+{
+    constexpr int warps = threads / 32;
+    const int tid = Simt::GetThreadIdx<0>();
+    const int lane = tid % 32;
+    const int rows = stage == Input ? count : static_cast<int>(ends[count - 1]);
+    for (int row = Simt::GetBlockIdx() * warps + tid / 32; row < rows; row += blocks * warps) {
+        const int expert = stage == Input ? 0 : expertIds[row];
+        const float rowScale = stage == Input ? 1.0f : rowScales[row];
+        float maximum = 1.0e-12f;
+        for (int col = lane; col < width; col += 32) {
+            const float value = ReadValue<stage>(input, dot, channels, smooth, row, col, width, expert, rowScale);
+            maximum = Simt::Max(maximum, Simt::Abs(value));
+        }
+        const float scale = RowScale(Simt::WarpReduceMaxSync(maximum));
+        const float reciprocal = 1.0f / scale;
+        if (lane == 0) scales[row] = scale;
+        for (int col = lane; col < width; col += 32) {
+            const float value = ReadValue<stage>(input, dot, channels, smooth, row, col, width, expert, rowScale);
+            codes[row * width + col] = RowCode(value, scale, reciprocal);
+        }
+    }
+}
+
+#ifdef DEEPEP_LIQUID_STATIC
+// Eight warps jointly quantize a row. Keep the rounded activation in registers
+// until the per-token maximum is known. Every warp runs both barriers.
+template <int stage, int width>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
+    __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
+    __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
+    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count,
+    __ubuf__ float* partial, __gm__ const int32_t* destinations)
+{
+    static_assert(width % threads == 0);
+    constexpr int columns = width / threads;
+    const int tid = Simt::GetThreadIdx<0>();
+    const int lane = tid % 32;
+    const int rows = stage == Input ? count : static_cast<int>(ends[count - 1]);
+    for (int row = Simt::GetBlockIdx(); row < rows; row += blocks) {
+        const int expert = stage == Input ? 0 : expertIds[row];
+        const float rowScale = stage == Input ? 1.0f : rowScales[row];
+        const int target = destinations == nullptr ? row : destinations[row];
+        float values[columns];
+        float maximum = 1.0e-12f;
+#pragma unroll
+        for (int i = 0; i < columns; ++i) {
+            values[i] = ReadValue<stage>(input, dot, channels, smooth, row, i * threads + tid,
+                                         width, expert, rowScale);
+            maximum = Simt::Max(maximum, Simt::Abs(values[i]));
+        }
+        maximum = Simt::WarpReduceMaxSync(maximum);
+        if (lane == 0) partial[tid / 32] = maximum;
+        Simt::ThreadBarrier();
+        maximum = Simt::WarpReduceMaxSync(partial[lane % (threads / 32)]);
+        Simt::ThreadBarrier();
+        const float scale = RowScale(maximum);
+        const float reciprocal = 1.0f / scale;
+        if (tid == 0) scales[target] = scale;
+#pragma unroll
+        for (int i = 0; i < columns; ++i) {
+            codes[target * width + i * threads + tid] = RowCode(values[i], scale, reciprocal);
+        }
+    }
+}
+
+// Match the host stub's BF16 pointer type so Bisheng resolves the device symbol.
+// QuantRow still takes a read-only input.
+template <int stage, int width>
+__global__ __aicore__ void LiquidQuantRow(
+    __gm__ bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
+    __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
+    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count,
+    __gm__ const int32_t* destinations LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    LIQUID_TRACE_SCOPE(stage == Input ? TraceStage::InputQuant :
+                       (stage == Activation ? TraceStage::ActivationQuant : TraceStage::ReturnQuant), GetBlockIdx());
+    auto* partial = reinterpret_cast<__ubuf__ float*>(0);
+    Simt::VF_CALL<QuantRow<stage, width>>(Simt::Dim3{threads}, input, dot, channels, rowScales, expertIds,
+                                         ends, smooth, codes, scales, count, partial, destinations);
+#endif
+}
+
+extern "C" void liquid_static_quant(void* stream, bfloat16_t* x, float* smooth,
+                                    int8_t* q, float* s, int rows, int width LIQUID_TRACE_HOST_PARAM)
+{
+    if (width == 3840) {
+        LiquidQuantRow<Input, 3840><<<blocks, nullptr, stream>>>(
+            x, nullptr, nullptr, nullptr, nullptr, nullptr, smooth, q, s, rows, nullptr LIQUID_TRACE_ARG);
+    } else {
+        LiquidQuantRow<Input, 4096><<<blocks, nullptr, stream>>>(
+            x, nullptr, nullptr, nullptr, nullptr, nullptr, smooth, q, s, rows, nullptr LIQUID_TRACE_ARG);
+    }
+}
+
+namespace row_quant {
+#ifdef __DAV_C310_VEC__
+using namespace AscendC::Reg;
+constexpr CastTrait toFloat = {RegLayout::UNKNOWN, SatMode::NO_SAT, MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+constexpr CastTrait toBf16 = {RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+constexpr CastTrait fromBf16 = {RegLayout::ZERO, SatMode::UNKNOWN, MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+constexpr CastTrait toInteger = {RegLayout::UNKNOWN, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+
+__simd_callee__ inline void RoundBF16(RegTensor<float>& v, MaskReg& mask)
+{
+    RegTensor<bfloat16_t> rounded;
+    Cast<bfloat16_t, float, toBf16>(rounded, v, mask);
+    Cast<float, bfloat16_t, fromBf16>(v, rounded, mask);
+}
+
+__simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* dots,
+                                   __ubuf__ float* channels, float scale, MaskReg& mask)
+{
+    RegTensor<int32_t> dot;
+    RegTensor<float> channel;
+    LoadAlign(dot, dots);
+    LoadAlign(channel, channels);
+    Cast<float, int32_t, toFloat>(result, dot, mask);
+    Muls(result, result, scale, mask);
+    Mul(result, result, channel, mask);
+    RoundBF16(result, mask);
+}
+
+// Use a whole row's maximum. Preserve both compensated divisions in RowCode
+// and RowScale so that values at half-integer boundaries round identically.
+__simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
+                                  RegTensor<float>& maximum, MaskReg& mask, uint16_t vectors)
+{
+    RegTensor<float> divisor, inverse127, scale, negative, reciprocal, one;
+    Duplicate(divisor, 127.0f);
+    Duplicate(inverse127, 1.0f / 127.0f);
+    Duplicate(one, 1.0f);
+    ReduceMax(maximum, maximum, mask);
+    Duplicate(maximum, maximum, mask);
+    Div(scale, maximum, divisor, mask);
+    Muls(negative, scale, -1.0f, mask);
+    MulAddDst(maximum, negative, divisor, mask);
+    MulAddDst(scale, maximum, inverse127, mask);
+    Div(reciprocal, one, scale, mask);
+    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    for (uint16_t i = 0; i < vectors; ++i) {
+        RegTensor<float> v, ratio, negRatio;
+        RegTensor<int32_t> code;
+        LoadAlign(v, values + i * 64);
+        Mul(ratio, v, reciprocal, mask);
+        Muls(negRatio, ratio, -1.0f, mask);
+        MulAddDst(v, negRatio, scale, mask);
+        MulAddDst(ratio, v, reciprocal, mask);
+        Maxs(ratio, ratio, -127.0f, mask);
+        Mins(ratio, ratio, 127.0f, mask);
+        Cast<int32_t, float, toInteger>(code, ratio, mask);
+        // Each clamped int32 lane already has the wanted signed byte at offset zero.
+        StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(codes + i * 64, reinterpret_cast<RegTensor<int8_t>&>(code), mask);
+    }
+}
+
+template <int stage>
+__simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* channels, __ubuf__ float* smooth,
+                                   __ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
+                                   float rowScale, uint16_t vectors)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> maximum, one;
+    Duplicate(maximum, 1.0e-12f);
+    Duplicate(one, 1.0f);
+    for (uint16_t i = 0; i < vectors; ++i) {
+        RegTensor<float> v, magnitude;
+        if constexpr (stage == Activation) {
+            // W1 stores [gate128, up128] pairs. One vector holds 64 FP32 lanes.
+            const uint32_t gate = (i / 2) * 256 + (i % 2) * 64;
+            RegTensor<float> up, z, denom, numerator, sigmoid, multiplier;
+            MaskReg positive;
+            Project(v, dots + gate, channels + gate, rowScale, mask);
+            Project(up, dots + gate + 128, channels + gate + 128, rowScale, mask);
+            LoadAlign(multiplier, smooth + i * 64);
+            Compares<float, CMPMODE::GE>(positive, v, 0.0f, mask);
+            Abs(z, v, mask);
+            Muls(z, z, -1.0f, mask);
+            Exp(z, z, mask);
+            Adds(denom, z, 1.0f, mask);
+            Select(numerator, one, z, positive);
+            Div(sigmoid, numerator, denom, mask);
+            Mul(v, v, sigmoid, mask);
+            Mul(v, v, up, mask);
+            RoundBF16(v, mask);
+            Mul(v, v, multiplier, mask);
+        } else {
+            Project(v, dots + i * 64, channels + i * 64, rowScale, mask);
+        }
+        StoreAlign(values + i * 64, v, mask);
+        Abs(magnitude, v, mask);
+        Max(maximum, maximum, magnitude, mask);
+    }
+    Encode(values, codes, scales, maximum, mask, vectors);
+}
+#endif
+
+__aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 2>& inputs,
+                               const GlobalTensor<int32_t>& gDot, int row, int inputWidth)
+{
+    auto data = inputs.AllocTensor<int32_t>();
+    DataCopy(data, gDot[row * inputWidth], inputWidth);
+    inputs.EnQue(data);
+}
+
+// Split the expert-major rows into contiguous stripes. Keep the channel
+// multipliers live across a run while prefetching individual INT32 rows.
+#ifdef __DAV_C310_VEC__
+template <int stage>
+__aicore__ inline void ProjectRows(
+    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
+    __gm__ int32_t* destinations, int begin, int end, int width)
+{
+    const int rows = end - begin;
+    const int first = begin + rows * GetBlockIdx() / GetBlockNum();
+    const int limit = begin + rows * (GetBlockIdx() + 1) / GetBlockNum();
+    if (first == limit) return;
+    const int inputWidth = stage == Activation ? width * 2 : width;
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> inputs;
+    TQue<QuePosition::VECIN, 1> coefficients;
+    TQue<QuePosition::VECOUT, 2> outputs;
+    TBuf<TPosition::VECCALC> scratch;
+    pipe.InitBuffer(inputs, 2, inputWidth * sizeof(int32_t));
+    pipe.InitBuffer(coefficients, 1, inputWidth * sizeof(float));
+    pipe.InitBuffer(outputs, 2, width + 32);
+    pipe.InitBuffer(scratch, (stage == Activation ? 2 : 1) * width * 4);
+    auto values = scratch.Get<float>();
+    GlobalTensor<int32_t> gDot;
+    GlobalTensor<float> gChannels, gScales, gSmooth;
+    GlobalTensor<int8_t> gCodes;
+    gDot.SetGlobalBuffer(dot);
+    gChannels.SetGlobalBuffer(channels);
+    gCodes.SetGlobalBuffer(codes);
+    gScales.SetGlobalBuffer(scales);
+    if constexpr (stage == Activation) {
+        gSmooth.SetGlobalBuffer(smooth);
+        DataCopy(values[width], gSmooth, width);
+    }
+    LoadDots(inputs, gDot, first, inputWidth);
+    LocalTensor<float> channel;
+    int previous = -1;
+    for (int row = first; row < limit; ++row) {
+        const int expert = expertIds[row];
+        if (expert != previous) {
+            if (row != first) coefficients.FreeTensor(channel);
+            auto next = coefficients.AllocTensor<float>();
+            DataCopy(next, gChannels[expert * inputWidth], inputWidth);
+            coefficients.EnQue(next);
+            channel = coefficients.DeQue<float>();
+            previous = expert;
+        }
+        if (row + 1 < limit) LoadDots(inputs, gDot, row + 1, inputWidth);
+        const float rowScale = rowScales[row];
+        const int target = destinations == nullptr ? row : destinations[row];
+        auto data = inputs.DeQue<int32_t>();
+        auto out = outputs.AllocTensor<int8_t>();
+        auto* dots = reinterpret_cast<__ubuf__ int32_t*>(data.GetPhyAddr());
+        auto* temp = reinterpret_cast<__ubuf__ float*>(values.GetPhyAddr());
+        auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
+        ProjectRow<stage>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
+                          q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
+        inputs.FreeTensor(data);
+        outputs.EnQue(out);
+        auto ready = outputs.DeQue<int8_t>();
+        DataCopy(gCodes[target * width], ready, width);
+        DataCopyPad(gScales[target], ready[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+        outputs.FreeTensor(ready);
+    }
+    coefficients.FreeTensor(channel);
+}
+#endif
+
+template <int stage>
+__global__ __aicore__ void LiquidProjection(
+    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+    __gm__ int64_t* ends, __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
+    __gm__ int32_t* destinations, int count, int width LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    LIQUID_TRACE_SCOPE(stage == Activation ? TraceStage::ActivationQuant : TraceStage::ReturnQuant, GetBlockIdx());
+    ProjectRows<stage>(dot, channels, rowScales, expertIds, smooth, codes, scales,
+                       destinations, 0, ends[count - 1], width);
+#endif
+}
+}  // namespace row_quant
+
+extern "C" void liquid_static_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
+    int32_t* expertIds, int64_t* ends, float* smooth, int8_t* q, float* s, int32_t* destinations,
+    int local, int width, int largeBatch LIQUID_TRACE_HOST_PARAM)
+{
+    if (largeBatch && smooth != nullptr) {
+        row_quant::LiquidProjection<Activation><<<blocks, nullptr, stream>>>(
+            dot, channels, rowScales, expertIds, ends, smooth, q, s, destinations, local, width LIQUID_TRACE_ARG);
+    } else if (width == 1280) {
+        LiquidQuantRow<Activation, 1280><<<blocks, nullptr, stream>>>(
+            nullptr, dot, channels, rowScales, expertIds, ends, smooth, q, s, local, nullptr LIQUID_TRACE_ARG);
+    } else if (width == 1536) {
+        LiquidQuantRow<Activation, 1536><<<blocks, nullptr, stream>>>(
+            nullptr, dot, channels, rowScales, expertIds, ends, smooth, q, s, local, nullptr LIQUID_TRACE_ARG);
+    } else if (largeBatch) {
+        row_quant::LiquidProjection<Return><<<blocks, nullptr, stream>>>(
+            dot, channels, rowScales, expertIds, ends, nullptr, q, s, destinations, local, width LIQUID_TRACE_ARG);
+    } else if (width == 3840) {
+        LiquidQuantRow<Return, 3840><<<blocks, nullptr, stream>>>(
+            nullptr, dot, channels, rowScales, expertIds, ends, nullptr, q, s, local, destinations LIQUID_TRACE_ARG);
+    } else {
+        LiquidQuantRow<Return, 4096><<<blocks, nullptr, stream>>>(
+            nullptr, dot, channels, rowScales, expertIds, ends, nullptr, q, s, local, destinations LIQUID_TRACE_ARG);
+    }
+}
+#endif
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Reduce(
+    __gm__ const int8_t* codes, __gm__ const float* scales, __gm__ const float* weights,
+    __gm__ bfloat16_t* output, int rows, int width)
+{
+    // Stripe short batches across columns while preserving the TopK sum order.
+    for (int index = Simt::GetBlockIdx() * threads + Simt::GetThreadIdx<0>();
+         index < rows * width; index += blocks * threads) {
+        const int row = index / width;
+        const int col = index % width;
+        float sum = 0.0f;
+        for (int slot = row * 8; slot < (row + 1) * 8; ++slot) {
+            const float value = static_cast<float>(codes[slot * width + col]) * scales[slot];
+            const auto received = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(value);
+            volatile float weighted = static_cast<float>(received) * weights[slot];
+            sum += weighted;
+        }
+        output[index] = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(sum);
+    }
+}
+
+extern "C" __global__ __aicore__ void DecodeKernel(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
+                                        __gm__ uint16_t* matrix, __gm__ const int64_t* ends,
+                                        int pairs, int groups, int experts)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    if (ends != nullptr) {
+        Simt::VF_CALL<Decode<true>>(Simt::Dim3{threads}, packed, params, matrix, ends, pairs, groups, experts);
+    } else {
+        Simt::VF_CALL<Decode<false>>(Simt::Dim3{threads}, packed, params, matrix, ends, pairs, groups, experts);
+    }
+#endif
+}
+
+extern "C" __global__ __aicore__ void QuantKernel(__gm__ const bfloat16_t* x, __gm__ const float* smooth,
+                                       __gm__ int8_t* q, __gm__ float* s, int rows, int width)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    __gm__ const int32_t* unusedInt = nullptr;
+    __gm__ const int64_t* unusedLong = nullptr;
+    __gm__ const float* unusedFloat = nullptr;
+    Simt::VF_CALL<Quant<Input>>(Simt::Dim3{threads}, x, unusedInt, unusedFloat, unusedFloat, unusedInt,
+                                unusedLong, smooth, q, s, rows, width);
+#endif
+}
+
+extern "C" __global__ __aicore__ void LiquidEpilogue(
+    __gm__ const int32_t* dot, __gm__ const float* channels, __gm__ const float* rowScales,
+    __gm__ const int32_t* expertIds, __gm__ const int64_t* ends, __gm__ const float* smooth,
+    __gm__ int8_t* q, __gm__ float* s, int local, int width, int activation)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    __gm__ const bfloat16_t* unused = nullptr;
+    if (activation) {
+        Simt::VF_CALL<Quant<Activation>>(Simt::Dim3{threads}, unused, dot, channels, rowScales, expertIds,
+                                         ends, smooth, q, s, local, width);
+    } else {
+        Simt::VF_CALL<Quant<Return>>(Simt::Dim3{threads}, unused, dot, channels, rowScales, expertIds,
+                                     ends, smooth, q, s, local, width);
+    }
+#endif
+}
+
+extern "C" __global__ __aicore__ void ReduceKernel(__gm__ const int8_t* q, __gm__ const float* s,
+                                        __gm__ const float* weights, __gm__ bfloat16_t* y, int rows, int width)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    Simt::VF_CALL<Reduce>(Simt::Dim3{threads}, q, s, weights, y, rows, width);
+#endif
+}
+}  // namespace liquid256
+
+extern "C" void liquid_decode(void* stream, uint8_t* packed, uint8_t* params, uint16_t* matrix,
+                              int64_t* ends, int pairs, int groups, int experts)
+{
+    liquid256::DecodeKernel<<<liquid256::blocks, nullptr, stream>>>(packed, params, matrix, ends, pairs, groups, experts);
+}
+
+extern "C" void liquid_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows, int width)
+{
+    liquid256::QuantKernel<<<liquid256::blocks, nullptr, stream>>>(x, smooth, q, s, rows, width);
+}
+
+extern "C" void liquid_reduce(void* stream, int8_t* q, float* s, float* weights, bfloat16_t* y, int rows, int width)
+{
+    liquid256::ReduceKernel<<<liquid256::blocks, nullptr, stream>>>(q, s, weights, y, rows, width);
+}
+
+extern "C" void liquid_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
+                                 int32_t* expertIds, int64_t* ends, float* smooth, int8_t* q,
+                                 float* s, int local, int width, int activation)
+{
+    liquid256::LiquidEpilogue<<<liquid256::blocks, nullptr, stream>>>(
+        dot, channels, rowScales, expertIds, ends, smooth, q, s, local, width, activation);
+}

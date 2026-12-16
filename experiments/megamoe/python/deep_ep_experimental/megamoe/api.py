@@ -123,6 +123,8 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        quant_spec=None,
+        schedule: str | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -131,6 +133,7 @@ class SymmBuffer:
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
+        integer_mode = mma_type == "int8xint4"
         session_backend = "mte"
         mte_capable = True
         urma_capable = False
@@ -146,9 +149,20 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if bf16:
+            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16", "int8xint4"}:
+                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8, bf16xbf16 or int8xint4 is supported")
+            if not integer_mode and (quant_spec is not None or schedule is not None):
+                raise ValueError("quant_spec and schedule require int8xint4")
+            if integer_mode:
+                from .int4_runtime import check_config
+
+                schedule = "eager" if schedule is None else schedule
+                check_config(
+                    group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, quant_spec, schedule
+                )
+                session_backend = "urma" if schedule in ("urma", "static") else f"hccl_{schedule}"
+                mte_capable = False
+            elif bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
             else:
@@ -252,12 +266,18 @@ class SymmBuffer:
             session_backend,
             urma_clos,
         )
+        if integer_mode and error is None:
+            config += (schedule, tuple(vars(spec) for spec in quant_spec))
         collective_check(group, "configuration", error, config)
-        ext = _extension()
+        ext = None if integer_mode else _extension()
         mte_symm_bytes = 0
         urma_symm_bytes = 0
         mte_max_tokens = num_max_tokens_per_rank
-        if bf16:
+        if integer_mode:
+            self.quant_spec = quant_spec
+            self.schedule = schedule
+            self._last_integer_backend = ""
+        elif bf16:
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             capacity = int(
@@ -366,6 +386,27 @@ class SymmBuffer:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
+        if integer_mode:
+            from .int4_runtime import EagerRuntime
+
+            error = None
+            try:
+                if session_backend == "urma":
+                    from .int4_urma import UrmaKernels, symmetric_bytes
+
+                    kernels = UrmaKernels(fused=schedule == "static")
+                    capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts)
+                else:
+                    runtime = EagerRuntime(npu_api().current_stream(self._device), schedule)
+            except Exception as failure:
+                error = str(failure)
+            collective_check(group, "integer kernel preparation", error)
+            if session_backend == "urma":
+                runtime = _MegaRuntime(group, capacity, timeout, backend="urma", debug_collectives=debug_collectives)
+                runtime.kernels = kernels
+                runtime.trace_kernels = None
+            self._runtime = runtime
+            return
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
@@ -381,18 +422,18 @@ class SymmBuffer:
             self._runtime.ensure_alive()
         if self.x is not None:
             return self
-        self.x = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden),
-            dtype=torch.bfloat16 if self.mma_type == "bf16xbf16" else torch.float8_e4m3fn,
-            device=self._device,
-        )
-        self.x_sf = (
-            None
-            if self.mma_type == "bf16xbf16"
-            else torch.empty(
+        shape = (self.num_max_tokens_per_rank, self.hidden)
+        if self.mma_type == "int8xint4":
+            self.x = torch.empty(shape, dtype=torch.int8, device=self._device)
+            self.x_sf = torch.empty((self.num_max_tokens_per_rank,), dtype=torch.float32, device=self._device)
+        elif self.mma_type == "bf16xbf16":
+            self.x = torch.empty(shape, dtype=torch.bfloat16, device=self._device)
+            self.x_sf = None
+        else:
+            self.x = torch.empty(shape, dtype=torch.float8_e4m3fn, device=self._device)
+            self.x_sf = torch.empty(
                 (self.num_max_tokens_per_rank, self.hidden // 32), dtype=torch.float8_e8m0fnu, device=self._device
             )
-        )
         self.topk_idx = torch.empty(
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
         )
@@ -552,10 +593,31 @@ class SymmBuffer:
         with self._lock:
             try:
                 self._runtime.ensure_alive()
-                integer("BS", bs, 1, self.num_max_tokens_per_rank)
+                if self.mma_type == "int8xint4":
+                    from .int4_runtime import check_batch
+
+                    check_batch(bs, self.num_max_tokens_per_rank)
+                else:
+                    integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
             collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
+            if self.mma_type == "int8xint4":
+                if self._session_backend == "urma":
+                    from .int4_urma import UrmaPlan
+
+                    key = (bs, self.quant_spec, self.schedule)
+                    plan = self._plans_by_key.get(key)
+                    try:
+                        if plan is None:
+                            plan = UrmaPlan(self, bs)
+                    except Exception as failure:
+                        error = str(failure)
+                    collective_check(self.group, "integer URMA plan", error)
+                    self._plans_by_key[key] = self._plan = plan
+                    self._plan_key = key
+                self._plan_bs = bs
+                return self
             try:
                 runtime = self._runtime
                 if self.mma_type == "bf16xbf16":
@@ -619,23 +681,37 @@ class SymmBuffer:
 
     @property
     def symmetric_buffer_bytes(self) -> int:
+        if self.mma_type == "int8xint4" and self._session_backend != "urma":
+            return 0
         return self._runtime.native.capacity
 
     @property
     def last_launched_backend(self) -> str:
+        if self.mma_type == "int8xint4":
+            return self._last_integer_backend
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
 
     @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        if self.mma_type == "int8xint4":
+            return self.schedule == "static"
+        return self.mma_type == "fp8xfp4" and bool(_extension().timer_enabled)
 
     def allocate_timer(self, *, bs: int | None = None) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
         import torch
 
         self._runtime.ensure_alive()
+        if self.mma_type == "int8xint4":
+            from .int4_runtime import TRACE_SHAPE, check_batch
+
+            if not self.timer_enabled:
+                raise RuntimeError("INT8xINT4 tracing requires schedule='static'")
+            if bs is not None:
+                check_batch(bs, self.num_max_tokens_per_rank)
+            return torch.zeros(TRACE_SHAPE, dtype=torch.int64, device=self._device)
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         ext = _extension()
@@ -651,6 +727,11 @@ class SymmBuffer:
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        if self.mma_type == "int8xint4":
+            from .int4_runtime import preflight
+
+            preflight(self, bs, x)
+            return
         if self.mma_type == "bf16xbf16":
             error = None
             try:
@@ -717,6 +798,8 @@ class SymmBuffer:
 
     def destroy(self):
         with self._lock:
+            if self.mma_type == "int8xint4" and self._session_backend == "urma" and not self._runtime.closed:
+                npu_api().synchronize(self._device)
             seen = set()
             plans = []
             if self._plan is not None:
@@ -1124,6 +1207,8 @@ def _run(
 
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if sym_buffer.mma_type == "int8xint4":
+        raise TypeError("Use int8_int4_mega_moe with an integer buffer")
     if activation_clamp is not None:
         if (
             isinstance(activation_clamp, bool)
