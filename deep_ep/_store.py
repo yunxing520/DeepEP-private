@@ -125,6 +125,41 @@ class StoreGroup:
                 self._delete(f"{key}/readers")
             return result
 
+    def all_to_all_bytes(self, payloads, stage="all_to_all"):
+        """Exchange one byte payload per peer using bounded chunks in the TCPStore."""
+        if not isinstance(payloads, (list, tuple)) or len(payloads) != self._size:
+            raise ValueError("all_to_all_bytes requires one payload per rank")
+        chunk = 256 * 1024
+        seq = self._sequence
+        self._sequence += 1
+        key = f"alltoall/{seq}"
+        with self._operation(f"{stage}"):
+            for dst, payload in enumerate(payloads):
+                if not isinstance(payload, (bytes, bytearray, memoryview)):
+                    raise TypeError("all_to_all_bytes payloads must be bytes-like")
+                data = bytes(payload)
+                prefix = f"{key}/{self._rank}/{dst}"
+                self._set(f"{prefix}/len", str(len(data)).encode("ascii"))
+                for index in range(0, len(data), chunk):
+                    self._set(f"{prefix}/{index // chunk}", data[index : index + chunk])
+            self.barrier(f"{key}/sync")
+            received = []
+            for src in range(self._size):
+                prefix = f"{key}/{src}/{self._rank}"
+                total = int(self._get(f"{prefix}/len").decode("ascii"))
+                parts = []
+                for index in range(0, total, chunk):
+                    part = self._get(f"{prefix}/{index // chunk}")
+                    if len(part) != min(chunk, total - index):
+                        raise RuntimeError(f"all_to_all_bytes size mismatch src={src} index={index}")
+                    parts.append(part)
+                data = b"".join(parts)
+                if len(data) != total:
+                    raise RuntimeError(f"all_to_all_bytes length mismatch src={src}")
+                received.append(data)
+            self.barrier(f"{key}/done")
+            return received
+
     def barrier(self, stage="barrier"):
         self.all_gather(None, f"barrier:{stage}")
 

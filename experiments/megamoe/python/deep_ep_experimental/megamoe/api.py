@@ -123,6 +123,7 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        rotate_block: int | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -130,6 +131,28 @@ class SymmBuffer:
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        if mma_type == "mxfp4xfp4_int8xint4":
+            self._init_liquid(
+                group,
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                num_shared_experts,
+                activation,
+                ranks_per_node,
+                timeout,
+                need_grad,
+                gmm1_save_type,
+                max_recv_tokens,
+                debug_collectives,
+                save_dispatched_x,
+                route_weight_before_quant,
+                variable_token_counts,
+                rotate_block,
+            )
+            return
         bf16 = mma_type == "bf16xbf16"
         session_backend = "mte"
         mte_capable = True
@@ -147,7 +170,7 @@ class SymmBuffer:
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8, bf16xbf16 or mxfp4xfp4_int8xint4 is supported")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
@@ -373,6 +396,127 @@ class SymmBuffer:
         if bf16:
             self._runtime.barrier()
 
+    def _init_liquid(
+        self,
+        group,
+        num_experts,
+        num_max_tokens_per_rank,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        num_shared_experts,
+        activation,
+        ranks_per_node,
+        timeout,
+        need_grad,
+        gmm1_save_type,
+        max_recv_tokens,
+        debug_collectives,
+        save_dispatched_x,
+        route_weight_before_quant,
+        variable_token_counts,
+        rotate_block,
+    ):
+        import torch
+        import torch.distributed as dist
+
+        from .mxfp4_liquid_runtime import LiquidRuntime
+
+        size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
+        error = None
+        try:
+            integer("num_experts", num_experts, 1, 16384)
+            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 65536)
+            integer("num_topk", num_topk, 1, min(8, num_experts))
+            integer("hidden", hidden, 128, 16384)
+            integer("intermediate_hidden", intermediate_hidden, 128, 16384)
+            integer("num_shared_experts", num_shared_experts, 0, 0)
+            integer("world_size", size, 1, 128)
+            integer("ranks_per_node", ranks_per_node, 0, size)
+            integer("timeout", timeout, 1, 3600)
+            if activation != "swiglu":
+                raise ValueError("mxfp4xfp4_int8xint4 supports SwiGLU only")
+            if num_shared_experts != 0:
+                raise ValueError("mxfp4xfp4_int8xint4 does not support shared experts")
+            if need_grad:
+                raise ValueError("mxfp4xfp4_int8xint4 is inference-only")
+            if route_weight_before_quant or variable_token_counts:
+                raise ValueError("mxfp4xfp4_int8xint4 fixes post-GMM2 routing and uniform token counts")
+            if hidden % 128 or intermediate_hidden % 128:
+                raise ValueError("hidden and intermediate_hidden must be divisible by 128")
+            if rotate_block is not None:
+                if type(rotate_block) is not int or rotate_block not in (32, 128):
+                    raise ValueError("rotate_block must be 32 or 128")
+                if hidden % rotate_block:
+                    raise ValueError("hidden must be divisible by rotate_block")
+            if num_experts % size or not 1 <= num_experts // size <= 128:
+                raise ValueError("Experts must divide EP, with 1..128 local experts")
+            if ranks_per_node and size % ranks_per_node:
+                raise ValueError("ranks_per_node must divide EP")
+            if type(debug_collectives) is not bool or type(save_dispatched_x) is not bool:
+                raise TypeError("debug_collectives and save_dispatched_x must be bool")
+        except (TypeError, ValueError, ImportError, RuntimeError) as failure:
+            error = str(failure)
+        config = (
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            num_shared_experts,
+            "mxfp4xfp4_int8xint4",
+            activation,
+            ranks_per_node,
+            timeout,
+            need_grad,
+            gmm1_save_type,
+            max_recv_tokens,
+            debug_collectives,
+            save_dispatched_x,
+            route_weight_before_quant,
+            variable_token_counts,
+            rotate_block,
+        )
+        collective_check(group, "configuration", error, config)
+        self._lock = threading.RLock()
+        self._device = torch.device(f"npu:{npu_api().current_device()}")
+        self._liquid = True
+        self.rotate_block = rotate_block
+        self._plan = self._plan_bs = self._plan_key = None
+        self._plans_by_key = {}
+        self._retained_replay_bs = set()
+        self._shared_workspace = None
+        self._mte_context = None
+        self._graph_plans = {}
+        self._liquid_last_backend = ""
+        self._session_backend = "liquid"
+        self._mte_capable = False
+        self._mte_max_tokens = num_max_tokens_per_rank
+        self._urma_capable = False
+        self._urma_clos = False
+        self._mte_symm_bytes = 0
+        self._urma_symm_bytes = 0
+        self.group, self.num_experts = group, num_experts
+        self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
+        self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
+        self.num_shared_experts, self.mma_type = num_shared_experts, "mxfp4xfp4_int8xint4"
+        self.route_weight_before_quant = False
+        self.variable_token_counts = False
+        self.ranks_per_node = ranks_per_node
+        self.save_dispatched_x = save_dispatched_x
+        self.dispatch_rebuilder = None
+        self.need_grad, self.gmm1_save_type = False, gmm1_save_type
+        self.max_recv_tokens = max_recv_tokens
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        error = None
+        try:
+            self.allocate_inputs()
+        except Exception as failure:
+            error = str(failure)
+        collective_check(group, "input allocation", error)
+        self._runtime = LiquidRuntime(group, rank=rank, world_size=size, timeout=timeout)
+
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
         import torch
@@ -380,6 +524,16 @@ class SymmBuffer:
         if hasattr(self, "_runtime"):
             self._runtime.ensure_alive()
         if self.x is not None:
+            return self
+        if getattr(self, "_liquid", False):
+            self.x = torch.empty(
+                (self.num_max_tokens_per_rank, self.hidden), dtype=torch.bfloat16, device=self._device
+            )
+            self.x_sf = None
+            self.topk_idx = torch.empty(
+                (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
+            )
+            self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
             return self
         self.x = torch.empty(
             (self.num_max_tokens_per_rank, self.hidden),
@@ -412,6 +566,10 @@ class SymmBuffer:
         shared_intermediate=0,
     ):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
+        if self.mma_type == "mxfp4xfp4_int8xint4":
+            self._plan_bs = bs
+            self._plan = None
+            return
         if self.mma_type == "bf16xbf16":
             from ._bf16 import prepare_plan, validate_buffer_inputs
 
@@ -558,7 +716,9 @@ class SymmBuffer:
             collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
             try:
                 runtime = self._runtime
-                if self.mma_type == "bf16xbf16":
+                if self.mma_type == "mxfp4xfp4_int8xint4":
+                    self._prepare(bs)
+                elif self.mma_type == "bf16xbf16":
                     runtime.use_bf16_caller_stream()
                     self._prepare(bs)
                 else:
@@ -579,6 +739,8 @@ class SymmBuffer:
         """Keep a prepared quantized plan alive for graph replay on its work stream."""
         with self._lock:
             self._runtime.ensure_alive()
+            if getattr(self, "_liquid", False):
+                raise RuntimeError("mxfp4 liquid eager recipe does not retain graph plans")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
             retained_ws = getattr(self._plan, "workspace_tensor", None)
@@ -598,6 +760,8 @@ class SymmBuffer:
         """Replay local expert compute using a priming forward's dispatch data."""
         with self._lock:
             self._runtime.ensure_alive()
+            if getattr(self, "_liquid", False):
+                raise RuntimeError("mxfp4 liquid eager recipe does not support compute replay")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
             if self._stream_is_capturing():
@@ -608,6 +772,8 @@ class SymmBuffer:
         """Restore complete forwards and require a new one before re-enabling replay."""
         with self._lock:
             self._runtime.ensure_alive()
+            if getattr(self, "_liquid", False):
+                raise RuntimeError("mxfp4 liquid eager recipe does not support compute replay")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a prepared quantized plan")
             self._plan.disable_compute_replay()
@@ -619,16 +785,22 @@ class SymmBuffer:
 
     @property
     def symmetric_buffer_bytes(self) -> int:
+        if getattr(self, "_liquid", False):
+            return 0
         return self._runtime.native.capacity
 
     @property
     def last_launched_backend(self) -> str:
+        if getattr(self, "_liquid", False):
+            return self._liquid_last_backend
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
 
     @property
     def timer_enabled(self) -> bool:
+        if getattr(self, "_liquid", False):
+            return False
         return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
 
     def allocate_timer(self, *, bs: int | None = None) -> Tensor:
@@ -636,6 +808,8 @@ class SymmBuffer:
         import torch
 
         self._runtime.ensure_alive()
+        if getattr(self, "_liquid", False):
+            raise RuntimeError("mxfp4 liquid eager recipe has no device timer")
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         ext = _extension()
@@ -651,6 +825,17 @@ class SymmBuffer:
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        if self.mma_type == "mxfp4xfp4_int8xint4":
+            error = None
+            try:
+                from .mxfp4_liquid_runtime import validate_liquid_inputs
+
+                self._runtime.ensure_alive()
+                validate_liquid_inputs(self, bs, x=x)
+            except Exception as failure:
+                error = str(failure)
+            collective_check(self.group, "input preflight", error, (bs, x is not None))
+            return
         if self.mma_type == "bf16xbf16":
             error = None
             try:
@@ -741,6 +926,8 @@ class SymmBuffer:
             self._shared_workspace = None
             self._mte_context = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+            if getattr(self, "_liquid", False):
+                self._liquid_last_backend = ""
 
     def __del__(self):
         warn_unclosed(self)

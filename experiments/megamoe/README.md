@@ -12,6 +12,12 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
+| MXFP4 + LiquidGEMM | `"mxfp4xfp4_int8xint4"` | `prepare_mxfp4_liquid_weights` / `mxfp4_liquid_mega_moe` | 不支持 |
+
+MXFP4 + LiquidGEMM 路径按 `mxfp4_int8_int4_liquid_plan.md` 实现 rotatequant + MXFP4 GMM1、
+SwiGLU+smooth per-token INT8、LiquidGEMM LQQ group64 INT8×INT4 GMM2 与 INT8+FP32 scale Combine。
+当前为该配方的正确性优先 eager bring-up 实现（权重准备与 CPU golden 为纯 NumPy，NPU 前向使用
+设备 matmul 与 all_to_all），构建和验证步骤见仓库根目录 `MegaMoE_AGENTS.md`。
 
 ## 1. 输入、输出与公开接口
 
