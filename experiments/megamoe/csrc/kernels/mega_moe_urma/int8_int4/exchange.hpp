@@ -174,7 +174,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     // The flags of one chunk are copied in and checked from UB: waiting on the copy stalls the
     // block without issuing instructions, and a busy loop here slowed the epilogue by half.
     AscendC::TBuf<AscendC::TPosition::VECCALC> flagStorage;
-    pipe.InitBuffer(flagStorage, 128);
+    pipe.InitBuffer(flagStorage, 256);
     const auto flagLocal = flagStorage.Get<int32_t>();
     AscendC::GlobalTensor<int32_t> gFlags;
     gFlags.SetGlobalBuffer(flags);
@@ -208,11 +208,12 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
             bool ready = false;
             while (!ready) {
                 const int eventId = 0;
-                DataCopy(flagLocal, gFlags[pass * 32], 32);
+                DataCopy(flagLocal, gFlags[pass * 64], 64);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventId);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventId);
                 ready = true;
                 for (int b = 0; b < waiters; ++b) ready = ready && flagLocal.GetValue(b) != 0;
+                // At most 64 epilogue blocks flag one chunk, so the loop above may only read the first 64.
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventId);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventId);
             }
@@ -233,7 +234,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     if (handshake) PeerHandshake(base, w.rank, peer, signal);
     // Every block is past the flags, so the next forward may reuse them.
     if (returning && flags != nullptr && get_block_idx() == 0) {
-        for (int i = 0; i < chunks * 32; ++i) AscendC::WriteGmByPassDCache(flags + i, static_cast<int32_t>(0));
+        for (int i = 0; i < chunks * 64; ++i) AscendC::WriteGmByPassDCache(flags + i, static_cast<int32_t>(0));
     }
 #endif
     mega_timer::mark(trace, slot, 1);

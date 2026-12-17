@@ -245,7 +245,7 @@ __global__ __aicore__ void LiquidProjection(
     mega_timer::init(trace); mega_timer::mark(trace, slot, 0);
 #ifdef __DAV_C310_VEC__
     // Without flags the kernel covers every row in one pass. With flags it walks the experts in
-    // chunks of `per` experts, and after each chunk every block sets its flag once its rows are
+    // chunks of `per` experts, and after each chunk every block sets its flag (64 per chunk) once its rows are
     // stored. The return send waits for these flags chunk by chunk, so it overlaps the epilogue.
     const int rows = static_cast<int>(ends[count - 1]);
     const int first = GetBlockIdx();
@@ -312,7 +312,7 @@ __global__ __aicore__ void LiquidProjection(
             // Every store of this block has reached memory before the send kernel reads the rows.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(stored);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(stored);
-            AscendC::WriteGmByPassDCache(flags + pass * 32 + first, static_cast<int32_t>(1));
+            AscendC::WriteGmByPassDCache(flags + pass * 64 + first, static_cast<int32_t>(1));
         }
     }
 #endif

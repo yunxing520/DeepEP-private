@@ -93,7 +93,10 @@ class UrmaPlan:
         self.return_chunks = int(os.getenv("DEEPEP_URMA_RETURN_CHUNKS", "0"))
         self.return_workers = int(os.getenv("DEEPEP_URMA_RETURN_WORKERS", "28"))
         self.send_stream = torch.npu.Stream(self.device) if self.return_chunks else None
-        self.return_flags = torch.zeros(32 * 32, dtype=torch.int32, device=self.device) if self.return_chunks else None
+        # One flag per epilogue block per chunk, 64 slots per chunk.
+        assert self.return_chunks <= 32 and self.return_workers <= 64, "at most 32 chunks and 64 epilogue blocks"
+        self.return_flags = (torch.zeros(32 * 64, dtype=torch.int32, device=self.device)
+                             if self.return_chunks else None)
         self.return_events = [torch.npu.Event()] if self.return_chunks else []
         self.per_chunk, self.chunks = expert_chunks(self.local) if not self.small else (0, 1)
         if self.per_chunk:
