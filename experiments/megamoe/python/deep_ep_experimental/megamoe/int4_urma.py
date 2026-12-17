@@ -90,8 +90,8 @@ class UrmaPlan:
         self.route_kernel = int(os.getenv("DEEPEP_URMA_ROUTE_KERNEL", "1")) != 0
         # 2 or more splits the return into expert chunks: the epilogue of each chunk runs on the main
         # stream while the previous chunk is sent from another stream. 0 keeps the single-stream path.
-        self.return_chunks = int(os.getenv("DEEPEP_URMA_RETURN_CHUNKS", "0"))
-        self.return_workers = int(os.getenv("DEEPEP_URMA_RETURN_WORKERS", "28"))
+        self.return_chunks = int(os.getenv("DEEPEP_URMA_RETURN_CHUNKS", "4"))
+        self.return_workers = int(os.getenv("DEEPEP_URMA_RETURN_WORKERS", "41"))
         self.send_stream = torch.npu.Stream(self.device) if self.return_chunks else None
         # One flag per epilogue block per chunk, 64 slots per chunk.
         assert self.return_chunks <= 32 and self.return_workers <= 64, "at most 32 chunks and 64 epilogue blocks"
