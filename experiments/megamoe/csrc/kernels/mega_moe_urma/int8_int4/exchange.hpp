@@ -197,6 +197,9 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     // of its epilogue rows, and its puts are issued without a quiet in between, so the transfer of
     // a chunk overlaps the epilogue of the next. A plain send is one pass over the whole range.
     const bool chunked = returning && flags != nullptr;
+    // Marks for the pipeline timer: point 2 is reached once the start handshake is done, point 3 once
+    // every transfer of this block is complete, so [0, 2), [2, 3) and [3, 1) split the launch.
+    mega_timer::mark(trace, slot, 2);
     const int passes = chunked ? chunks : 1;
     int total = 0;
     for (int pass = 0; pass < passes; ++pass) {
@@ -230,6 +233,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
         total += count;
     }
     if (!returning || total) MegaMoeUrma::Quiet(peer);
+    mega_timer::mark(trace, slot, 3);
     // The payload is visible at the peer, so both sides may continue as if a barrier had passed.
     if (handshake) PeerHandshake(base, w.rank, peer, signal);
     // Every block is past the flags, so the next forward may reuse them.
