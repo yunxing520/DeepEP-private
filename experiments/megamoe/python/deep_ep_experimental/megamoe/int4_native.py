@@ -13,7 +13,7 @@ import tempfile
 
 def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detail=False, decode_unroll=0,
              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
-             gmm_activation_prefetch=False,trace_scalar_only=False):
+             gmm_activation_prefetch=False,trace_scalar_only=False,coalesced_scales=False):
     import deep_ep
 
     if type(trace_detail) is not bool or (trace_detail and not trace):
@@ -32,6 +32,8 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
         raise ValueError('GMM activation prefetch requires fused kernels and a boolean selector')
     if combine_mode not in ('baseline', 'simt', 'simd', 'simd4') or (combine_mode != 'baseline' and not (urma and fused)):
         raise ValueError('Combine mode requires static URMA kernels and baseline, simt, simd or simd4')
+    if type(coalesced_scales) is not bool or (coalesced_scales and not (urma and fused)):
+        raise ValueError('Scale coalescing requires static URMA kernels and a boolean selector')
     relative = Path("kernels/mega_moe_urma/int8_int4/liquid.hpp")
     header = Path(__file__).resolve().parents[3] / "csrc" / relative
     if not header.is_file():
@@ -71,6 +73,12 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
             from .int4_combine_simd_source import simd_variant
             inputs.append(Path(__file__).with_name('int4_combine_simd_source.py'))
             generated['exchange.hpp'] = simd_variant(generated['exchange.hpp'], combine_mode)
+    if coalesced_scales:
+        from .int4_exchange_source import coalesced_scale_variant
+        inputs.append(Path(__file__).with_name('int4_exchange_source.py'))
+        flags.append('-DDEEPEP_LIQUID_COALESCED_SCALES=1')
+        name = 'exchange.hpp'
+        generated[name] = coalesced_scale_variant(generated.get(name, header.with_name(name).read_text()), True)
     if trace:
         if not urma or not fused or type(trace_cores) is not int or not 1 <= trace_cores <= 28:
             raise ValueError("Pipeline tracing requires static URMA and 1..28 cores")

@@ -39,6 +39,7 @@ def main():
     parser.add_argument('--epilogue-mode',default='baseline',choices=('baseline','contiguous','cache'))
     parser.add_argument('--gmm-prefetch',action='store_true',help='Compare next-K input prefetch against frozen OFF')
     parser.add_argument('--gmm-activation-prefetch',action='store_true',help='Compare Cube activation lookahead against frozen OFF')
+    parser.add_argument('--coalesced-scales',action='store_true',help='Compare one scale PUT per peer against frozen OFF')
     parser.add_argument('--combine-mode',default='baseline',choices=('baseline','simt','simd','simd4'))
     parser.add_argument('--eplb-static-placement',action='store_true',
                         help='Compare static zero-redundancy placement on identical logical routes and weights')
@@ -62,11 +63,12 @@ def main():
         parser.error('Targeted expert movement requires static placement')
     candidate_mode = bool(args.decode_unroll or args.gmm_stages != 3 or args.epilogue_mode != 'baseline'
                           or args.gmm_prefetch or args.gmm_activation_prefetch or args.combine_mode != 'baseline'
-                          or args.eplb_static_placement)
+                          or args.eplb_static_placement or args.coalesced_scales)
     if candidate_mode and (args.trace_detail or args.trace_scalar_only) or sum((bool(args.decode_unroll), args.gmm_stages != 3,
                                                    args.epilogue_mode != 'baseline', args.gmm_prefetch,
                                                    args.gmm_activation_prefetch, args.combine_mode != 'baseline',
-                                                   args.eplb_static_placement,args.trace_static_placement)) > 1:
+                                                   args.eplb_static_placement,args.trace_static_placement,
+                                                   args.coalesced_scales)) > 1:
         parser.error('Use one isolated candidate or detailed trace mode')
     if candidate_mode:
         os.environ['DEEPEP_MEGAMOE_PROJECTION_MODE'] = 'baseline'
@@ -164,7 +166,8 @@ def main():
                 candidate.gmm_activation_prefetch = args.gmm_activation_prefetch
                 library = _compile(True,fused=True,decode_unroll=args.decode_unroll,gmm_stages=args.gmm_stages,
                                    projection_mode=args.epilogue_mode,gmm_prefetch=args.gmm_prefetch,
-                                   combine_mode=args.combine_mode,gmm_activation_prefetch=args.gmm_activation_prefetch)
+                                   combine_mode=args.combine_mode,gmm_activation_prefetch=args.gmm_activation_prefetch,
+                                   coalesced_scales=args.coalesced_scales)
                 candidate.lib = library
                 for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
                              'gmm','static_epilogue','static_quant','quant','decode','reduce'):
@@ -293,6 +296,7 @@ def main():
                         trace_scalar_only=args.trace_scalar_only,
                         gmm_prefetch=args.gmm_prefetch,combine_mode=args.combine_mode,
                         gmm_activation_prefetch=args.gmm_activation_prefetch,
+                        coalesced_scales=args.coalesced_scales,
                         eplb_static_placement=args.eplb_static_placement,hot_multiplier_x2=args.hot_multiplier_x2,
                         trace_static_placement=args.trace_static_placement,
                         expert_movement=args.expert_movement,
@@ -323,6 +327,7 @@ def main():
             result['manifests'] = [r['identity'] for r in ranks]
             result['trace_cores'] = args.trace_cores
             result['experiment_kind'] = ('static_eplb_performance' if args.eplb_static_placement else
+                                         'coalesced_scale_performance' if args.coalesced_scales else
                                          'combine_performance' if args.combine_mode != 'baseline' else
                                          'gmm_activation_prefetch_performance' if args.gmm_activation_prefetch else
                                          'gmm_input_prefetch_performance' if args.gmm_prefetch else

@@ -141,13 +141,14 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0, control_gr
         projection_mode = os.getenv('LIQUID_EPILOGUE_MODE', buf._runtime.kernels.projection_mode)
         gmm_prefetch = os.getenv('LIQUID_GMM_PREFETCH', '0') == '1'
         gmm_activation_prefetch = os.getenv('LIQUID_GMM_ACTIVATION_PREFETCH', '0') == '1'
+        coalesced_scales = os.getenv('LIQUID_COALESCED_SCALES', '0') == '1'
         combine_mode = os.getenv('LIQUID_COMBINE_MODE', 'baseline')
-        if unroll or stages != 3 or projection_mode != 'baseline' or gmm_prefetch or gmm_activation_prefetch or combine_mode != 'baseline':
+        if unroll or stages != 3 or projection_mode != 'baseline' or gmm_prefetch or gmm_activation_prefetch or combine_mode != 'baseline' or coalesced_scales:
             from deep_ep_experimental.megamoe.int4_native import _compile
             original = buf._runtime.kernels.lib
             library = _compile(True, fused=True, decode_unroll=unroll, gmm_stages=stages,
                                projection_mode=projection_mode,gmm_prefetch=gmm_prefetch,combine_mode=combine_mode,
-                               gmm_activation_prefetch=gmm_activation_prefetch)
+                               gmm_activation_prefetch=gmm_activation_prefetch,coalesced_scales=coalesced_scales)
             for entry in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
                 old = getattr(original, 'liquid_' + entry)
