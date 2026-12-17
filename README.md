@@ -333,6 +333,8 @@ buffer.destroy()
 
 量化推理支持 W4A8 Prefill 和 Decode。BF16 推理与训练共用前向接口。配置及使用方法见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
 
+[性能优化记录](docs/performance-history.md) 包含 Liquid W4A8 EP16 的优化点、测试方法和逐项数据。
+
 ## 致谢
 
 ---

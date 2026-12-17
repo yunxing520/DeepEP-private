@@ -184,21 +184,43 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
         if (j >= first && j < first + routeStripe) keys[j - first] = key;
     }
     Simt::ThreadBarrier();
-    // Each warp reduces its own prefix. Distribute expert ends across
-    // blocks so each GM position has exactly one writer.
+    // Each warp scans a 32-expert bin. Keep the earlier-stripe count in
+    // the upper half while replacing the lower half with an inclusive sum.
     constexpr int warps = threads / 32;
-    for (int e = Simt::GetBlockIdx() * warps + warp; e < experts; e += blocks * warps) {
-        int total = 0;
-        for (int j = lane; j <= e; j += 32) total += histogram[j] & countMask;
-        const int end = Simt::WarpReduceAddSync(total);
-        if (lane == 0) ends[e] = end;
+    auto* bins = keys + routeStripe;
+    const int binCount = experts / 32;
+    for (int bin = warp; bin < binCount; bin += warps) {
+        const int e = bin * 32 + lane;
+        const int value = histogram[e];
+        int prefix = value & countMask;
+#pragma unroll
+        for (int delta = 1; delta < 32; delta *= 2) {
+            const int prev = Simt::WarpShflUpSync(prefix, delta);
+            if (lane >= delta) prefix += prev;
+        }
+        histogram[e] = (value & ~countMask) | prefix;
+        if (lane == 31) bins[bin] = prefix;
+    }
+    Simt::ThreadBarrier();
+    int before = lane < binCount ? bins[lane] : 0;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+        const int prev = Simt::WarpShflUpSync(before, delta);
+        if (lane >= delta) before += prev;
+    }
+    for (int bin = Simt::GetBlockIdx() * warps + warp; bin < binCount; bin += blocks * warps) {
+        const int e = bin * 32 + lane;
+        const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
+        ends[e] = (bin ? earlier : 0) + (histogram[e] & countMask);
     }
     for (int i = warp; i < routeStripe && first + i < slots; i += warps) {
         const int key = keys[i];
+        const int bin = key / 32;
+        const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
+        const int start = (bin ? earlier : 0) + (key % 32 ? histogram[key - 1] & countMask : 0);
         int count = 0;
-        for (int e = lane; e < key; e += 32) count += histogram[e] & countMask;
         for (int j = lane; j < i; j += 32) count += keys[j] == key;
-        const int row = Simt::WarpReduceAddSync(count) + histogram[key] / stripeUnit;
+        const int row = start + Simt::WarpReduceAddSync(count) + histogram[key] / stripeUnit;
         if (lane == 0) inverse[first + i] = row;
     }
 }
@@ -630,8 +652,6 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
                     const int dst = first + sent;
                     MegaMoeUrma::Put(base, w.Return() + dst * w.width,
                         reinterpret_cast<__gm__ uint8_t*>(codes + src * w.width), (limit - sent) * w.width, peer);
-                    MegaMoeUrma::Put(base, w.Return() + w.slots * w.width + dst * 4,
-                        reinterpret_cast<__gm__ uint8_t*>(scales + src), (limit - sent) * 4, peer);
                     sent = limit;
                 }
 #ifdef DEEPEP_LIQUID_TRACE
@@ -650,7 +670,14 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
         asc_store_dev(timer.record + 2, firstPosted);
         asc_store_dev(timer.record + 5, static_cast<int64_t>(parts));
 #endif
-        if (sent) MegaMoeUrma::Quiet(peer);
+        // Combine consumes scales only after the final handshake. All
+        // slices for this peer are contiguous and the last SyncAll has
+        // retired their producers, including a final empty slice.
+        if (sent) {
+            MegaMoeUrma::Put(base, w.Return() + w.slots * w.width + first * 4,
+                reinterpret_cast<__gm__ uint8_t*>(scales + peer * w.slots), sent * 4, peer);
+            MegaMoeUrma::Quiet(peer);
+        }
         LIQUID_TRACE_MARK(4);
         TPipe pipe;
         TBuf<TPosition::VECCALC> storage;

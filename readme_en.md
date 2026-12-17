@@ -344,6 +344,8 @@ Each EP group uses a shared SHMEM initialization endpoint and an explicit rank-t
 
 W4A8 supports prefill and decode. BF16 inference and training share a forward interface. See the [MegaMoE guide](experiments/megamoe/README.md) for configuration and usage.
 
+The [performance history](docs/performance-history.md) covers Liquid W4A8 EP16 optimizations, benchmark methods, and per-shape results.
+
 ## Acknowledgement
 
 ---
