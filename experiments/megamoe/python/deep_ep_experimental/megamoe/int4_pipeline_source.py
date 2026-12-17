@@ -132,3 +132,14 @@ def instrument(name, text, *, detail=False):
                         '    MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);\n'
                         '    timer.record(10, published, timer.cycle(), tag);')
     return text
+
+
+def scalar_timer_variant(text,scalar_only=False):
+    """Explicit envelope-only diagnostics; full trace keeps overflow detection."""
+    if type(scalar_only) is not bool:
+        raise ValueError('Expected boolean scalar-only trace mode')
+    if not scalar_only:
+        return text
+    anchor='        if (!active()) return;\n        const uint32_t index = count_++;'
+    return _replace(text,anchor,
+        '        if (!active()) return;\n        if (event != 0) return;\n        const uint32_t index = count_++;')

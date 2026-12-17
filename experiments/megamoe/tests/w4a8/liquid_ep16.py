@@ -139,11 +139,15 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0, control_gr
         unroll = int(os.getenv('LIQUID_DECODE_UNROLL', '0'))
         stages = int(os.getenv('LIQUID_GMM_STAGES', '3'))
         projection_mode = os.getenv('LIQUID_EPILOGUE_MODE', buf._runtime.kernels.projection_mode)
-        if unroll or stages != 3 or projection_mode != 'baseline':
+        gmm_prefetch = os.getenv('LIQUID_GMM_PREFETCH', '0') == '1'
+        gmm_activation_prefetch = os.getenv('LIQUID_GMM_ACTIVATION_PREFETCH', '0') == '1'
+        combine_mode = os.getenv('LIQUID_COMBINE_MODE', 'baseline')
+        if unroll or stages != 3 or projection_mode != 'baseline' or gmm_prefetch or gmm_activation_prefetch or combine_mode != 'baseline':
             from deep_ep_experimental.megamoe.int4_native import _compile
             original = buf._runtime.kernels.lib
             library = _compile(True, fused=True, decode_unroll=unroll, gmm_stages=stages,
-                               projection_mode=projection_mode)
+                               projection_mode=projection_mode,gmm_prefetch=gmm_prefetch,combine_mode=combine_mode,
+                               gmm_activation_prefetch=gmm_activation_prefetch)
             for entry in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
                 old = getattr(original, 'liquid_' + entry)
@@ -151,6 +155,8 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0, control_gr
                 function.argtypes, function.restype = old.argtypes, old.restype
             buf._runtime.kernels.lib = library
             buf._runtime.kernels.projection_mode = projection_mode
+            buf._runtime.kernels.gmm_prefetch, buf._runtime.kernels.combine_mode = gmm_prefetch, combine_mode
+            buf._runtime.kernels.gmm_activation_prefetch = gmm_activation_prefetch
         for bs in batches:
             buf.prepare(bs)
             pipeline_trace = None

@@ -12,17 +12,26 @@ import tempfile
 
 
 def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detail=False, decode_unroll=0,
-             gmm_stages=3, projection_mode='baseline'):
+             gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+             gmm_activation_prefetch=False,trace_scalar_only=False):
     import deep_ep
 
     if type(trace_detail) is not bool or (trace_detail and not trace):
         raise ValueError('Detailed tracing requires trace=True')
+    if type(trace_scalar_only) is not bool or (trace_scalar_only and not trace):
+        raise ValueError('Scalar-only diagnostics require trace=True')
     if type(decode_unroll) is not int or decode_unroll not in (0, 4, 8) or (decode_unroll and not fused):
         raise ValueError('Decode unroll requires fused kernels and 0, 4 or 8')
     if type(gmm_stages) is not int or gmm_stages not in (3, 4) or (gmm_stages != 3 and not fused):
         raise ValueError('GMM stages requires fused kernels and 3 or 4')
     if projection_mode not in ('baseline', 'contiguous', 'cache') or (projection_mode != 'baseline' and not fused):
         raise ValueError('Projection mode requires fused kernels and baseline, contiguous or cache')
+    if type(gmm_prefetch) is not bool or (gmm_prefetch and not fused):
+        raise ValueError('GMM input prefetch requires fused kernels and a boolean selector')
+    if type(gmm_activation_prefetch) is not bool or (gmm_activation_prefetch and not fused):
+        raise ValueError('GMM activation prefetch requires fused kernels and a boolean selector')
+    if combine_mode not in ('baseline', 'simt', 'simd', 'simd4') or (combine_mode != 'baseline' and not (urma and fused)):
+        raise ValueError('Combine mode requires static URMA kernels and baseline, simt, simd or simd4')
     relative = Path("kernels/mega_moe_urma/int8_int4/liquid.hpp")
     header = Path(__file__).resolve().parents[3] / "csrc" / relative
     if not header.is_file():
@@ -53,6 +62,15 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
         inputs.append(Path(__file__).with_name('int4_projection_source.py'))
         flags.append(f'-DDEEPEP_LIQUID_PROJECTION_{projection_mode.upper()}=1')
         generated[header.name] = projection_variant(header.read_text(), projection_mode)
+    if combine_mode != 'baseline':
+        from .int4_combine_source import combine_variant
+        inputs.append(Path(__file__).with_name('int4_combine_source.py'))
+        flags.append(f'-DDEEPEP_LIQUID_COMBINE_{combine_mode.upper()}=1')
+        generated['exchange.hpp'] = combine_variant(header.with_name('exchange.hpp').read_text(), 'simt')
+        if combine_mode in ('simd', 'simd4'):
+            from .int4_combine_simd_source import simd_variant
+            inputs.append(Path(__file__).with_name('int4_combine_simd_source.py'))
+            generated['exchange.hpp'] = simd_variant(generated['exchange.hpp'], combine_mode)
     if trace:
         if not urma or not fused or type(trace_cores) is not int or not 1 <= trace_cores <= 28:
             raise ValueError("Pipeline tracing requires static URMA and 1..28 cores")
@@ -66,6 +84,14 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
         source_headers.append(header.with_name("liquid_gmm_pipeline.hpp"))
         if trace_detail:
             flags.append('-DDEEPEP_PIPELINE_DETAIL=1')
+        if trace_scalar_only:
+            from .int4_pipeline_source import scalar_timer_variant
+            flags.append('-DDEEPEP_PIPELINE_SCALAR_ONLY=1')
+            name='liquid_pipeline_timer.hpp'
+            generated[name]=scalar_timer_variant(header.with_name(name).read_text(),True)
+            # Keep quoted timer includes in the same generated directory.
+            name='liquid_gmm_pipeline.hpp'
+            generated[name]=header.with_name(name).read_text()
     if decode_unroll or gmm_stages != 3:
         from .int4_pipeline_source import decode_variant, stage_variant
 
@@ -79,6 +105,23 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
             decode_variant(header.with_name('liquid_gmm.hpp').read_text(), decode_unroll), gmm_stages)
         if trace:
             generated['liquid_gmm_pipeline.hpp'] = header.with_name('liquid_gmm_pipeline.hpp').read_text()
+    if gmm_prefetch:
+        from .int4_gmm_prefetch_source import prefetch_variant
+        inputs.append(Path(__file__).with_name('int4_gmm_prefetch_source.py'))
+        flags.append('-DDEEPEP_LIQUID_GMM_INPUT_PREFETCH=1')
+        generated.setdefault(header.name, header.read_text())
+        name = 'liquid_gmm.hpp'
+        generated[name] = prefetch_variant(name, generated.get(name, header.with_name(name).read_text()))
+        if trace:
+            name = 'liquid_gmm_pipeline.hpp'
+            generated[name] = prefetch_variant(name, generated.get(name, header.with_name(name).read_text()))
+    if gmm_activation_prefetch:
+        from .int4_gmm_activation_prefetch_source import activation_prefetch_variant
+        inputs.append(Path(__file__).with_name('int4_gmm_activation_prefetch_source.py'))
+        flags.append('-DDEEPEP_LIQUID_GMM_ACTIVATION_PREFETCH=1')
+        generated.setdefault(header.name, header.read_text())
+        for name in ('liquid_gmm.hpp', 'liquid_gmm_pipeline.hpp') if trace else ('liquid_gmm.hpp',):
+            generated[name] = activation_prefetch_variant(name, generated.get(name, header.with_name(name).read_text()))
     version = subprocess.check_output([compiler, "--version"])
     identity = (os.path.realpath(compiler), flags, os.getenv("ASCEND_HOME_PATH"))
     key = hashlib.sha256(b"".join(path.read_bytes() for path in inputs) + version + repr(identity).encode()).hexdigest()
@@ -126,6 +169,8 @@ class LiquidKernels:
 
     def __init__(self, urma=False, *, fused=False):
         self.fused = fused
+        self.gmm_prefetch, self.combine_mode = False, 'baseline'
+        self.gmm_activation_prefetch = False
         self.projection_mode = os.getenv('DEEPEP_MEGAMOE_PROJECTION_MODE', 'baseline') if fused else 'baseline'
         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode)
 

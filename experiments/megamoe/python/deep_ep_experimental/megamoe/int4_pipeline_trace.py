@@ -93,7 +93,7 @@ class PipelineTrace:
     """
 
     @classmethod
-    def create(cls, sym_buffer, *, cores=28, detail=False):
+    def create(cls, sym_buffer, *, cores=28, detail=False,scalar_only=False):
         import torch
         from .api import SymmBuffer
         from .int4_native import _compile
@@ -102,7 +102,7 @@ class PipelineTrace:
         buf = sym_buffer
         if not isinstance(buf, SymmBuffer) or buf.mma_type != 'int8xint4' or buf.schedule != 'static':
             raise ValueError('Pipeline tracing requires an INT8xINT4 static buffer')
-        if type(cores) is not int or not 1 <= cores <= 28 or type(detail) is not bool:
+        if type(cores) is not int or not 1 <= cores <= 28 or type(detail) is not bool or type(scalar_only) is not bool:
             raise ValueError('Expected cores in 1..28 and bool detail')
         with buf._lock:
             buf._runtime.ensure_alive()
@@ -112,11 +112,16 @@ class PipelineTrace:
                 raise ValueError('Prepare a batch in 448..512 before creating pipeline trace')
             projection_mode = getattr(buf._runtime.kernels, 'projection_mode', 'baseline')
             lib = _compile(True, fused=True, trace=True, trace_cores=cores, trace_detail=detail,
-                           projection_mode=projection_mode)
+                           projection_mode=projection_mode,
+                           gmm_prefetch=getattr(buf._runtime.kernels, 'gmm_prefetch', False),
+                           combine_mode=getattr(buf._runtime.kernels, 'combine_mode', 'baseline'),
+                           gmm_activation_prefetch=getattr(buf._runtime.kernels, 'gmm_activation_prefetch', False),
+                           trace_scalar_only=scalar_only)
             with torch.npu.stream(buf._runtime.stream):
                 result = cls(torch, lib, buf._device, buf._runtime.kernels)
             result.owner_runtime, result.bs = buf._runtime, buf._plan_bs
             result.cores, result.detail = cores, detail
+            result.scalar_only = scalar_only
             return result
 
     def validate(self, buf):
