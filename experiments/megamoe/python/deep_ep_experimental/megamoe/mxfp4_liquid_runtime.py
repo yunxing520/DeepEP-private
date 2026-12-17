@@ -37,6 +37,10 @@ def _is_torch_tensor(value) -> bool:
     return hasattr(value, "detach") and hasattr(value, "device") and hasattr(value, "dtype")
 
 
+def _tensor_like(value) -> bool:
+    return hasattr(value, "shape") and hasattr(value, "dtype") and hasattr(value, "device")
+
+
 class LiquidRuntime:
     """Minimal runtime surface shared with SymmBuffer lifecycle helpers."""
 
@@ -184,7 +188,7 @@ def validate_liquid_inputs(buf, bs: int, x=None) -> None:
         ("topk_idx", topk_idx, (torch.int32, torch.int64)),
         ("topk_weights", topk_weights, (torch.float32,)),
     ):
-        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2 or tensor.shape[1] != buf.num_topk:
+        if not _tensor_like(tensor) or tensor.ndim != 2 or tensor.shape[1] != buf.num_topk:
             raise ValueError(f"{name} must be a 2D tensor [tokens,{buf.num_topk}]")
         if tensor.shape[0] < bs or tensor.shape[0] > buf.num_max_tokens_per_rank:
             raise ValueError(f"{name} row count must cover BS within capacity")
@@ -193,7 +197,7 @@ def validate_liquid_inputs(buf, bs: int, x=None) -> None:
     x_tensor = x if x is not None else buf.x
     if x_tensor is None:
         raise ValueError("Assign BF16 x to sym_buffer.x or pass x= to the call")
-    if not isinstance(x_tensor, torch.Tensor) or x_tensor.ndim != 2 or x_tensor.shape[1] != buf.hidden:
+    if not _tensor_like(x_tensor) or x_tensor.ndim != 2 or x_tensor.shape[1] != buf.hidden:
         raise ValueError("x must be a 2D BF16 tensor [tokens,H]")
     if x is not None:
         if tuple(x_tensor.shape) != (bs, buf.hidden):
@@ -202,8 +206,9 @@ def validate_liquid_inputs(buf, bs: int, x=None) -> None:
         raise ValueError("sym_buffer.x row count must cover BS within capacity")
     if x_tensor.device != device or x_tensor.dtype != torch.bfloat16 or not x_tensor.is_contiguous():
         raise ValueError("x must be contiguous BF16 on the buffer device")
-    ids = topk_idx[:bs].detach().cpu().tolist()
-    probs = topk_weights[:bs].detach().cpu().to(torch.float32).tolist()
+    detach = lambda value: value.detach() if hasattr(value, "detach") else value
+    ids = detach(topk_idx[:bs]).cpu().tolist()
+    probs = detach(topk_weights[:bs]).cpu().tolist()
     check_routing(ids, probs, buf.num_experts, buf.num_topk, allow_invalid=True)
 
 
@@ -236,7 +241,7 @@ def run_liquid_mega_moe(y, weights, buf, cumulative_local_expert_recv_stats=None
 
     if buf.mma_type != "mxfp4xfp4_int8xint4":
         raise TypeError("run_liquid_mega_moe requires a SymmBuffer with mma_type='mxfp4xfp4_int8xint4'")
-    if not isinstance(y, torch.Tensor) or y.ndim != 2 or y.dtype != torch.bfloat16:
+    if not _tensor_like(y) or y.ndim != 2 or y.dtype != torch.bfloat16:
         raise ValueError("y must be a BF16 [BS,H] tensor")
     if not y.is_contiguous() or y.device != buf._device:
         raise ValueError("y must be contiguous on the buffer device")
@@ -256,7 +261,7 @@ def run_liquid_mega_moe(y, weights, buf, cumulative_local_expert_recv_stats=None
     if cumulative_local_expert_recv_stats is not None:
         stats = cumulative_local_expert_recv_stats
         if (
-            not isinstance(stats, torch.Tensor)
+            not _tensor_like(stats)
             or stats.dtype != torch.int32
             or stats.device != buf._device
             or tuple(stats.shape) != (local_experts,)
@@ -357,7 +362,10 @@ def run_liquid_mega_moe(y, weights, buf, cumulative_local_expert_recv_stats=None
         if count:
             a_e = a1_bf16[start:end]
             w1_e = weights.device_w1_bf16(local, device)
-            y1 = torch.matmul(a_e, w1_e.t())
+            if device.type == "npu":
+                y1 = torch.matmul(a_e, w1_e.t())
+            else:
+                y1 = (torch.matmul(a_e.to(torch.float32), w1_e.t().to(torch.float32))).to(torch.bfloat16)
             gate = y1[:, :intermediate].to(torch.float32)
             up = y1[:, intermediate:].to(torch.float32)
             sigmoid = 1.0 / (1.0 + torch.exp((-gate).clamp(-80.0, 80.0)))
@@ -457,7 +465,7 @@ def mxfp4_liquid_mega_moe(
 
     if activation_clamp not in (None, 0, 0.0):
         raise NotImplementedError("mxfp4 liquid recipe fixes the default SwiGLU formula")
-    if not isinstance(sym_buffer, object) or not hasattr(sym_buffer, "mma_type"):
+    if not hasattr(sym_buffer, "mma_type"):
         raise TypeError("sym_buffer must be a MegaMoE SymmBuffer")
     if not isinstance(weights, Mxfp4LiquidWeights):
         raise TypeError("weights must be produced by prepare_mxfp4_liquid_weights")
