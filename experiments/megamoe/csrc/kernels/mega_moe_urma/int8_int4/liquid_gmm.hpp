@@ -89,10 +89,13 @@ __aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params,
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(2 * inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+    // Cache control 5 (not-alloc, clean): every weight tile streams through once per forward and is read by
+    // at most two blocks, so it does not need to stay in L2. Measured on one card at 24 experts x 299 rows:
+    // the FC2 matmul drops from 46 to 31 us, the FC1 matmul is unchanged (profiling/gmm_variant_probe.py).
     copy_gm_to_ubuf_align_v2(input, packed + (2 * weightTile + producer) * packedBytes,
-                             0, 1, packedBytes, 0, 0, false, 0, 0, 0);
+                             0, 1, packedBytes, 0, 0, false, 5, 0, 0);
     copy_gm_to_ubuf_align_v2(input + packedBytes, params + weightTile * metaBytes,
-                             0, 1, metaBytes, 0, 0, false, 0, 0, 0);
+                             0, 1, metaBytes, 0, 0, false, 5, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
