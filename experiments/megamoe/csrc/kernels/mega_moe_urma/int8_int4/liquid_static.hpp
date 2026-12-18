@@ -244,6 +244,8 @@ __global__ __aicore__ void LiquidProjection(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     mega_timer::init(trace); mega_timer::mark(trace, slot, 0);
 #ifdef __DAV_C310_VEC__
+    const bool fineMode = mega_timer::fine(slot);
+    mega_timer::Meter meter;
     // Without flags the kernel covers every row in one pass. With flags it walks the experts in
     // chunks of `per` experts, and after each chunk every block sets its flag (64 per chunk) once its rows are
     // stored. The return send waits for these flags chunk by chunk, so it overlaps the epilogue.
@@ -299,8 +301,11 @@ __global__ __aicore__ void LiquidProjection(
             auto* dots = reinterpret_cast<__ubuf__ int32_t*>(data.GetPhyAddr());
             auto* temp = reinterpret_cast<__ubuf__ float*>(values.GetPhyAddr());
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
+            // Fine mode: the vector work of one row is the compute; the rest is the wait for its load and stores.
+            if (fineMode) meter.open();
             ProjectRow<stage>(dots, reinterpret_cast<__ubuf__ float*>(dots + inputWidth), temp + width, temp,
                               q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
+            if (fineMode) meter.close();
             inputs.FreeTensor(data);
             outputs.EnQue(out);
             auto ready = outputs.DeQue<int8_t>();
@@ -315,6 +320,7 @@ __global__ __aicore__ void LiquidProjection(
             AscendC::WriteGmByPassDCache(flags + pass * 64 + first, static_cast<int32_t>(1));
         }
     }
+    mega_timer::report(trace, slot, meter);
 #endif
 
     mega_timer::mark(trace, slot, 1);

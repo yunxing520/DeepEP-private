@@ -37,7 +37,9 @@ from p99_routes import P99, p99_routes, route_profile
 LOADS = ("balanced", "unbalanced_p99")
 # Environment switches of the forward that decide whether an item of the paradigm is in place.
 SWITCHES = ("DEEPEP_URMA_RETURN_CHUNKS", "DEEPEP_URMA_EXPERTS_PER_CHUNK", "DEEPEP_LIQUID_STATIC_GMM",
-            "DEEPEP_LIQUID_STATIC_EPILOGUE", "DEEPEP_LIQUID_STATIC_QUANT", "DEEPEP_LIQUID_FUSED_DISPATCH")
+            "DEEPEP_LIQUID_STATIC_EPILOGUE", "DEEPEP_LIQUID_STATIC_QUANT", "DEEPEP_LIQUID_FUSED_DISPATCH",
+            "DEEPEP_URMA_FUSED_DISPATCH_GMM", "DEEPEP_URMA_FUSED_CHUNKS", "DEEPEP_URMA_FUSED_SLICE",
+            "DEEPEP_URMA_FUSED_START")
 
 
 def paradigm_info():
@@ -155,8 +157,18 @@ def run_point(prepared, buf, rank, group, bs, load, args):
                 graph.replay()
                 end.record()
 
+        # With DEEPEP_MEGAMOE_TRACE=1 and --trace, every iteration keeps a copy of the pipeline timer.
+        trace = getattr(buf._runtime.kernels, "trace", None)
+        marks = [] if args.trace and trace is not None and trace.enabled else None
         for start, end in zip(starts, ends):
             one(start, end)
+            if marks is not None:
+                # The copy must see this iteration and nothing of the next one.
+                torch.npu.synchronize()
+                marks.append(trace.buffer.clone())
+        if marks is not None:
+            os.makedirs(os.path.join(args.output, "trace"), exist_ok=True)
+            torch.save(torch.stack(marks), os.path.join(args.output, "trace", f"rank{rank}.pt"))
         torch.npu.synchronize()
         wall = (time.perf_counter() - wall) / args.iters * 1e6
         info = align.metadata()
@@ -208,6 +220,7 @@ if __name__ == "__main__":
     # Diagnostics only: a run with either switch off does not follow the paradigm.
     parser.add_argument("--no-refresh", action="store_true", help="Diagnostic: skip the L2 and ICache refresh")
     parser.add_argument("--no-align", action="store_true", help="Diagnostic: skip the clock alignment")
+    parser.add_argument("--trace", action="store_true", help="Save the pipeline timer of every iteration")
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(rank)
