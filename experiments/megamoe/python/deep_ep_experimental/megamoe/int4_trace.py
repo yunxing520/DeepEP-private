@@ -24,6 +24,8 @@ SLOTS = {
     "liquid_map": (5,),
     "liquid_move": (6,),
     "liquid_gmm": (7, 9),
+    "liquid_expand": (12,),
+    "liquid_gmm_epilogue": (9,),
     # Slot 7 belongs to the first matmul_onchip call, which the fused kernel replaces only in
     # large batches; its own slot keeps the marks apart when both run in one process.
     "liquid_dispatch_gmm": (14,),

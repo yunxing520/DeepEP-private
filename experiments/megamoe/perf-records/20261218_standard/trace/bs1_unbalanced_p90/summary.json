@@ -1,0 +1,159 @@
+{
+  "created": "20261218_090314",
+  "git_head": "2b0099b",
+  "git_dirty": true,
+  "paradigm": {
+    "document": "DC/Mega performance acceptance paradigm (docs/DC_Mega\u6027\u80fd\u9a8c\u6536\u8303\u5f0f.md)",
+    "order": [
+      "l2_refresh",
+      "input_prefetch",
+      "icache_refresh",
+      "rank_align",
+      "operator"
+    ],
+    "same_stream": false,
+    "acl_graph": true,
+    "super_kernel": false,
+    "static_kernel": "compiled per shape, arguments by value; not confirmed as the CANN StaticKernel mode",
+    "rank_alignment": "A5 clock alignment: calibrate against rank 0, release at a common deadline",
+    "replay_discard": "first three timed replays; one operator call per replay",
+    "document_sha256": "442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad",
+    "quick_points": [
+      1,
+      448
+    ],
+    "sweep": "TokenPerRank 1..512: every point up to 16, then every 8",
+    "unbalanced_load": {
+      "unbalanced_p99": {
+        "peak_to_average": 1.7,
+        "hottest_slot_share": 0.514,
+        "top_fifth_share": 0.875
+      },
+      "unbalanced_p90": {
+        "peak_to_average": 1.475,
+        "hottest_slot_share": 0.318,
+        "top_fifth_share": 0.794
+      }
+    },
+    "switches": {
+      "DEEPEP_URMA_RETURN_CHUNKS": null,
+      "DEEPEP_URMA_EXPERTS_PER_CHUNK": null,
+      "DEEPEP_LIQUID_STATIC_GMM": null,
+      "DEEPEP_LIQUID_STATIC_EPILOGUE": null,
+      "DEEPEP_LIQUID_STATIC_QUANT": null,
+      "DEEPEP_LIQUID_FUSED_DISPATCH": null,
+      "DEEPEP_URMA_FUSED_DISPATCH_GMM": null,
+      "DEEPEP_URMA_FUSED_CHUNKS": null,
+      "DEEPEP_URMA_FUSED_SLICE": null,
+      "DEEPEP_URMA_FUSED_START": null
+    },
+    "discard_first": 3,
+    "iters": 6,
+    "warmup": 5,
+    "cache": {
+      "library_sha256": "c366c53ebe2db54496cb4a78c00f470b04a42797a1a697fb163e9141fa412c31",
+      "l2_refresh": {
+        "mode": "l2_fill_flush",
+        "steps": [
+          "aic_512b_read",
+          "d2d_copy",
+          "cmo_prefetch"
+        ],
+        "l2_cache_bytes": 134217728,
+        "buffer_bytes": 134227968,
+        "aic_count": 28
+      },
+      "input_prefetch": {
+        "mode": "cmo_prefetch_input"
+      },
+      "icache_refresh": {
+        "mode": "nop_64k_icache_flush",
+        "nop_bytes": 65536,
+        "block_dim": 28
+      }
+    }
+  },
+  "capacity": 512,
+  "environment": {
+    "python": "3.12.3",
+    "torch": "2.12.0+cpu",
+    "torch_npu": "2.12.0.post3.dev20261111",
+    "device": "Ascend950PR_9579",
+    "npu_count": 16
+  },
+  "diagnostic": null,
+  "check": true,
+  "power_warmup": true,
+  "failure": null,
+  "results": [
+    {
+      "rounds": 3,
+      "rank_max_p50_us": 181.85600638389587,
+      "rank_max_p95_us": 183.4894984960556,
+      "rank_max_mean_us": 182.4239989121755,
+      "rank_max_min_us": 181.7449927330017,
+      "rank_p50_us": [
+        181.85600638389587,
+        176.36699974536896,
+        174.58300292491913,
+        175.00199377536774,
+        174.3839979171753,
+        173.15000295639038,
+        174.09199476242065,
+        173.00300300121307,
+        173.43400418758392,
+        167.04699397087097,
+        173.40900003910065,
+        172.15099930763245,
+        173.13900589942932,
+        173.25200140476227,
+        174.24799501895905,
+        179.734006524086
+      ],
+      "rank_max_samples_us": [
+        183.6709976196289,
+        181.7449927330017,
+        181.85600638389587
+      ],
+      "case": "case3",
+      "bs": 1,
+      "load": "unbalanced_p90",
+      "target_us": null,
+      "met": null,
+      "speedup_vs_target": null,
+      "mismatches": 0,
+      "wall_us": 221719.3354978614,
+      "peak_mb": 915.966796875,
+      "release_skew_us": 0.007,
+      "route_profile": {
+        "rows_per_rank": [
+          12,
+          9,
+          9,
+          9,
+          8,
+          8,
+          8,
+          8,
+          8,
+          7,
+          7,
+          7,
+          7,
+          7,
+          7,
+          7
+        ],
+        "peak_to_average": 1.5,
+        "hottest_slot_share": 0.3333333333333333,
+        "top_fifth_share": 0.8046875
+      },
+      "alignment": {
+        "cycles_per_us": 1000,
+        "lead_us": 200000,
+        "tick_cycles": 1000000,
+        "error_bound_cycles": 0
+      }
+    }
+  ]
+}

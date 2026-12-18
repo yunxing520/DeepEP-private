@@ -16,6 +16,9 @@ show with small batches.
 import torch
 
 P99 = {"peak_to_average": 1.7, "hottest_slot_share": 0.514, "top_fifth_share": 0.875}
+# The P90 column of the same table of the paradigm.
+P90 = {"peak_to_average": 1.475, "hottest_slot_share": 0.318, "top_fifth_share": 0.794}
+PROFILES = {"unbalanced_p99": P99, "unbalanced_p90": P90}
 TOPK = 8
 RANKS = 16
 
@@ -27,17 +30,17 @@ def spread(total, count):
         [rows + (index < extra) for index in range(count)], dtype=torch.long)
 
 
-def slot_targets(local, picks):
+def slot_targets(local, picks, profile=P99):
     """Row counts of the 16 * local slots for `picks` rows in all; they add up to `picks`."""
     grid = torch.arange(RANKS * local).view(RANKS, local)
     hot_slots = (int(round(0.2 * RANKS * local)) - 1) // (RANKS - 1)  # hot slots of every other rank
     rows = torch.zeros(RANKS, local, dtype=torch.long)
     # The hot rank and its hottest slot.
-    hot = round(P99["peak_to_average"] * picks / RANKS)
-    rows[0, 0] = round(P99["hottest_slot_share"] * hot)
+    hot = round(profile["peak_to_average"] * picks / RANKS)
+    rows[0, 0] = round(profile["hottest_slot_share"] * hot)
     # The top fifth of the slots: the hottest slot and the hot slots of the other ranks. The rows
     # of the other ranks are shared out evenly between the ranks first.
-    shared = round(P99["top_fifth_share"] * picks) - int(rows[0, 0])
+    shared = round(profile["top_fifth_share"] * picks) - int(rows[0, 0])
     # The rows left go to the other slots of the fifteen ranks.
     rest = picks - hot - shared
     flat = rows.view(-1)
@@ -52,8 +55,8 @@ def slot_targets(local, picks):
     return flat
 
 
-def p99_routes(bs, local, seed, rank=0):
-    """Expert ids of the `bs` tokens of `rank`.
+def profile_routes(bs, local, seed, profile, rank=0):
+    """Expert ids of the `bs` tokens of `rank`, for one slice of the table of the paradigm.
 
     Every rank builds the whole load and keeps its own tokens, so all ranks agree without
     exchanging the routes. The seed only decides which rank owns which token; the row counts of
@@ -61,7 +64,7 @@ def p99_routes(bs, local, seed, rank=0):
     """
     generator = torch.Generator().manual_seed(seed)
     tokens = RANKS * bs
-    remaining = slot_targets(local, tokens * TOPK)
+    remaining = slot_targets(local, tokens * TOPK, profile)
     ids = torch.empty((tokens, TOPK), dtype=torch.int32)
     for token in torch.randperm(tokens, generator=generator).tolist():
         chosen = []
@@ -74,6 +77,16 @@ def p99_routes(bs, local, seed, rank=0):
             chosen.append(slot)
         ids[token] = torch.tensor(chosen, dtype=torch.int32)
     return ids[rank * bs:(rank + 1) * bs]
+
+
+def p99_routes(bs, local, seed, rank=0):
+    """The P99 slice: peak-to-average 1.7."""
+    return profile_routes(bs, local, seed, P99, rank)
+
+
+def p90_routes(bs, local, seed, rank=0):
+    """The P90 slice: peak-to-average 1.475."""
+    return profile_routes(bs, local, seed, P90, rank)
 
 
 def route_profile(ids, local):

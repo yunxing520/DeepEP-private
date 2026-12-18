@@ -1,0 +1,72 @@
+{
+ "rank": 0,
+ "iteration": 3,
+ "fine": true,
+ "stages": [
+  {
+   "stage": "quant 量化",
+   "units": 1,
+   "envelope_us": 1.9,
+   "compute_core_us": 1.9,
+   "idle_core_us": 0.0,
+   "compute_share": 1.0
+  },
+  {
+   "stage": "send dispatch 分发发送",
+   "units": 15,
+   "envelope_us": 13.9,
+   "compute_core_us": 171.0,
+   "idle_core_us": 0.0,
+   "compute_share": 1.0
+  },
+  {
+   "stage": "map 建索引",
+   "units": 56,
+   "envelope_us": 1.8,
+   "compute_core_us": 25.8,
+   "idle_core_us": 0.0,
+   "compute_share": 1.0
+  },
+  {
+   "stage": "move gather 搬移",
+   "units": 56,
+   "envelope_us": 1.8,
+   "compute_core_us": 24.5,
+   "idle_core_us": 0.0,
+   "compute_share": 1.0
+  },
+  {
+   "stage": "epilogue1 激活量化",
+   "units": 56,
+   "envelope_us": 2.2,
+   "compute_core_us": 44.9,
+   "idle_core_us": 6.9,
+   "compute_share": 0.868
+  },
+  {
+   "stage": "epilogue2 回传量化",
+   "units": 56,
+   "envelope_us": 3.1,
+   "compute_core_us": 40.5,
+   "idle_core_us": 9.9,
+   "compute_share": 0.803
+  },
+  {
+   "stage": "send return 回传发送",
+   "units": 15,
+   "envelope_us": 9.3,
+   "compute_core_us": 104.0,
+   "idle_core_us": 0.0,
+   "compute_share": 1.0
+  },
+  {
+   "stage": "reduce 归约",
+   "units": 56,
+   "envelope_us": 8.6,
+   "compute_core_us": 31.6,
+   "idle_core_us": 17.2,
+   "compute_share": 0.647
+  }
+ ],
+ "forward_us": 145.0
+}

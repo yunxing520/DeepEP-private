@@ -32,9 +32,9 @@ from deep_ep_experimental.megamoe.int4_runtime import SHAPES
 from deep_ep_experimental.megamoe.paradigm import CacheControl, ClockAlign
 from liquid_ep16 import balanced_routes, projection, reference
 from bench_liquid_ep16 import TARGETS_US, make_buffer, percentile, prepare_case
-from p99_routes import P99, p99_routes, route_profile
+from p99_routes import P90, P99, PROFILES, p90_routes, p99_routes, route_profile
 
-LOADS = ("balanced", "unbalanced_p99")
+LOADS = ("balanced", "unbalanced_p99", "unbalanced_p90")
 # Environment switches of the forward that decide whether an item of the paradigm is in place.
 SWITCHES = ("DEEPEP_URMA_RETURN_CHUNKS", "DEEPEP_URMA_EXPERTS_PER_CHUNK", "DEEPEP_LIQUID_STATIC_GMM",
             "DEEPEP_LIQUID_STATIC_EPILOGUE", "DEEPEP_LIQUID_STATIC_QUANT", "DEEPEP_LIQUID_FUSED_DISPATCH",
@@ -59,10 +59,14 @@ def paradigm_info():
         "super_kernel": False,
         "static_kernel": "compiled per shape, arguments by value; not confirmed as the CANN StaticKernel mode",
         "rank_alignment": "A5 clock alignment: calibrate against rank 0, release at a common deadline",
-        "replay_discard": "first iterations of the timed loop",
+        # Paradigm revision of 2026-12-18 (SHA-256 442626b6...06ad): "when replaying, discard the first
+        # three repeated calls of every replay". Every timed replay of this bench holds one call and
+        # is preceded by the cache refresh, so the first three timed replays are dropped.
+        "replay_discard": "first three timed replays; one operator call per replay",
+        "document_sha256": "442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad",
         "quick_points": [1, 448],
         "sweep": "TokenPerRank 1..512: every point up to 16, then every 8",
-        "unbalanced_load": dict(P99),
+        "unbalanced_load": {name: dict(profile) for name, profile in PROFILES.items()},
         "switches": switches,
     }
 
@@ -103,7 +107,8 @@ def run_point(prepared, buf, rank, group, bs, load, args):
         if load == "balanced":
             ids = balanced_routes(bs, rank, local)
         else:
-            ids = p99_routes(bs, local, 20261207 + bs, rank)
+            builder = p99_routes if load == "unbalanced_p99" else p90_routes
+            ids = builder(bs, local, 20261207 + bs, rank)
         buf.topk_idx[:bs].copy_(ids)
         buf.topk_weights[:bs].copy_(probs)
         y = torch.empty_like(x, device=buf.x.device)
@@ -167,8 +172,10 @@ def run_point(prepared, buf, rank, group, bs, load, args):
                 torch.npu.synchronize()
                 marks.append(trace.buffer.clone())
         if marks is not None:
-            os.makedirs(os.path.join(args.output, "trace"), exist_ok=True)
-            torch.save(torch.stack(marks), os.path.join(args.output, "trace", f"rank{rank}.pt"))
+            # standard_bench.py names a folder per point; a plain run keeps the single "trace" folder.
+            folder = os.path.join(args.output, "trace", getattr(args, "trace_name", ""))
+            os.makedirs(folder, exist_ok=True)
+            torch.save(torch.stack(marks), os.path.join(folder, f"rank{rank}.pt"))
         torch.npu.synchronize()
         wall = (time.perf_counter() - wall) / args.iters * 1e6
         info = align.metadata()
