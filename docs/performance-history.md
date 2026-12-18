@@ -2,6 +2,21 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-18 · EP16 验收脚本与逐卡数据复核
+
+下表和[逐次统计](ep16-p90-20261218.csv)对应基线 `500c85f` 与首段回传版 `92ee634`。本次补充[逐卡原始耗时](ep16-p90-20261218-ranks.csv)，每行保留一次 replay 的 23 次完整前向耗时及末次输出错误数。按 `run`、`case`、`bs`、`load` 分组，对每次调用取 16 卡最大值，舍弃第 1～3 次，计算 P50、P90、P95、P99。重新解析 256 份 profiler 表，共 5,888 次逐卡计时，逐次结果、分位数、路由及两版内核哈希均与归档一致。8 个场景的 P50、P95 均下降，基线共卡限制了收益判断。
+
+[启动脚本](../experiments/megamoe/scripts/run_mega_ep16.sh)在一次 EP16 占卡期间运行[测试入口](../experiments/megamoe/tests/w4a8/bench_mega_ep16.py)，按批次分组采集并生成 Markdown、CSV 和 ZIP。`--no-trace` 运行 8 个均衡和 P90 场景。`--full` 运行 case3、case4 的均衡和合成 P99，BS 为 1～16 及 32～512（步长 32），共 128 个场景。静态 URMA 的准备、前向和计时器共用 BS 1～512 的容量检查。
+
+本地 W4A8、运行时及公开 API 测试共 176 项通过。全量模式已离线验证内核库及 128 组路由。分组解析和报告导出使用上面的历史采集数据复核。新增 BS 的设备精度和全量 P99 耗时待上板验证。
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m pytest -q \
+    experiments/megamoe/tests/w4a8 experiments/megamoe/tests/test_megamoe_runtime.py \
+    experiments/megamoe/tests/test_public_api.py
+bash experiments/megamoe/scripts/run_mega_ep16.sh --prepare-only --full --no-trace
+```
+
 ## 2026-12-18 · EP16 首段回传与 GMM2 并行
 
 基线 `500c85f`。在 `liquid_gmm.hpp` 由 FIX 发布首批专家结果，`exchange.hpp` 的 28 个 AIV1 量化最多四分之一的行，15 个 AIV1 通过 SHMEM PUT 回传首段。按来源和专家前缀衔接其余三段，`int4_urma.py` 为写回与发送增加两个计数器。小 BS 走原短路径。逐核图脚本识别独立的首段量化、等待与提交事件。

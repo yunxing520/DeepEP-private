@@ -596,7 +596,7 @@ class SymmBuffer:
                 if self.mma_type == "int8xint4":
                     from .int4_runtime import check_batch
 
-                    check_batch(bs, self.num_max_tokens_per_rank)
+                    check_batch(bs, self.num_max_tokens_per_rank, schedule=self.schedule)
                 else:
                     integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
@@ -710,7 +710,7 @@ class SymmBuffer:
             if not self.timer_enabled:
                 raise RuntimeError("INT8xINT4 tracing requires schedule='static'")
             if bs is not None:
-                check_batch(bs, self.num_max_tokens_per_rank)
+                check_batch(bs, self.num_max_tokens_per_rank, schedule=self.schedule)
             return torch.zeros(TRACE_SHAPE, dtype=torch.int64, device=self._device)
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")

@@ -11,6 +11,10 @@ from deep_ep_experimental.megamoe.int4_runtime import Routes, check_batch
 
 
 def test_batch_ranges_and_capacity():
+    for bs in range(1, 513):
+        check_batch(bs, bs, schedule="static")
+        with pytest.raises(ValueError, match="capacity"):
+            check_batch(bs, bs - 1, schedule="static")
     for bs in (*range(1, 11), *range(448, 513)):
         check_batch(bs, bs)
         check_batch(bs, 512)

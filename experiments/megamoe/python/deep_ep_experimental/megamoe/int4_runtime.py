@@ -23,8 +23,11 @@ LARGE_BATCHES = range(448, 513)
 TRACE_SHAPE = (12, 84, 192)
 
 
-def check_batch(bs, capacity):
-    if type(bs) is not int or bs > capacity or (bs not in SMALL_BATCHES and bs not in LARGE_BATCHES):
+def check_batch(bs, capacity, *, schedule=None):
+    if type(bs) is not int or not 1 <= bs <= min(capacity, 512):
+        raise ValueError(f"Expected integer BS in [1, 512] within capacity {capacity}, got {bs}")
+    # Static URMA switches at 80 slots and supports partial tiles above that threshold.
+    if schedule != "static" and bs not in SMALL_BATCHES and bs not in LARGE_BATCHES:
         raise ValueError(f"Expected integer BS in [1, 10] or [448, 512] within capacity {capacity}, got {bs}")
 
 
@@ -136,7 +139,7 @@ def _inputs(buf, bs, x):
     import torch
 
     capacity, hidden = buf.num_max_tokens_per_rank, buf.hidden
-    check_batch(bs, capacity)
+    check_batch(bs, capacity, schedule=buf.schedule)
     device = buf._device
     _tensor(buf.topk_idx, "topk_idx", device, (torch.int32, torch.int64), (capacity, 8))
     _tensor(buf.topk_weights, "topk_weights", device, (torch.float32,), (capacity, 8))
