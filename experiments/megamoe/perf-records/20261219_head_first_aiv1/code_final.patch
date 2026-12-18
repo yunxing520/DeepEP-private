@@ -1,0 +1,222 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index f77de4c..417c9ac 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -68,8 +68,16 @@ constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
+ constexpr int headSignal = 64;
+ constexpr int tailSignal = 72;
+ constexpr int returnSignal = 80;
++// The rows of the second quarter of the destination's experts form the
++// middle cut. Its own signal lets Gather start before the last half lands.
++constexpr int middleSignal = 88;
++// The queue serves the edges of a rank in a fixed order, so a large cut
++// posted behind another edge's head delays it. A sender holds the larger
++// cuts for this many microseconds after its head signal.
++constexpr int headDelayUs = 24;
++constexpr int senders = 15;
+ static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
+-              returnSignal + sizeof(uint64_t) <= signalStride);
++              returnSignal + sizeof(uint64_t) <= signalStride && middleSignal + sizeof(uint64_t) <= signalStride);
+ 
+ __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
+ {
+@@ -111,7 +119,23 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+     LIQUID_TRACE_MARK(12);
+     PublishEpoch(base, w.rank, peer, headSignal);
+     LIQUID_TRACE_MARK(13);
+-    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (rows - head) * w.width, peer);
++    // Let every head of this rank reach the wire before the larger cuts
++    // of this edge are posted behind it.
++    {
++        const uint64_t leave = asc_get_system_cycle() + 1000 * headDelayUs;
++        while (asc_get_system_cycle() < leave) {}
++    }
++    // The rows of the second quarter of the destination's experts form the
++    // middle cut, which AIV1 gathers before the last half has landed.
++    const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
++    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width,
++                     (middle - head) * w.width, peer);
++    PublishEpoch(base, w.rank, peer, middleSignal);
++#ifdef DEEPEP_LIQUID_TRACE
++    asc_store_dev(timer.record + 23, asc_get_system_cycle());
++#endif
++    MegaMoeUrma::Put(base, target + middle * w.width, codes + (first + middle) * w.width,
++                     (rows - middle) * w.width, peer);
+     LIQUID_TRACE_MARK(14);
+     PublishEpoch(base, w.rank, peer, tailSignal);
+     LIQUID_TRACE_MARK(3);
+@@ -123,17 +147,19 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+ #endif
+ }
+ 
+-__aicore__ inline void WaitDispatchTail(__gm__ uint8_t* base, Wire w, int owner LIQUID_TRACE_PARAM)
++// The middle cut gates the first AIV1 gather, the tail signal the second.
++__aicore__ inline void WaitDispatchCut(__gm__ uint8_t* base, Wire w, int owner, int offset LIQUID_TRACE_PARAM)
+ {
+     const int peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
+     const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+ #ifdef DEEPEP_LIQUID_TRACE
+     auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
+-    asc_store_dev(record + 6, asc_get_system_cycle());
++    const int word = offset == middleSignal ? 6 : 19;
++    asc_store_dev(record + word, asc_get_system_cycle());
+ #endif
+-    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + tailSignal, sequence);
++    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + offset, sequence);
+ #ifdef DEEPEP_LIQUID_TRACE
+-    asc_store_dev(record + 8, asc_get_system_cycle());
++    asc_store_dev(record + word + 2, asc_get_system_cycle());
+ #endif
+ }
+ 
+@@ -1055,8 +1081,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     const int k = w.width;
+     auto* gathered = completion + gatherCounter * readyStride;
+     auto* received = completion + peerCounter * readyStride;
++    auto* receivedMiddle = completion + (gmm::returnCounter + 1) * readyStride;
+ #ifdef __DAV_C310_VEC__
+-    if (get_subblockid() == 1 && get_block_idx() <= returnCounter)
++    if (get_subblockid() == 1 && get_block_idx() <= gmm::returnCounter + 1)
+         AscendC::WriteGmBypassDCache(completion + get_block_idx() * readyStride, 0);
+ #endif
+     AscendC::SyncAll<false>();
+@@ -1064,38 +1091,52 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     if (get_subblockid() == 1) {
+         const int worker = get_block_idx();
+         const int workers = get_block_num();
+-        // AIV1 waits for incoming payloads and gathers the tail
+-        // while AIV0 expands the FC1 weights and Cube consumes the head.
++        // AIV1 gathers the middle cut as soon as its signal arrives and the
++        // last half once the tail signal arrives, while AIV0 expands the FC1
++        // weights and Cube consumes the head.
+ #ifdef DEEPEP_LIQUID_TRACE
+         auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;
+         asc_store_dev(record + 4, asc_get_system_cycle());
+ #endif
++        auto* inbox = base + w.Inbox();
++        auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
++        auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
++        int begin = ends[HeadExperts(experts) - 1];
++        const int middle = ends[MiddleExperts(experts) - 1];
+         if (worker < 15) {
+-            WaitDispatchTail(base, w, worker LIQUID_TRACE_ARG);
+-            AscendC::AtomicAdd(received, 1);
++            WaitDispatchCut(base, w, worker, middleSignal LIQUID_TRACE_ARG);
++            AscendC::AtomicAdd(receivedMiddle, 1);
+         }
+-        while (AscendC::ReadGmBypassDCache(received) < 15) {}
++        while (AscendC::ReadGmBypassDCache(receivedMiddle) < senders) {}
+         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+-        auto* inbox = base + w.Inbox();
+-        auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
+-        auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
+ #ifdef DEEPEP_LIQUID_TRACE
+         asc_store_dev(record + 2, asc_get_system_cycle());
+ #endif
+-        int begin = ends[HeadExperts(experts) - 1];
+-        for (int cut = 0; cut < 2; ++cut) {
+-            const int end = ends[(cut == 0 ? MiddleExperts(experts) : experts) - 1];
+-            GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+-                       prefix, index, w, begin, end, worker, workers);
+-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+-            AscendC::AtomicAdd(gathered + cut * readyStride, 1);
+-            begin = end;
++        GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
++                   prefix, index, w, begin, middle, worker, workers);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
++        AscendC::AtomicAdd(gathered, 1);
+ #ifdef DEEPEP_LIQUID_TRACE
+-            asc_store_dev(record + (cut == 0 ? 5 : 3), asc_get_system_cycle());
++        asc_store_dev(record + 5, asc_get_system_cycle());
+ #endif
++        begin = middle;
++        if (worker < 15) {
++            WaitDispatchCut(base, w, worker, tailSignal LIQUID_TRACE_ARG);
++            AscendC::AtomicAdd(received, 1);
+         }
++        while (AscendC::ReadGmBypassDCache(received) < senders) {}
++        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
++        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
++        GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
++                   prefix, index, w, begin, ends[experts - 1], worker, workers);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
++        AscendC::AtomicAdd(gathered + readyStride, 1);
++#ifdef DEEPEP_LIQUID_TRACE
++        asc_store_dev(record + 3, asc_get_system_cycle());
++#endif
+         Activate(dot, ends, experts, n / 2, k, channels, rowScales, expertIds, smooth, codes, scales,
+                  completion LIQUID_TRACE_ARG);
+         if (worker < 15) DrainDispatch(w, worker LIQUID_TRACE_ARG);
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+index 8cca403..0ec109d 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -160,8 +160,9 @@ class UrmaPlan:
+             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
+             dot = index.new_empty((rows, width))
+             # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
+-            # Two more counters protect FC2 head reads and outbound PUTs.
+-            completion = index.new_empty((21, 32))
++            # Two more counters protect FC2 head reads and outbound PUTs, one
++            # counts the middle dispatch cut.
++            completion = index.new_empty((22, 32))
+             lib.liquid_gmm_activation(
+                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
+                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
+diff --git a/experiments/megamoe/scripts/export_liquid_trace.py b/experiments/megamoe/scripts/export_liquid_trace.py
+index d6cf8a1..a059b09 100644
+--- a/experiments/megamoe/scripts/export_liquid_trace.py
++++ b/experiments/megamoe/scripts/export_liquid_trace.py
+@@ -130,19 +130,23 @@ def decode(path, case, bs, rank):
+                         head_rows, tail_rows = map(int, rec[15:17])
+                         ticks = [start, int(rec[2]), *map(int, rec[9:15]), *map(int, rec[3:5]), stop]
+                         names = ("Epoch", "Read prefix", "Submit prefix", "Submit scales",
+-                                 f"Submit head ({head_rows} rows)", "Submit head signal",
+-                                 f"Submit tail ({tail_rows} rows)", "Submit tail signal", "Wait head", "Exit")
+-                    resume, quiet, done = map(int, rec[6:9])
+-                    if rec[17]:
+-                        draining, drained = map(int, rec[17:19])
+-                        if not stop <= resume <= done <= activation[lane, 1] <= draining <= drained:
+-                            raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
+-                        tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
+-                    else:
+-                        if not stop <= resume <= quiet <= done:
+-                            raise ValueError(f"{path}: invalid tail completion on peer {peer}")
+-                        tail = (("Quiet", resume, quiet), ("Wait tail", quiet, done))
+-                    for label, left, right in tail:
++                                 f"Submit head ({head_rows} rows)", "Head signal", "Tail posted", "Tail signal",
++                                 "Wait head", "Exit")
++                        if rec[23]:
++                            # 23: the middle cut and its signal are posted.
++                            ticks = [*ticks[:7], int(rec[23]), *ticks[7:]]
++                            names = (*names[:6], "Middle posted", *names[6:])
++                    # The AIV1 owner of this peer waits for the middle cut (6 -> 8) and the
++                    # tail (19 -> 21), then drains the queue (17 -> 18).
++                    waits = []
++                    if rec[6] and rec[8] > rec[6]:
++                        waits.append(("Wait middle", int(rec[6]), int(rec[8])))
++                    if rec[17] and rec[18] > rec[17]:
++                        waits.append(("Quiet", int(rec[17]), int(rec[18])))
++                    ends = [right for _, _, right in waits]
++                    if any(right < left for _, left, right in waits) or ends != sorted(ends):
++                        raise ValueError(f"{path}: invalid waits on peer {peer}: {waits}")
++                    for label, left, right in waits:
+                         events.append((stage, "Peer", peer, label, left, right))
+                         events.append((stage, "Vector", 2 * lane + 1, f"{label} · peer {peer}", left, right))
+                 if stage == "Return" and pipelined:
+@@ -244,6 +248,11 @@ def decode(path, case, bs, rank):
+                             raise ValueError(f"{path}: invalid middle gather on AIV1 {lane}")
+                         events.append((stage, "Vector", vector, "Middle", begin, middle))
+                         begin = middle
++                    # With the middle cut, the tail signal is awaited between the two gathers.
++                    waiting = [int(raw[STAGES.index("Dispatch"), lane, k]) for k in (19, 21)] if lane < 15 else [0, 0]
++                    if waiting[0] and begin <= waiting[0] <= waiting[1] <= end:
++                        events.append((stage, "Vector", vector, "Wait tail", waiting[0], waiting[1]))
++                        begin = waiting[1]
+                     events.append((stage, "Vector", vector, "Tail", begin, end))
+     if fused_down:
+         # Attribute the overlap to FC2 from its first Cube entry. Per-lane

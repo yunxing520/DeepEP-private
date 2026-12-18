@@ -130,19 +130,23 @@ def decode(path, case, bs, rank):
                         head_rows, tail_rows = map(int, rec[15:17])
                         ticks = [start, int(rec[2]), *map(int, rec[9:15]), *map(int, rec[3:5]), stop]
                         names = ("Epoch", "Read prefix", "Submit prefix", "Submit scales",
-                                 f"Submit head ({head_rows} rows)", "Submit head signal",
-                                 f"Submit tail ({tail_rows} rows)", "Submit tail signal", "Wait head", "Exit")
-                    resume, quiet, done = map(int, rec[6:9])
-                    if rec[17]:
-                        draining, drained = map(int, rec[17:19])
-                        if not stop <= resume <= done <= activation[lane, 1] <= draining <= drained:
-                            raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
-                        tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
-                    else:
-                        if not stop <= resume <= quiet <= done:
-                            raise ValueError(f"{path}: invalid tail completion on peer {peer}")
-                        tail = (("Quiet", resume, quiet), ("Wait tail", quiet, done))
-                    for label, left, right in tail:
+                                 f"Submit head ({head_rows} rows)", "Head signal", "Tail posted", "Tail signal",
+                                 "Wait head", "Exit")
+                        if rec[23]:
+                            # 23: the middle cut and its signal are posted.
+                            ticks = [*ticks[:7], int(rec[23]), *ticks[7:]]
+                            names = (*names[:6], "Middle posted", *names[6:])
+                    # The AIV1 owner of this peer waits for the middle cut (6 -> 8) and the
+                    # tail (19 -> 21), then drains the queue (17 -> 18).
+                    waits = []
+                    if rec[6] and rec[8] > rec[6]:
+                        waits.append(("Wait middle", int(rec[6]), int(rec[8])))
+                    if rec[17] and rec[18] > rec[17]:
+                        waits.append(("Quiet", int(rec[17]), int(rec[18])))
+                    ends = [right for _, _, right in waits]
+                    if any(right < left for _, left, right in waits) or ends != sorted(ends):
+                        raise ValueError(f"{path}: invalid waits on peer {peer}: {waits}")
+                    for label, left, right in waits:
                         events.append((stage, "Peer", peer, label, left, right))
                         events.append((stage, "Vector", 2 * lane + 1, f"{label} · peer {peer}", left, right))
                 if stage == "Return" and pipelined:
@@ -244,6 +248,11 @@ def decode(path, case, bs, rank):
                             raise ValueError(f"{path}: invalid middle gather on AIV1 {lane}")
                         events.append((stage, "Vector", vector, "Middle", begin, middle))
                         begin = middle
+                    # With the middle cut, the tail signal is awaited between the two gathers.
+                    waiting = [int(raw[STAGES.index("Dispatch"), lane, k]) for k in (19, 21)] if lane < 15 else [0, 0]
+                    if waiting[0] and begin <= waiting[0] <= waiting[1] <= end:
+                        events.append((stage, "Vector", vector, "Wait tail", waiting[0], waiting[1]))
+                        begin = waiting[1]
                     events.append((stage, "Vector", vector, "Tail", begin, end))
     if fused_down:
         # Attribute the overlap to FC2 from its first Cube entry. Per-lane

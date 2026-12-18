@@ -160,8 +160,9 @@ class UrmaPlan:
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
             # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
-            # Two more counters protect FC2 head reads and outbound PUTs.
-            completion = index.new_empty((21, 32))
+            # Two more counters protect FC2 head reads and outbound PUTs, one
+            # counts the middle dispatch cut.
+            completion = index.new_empty((22, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),

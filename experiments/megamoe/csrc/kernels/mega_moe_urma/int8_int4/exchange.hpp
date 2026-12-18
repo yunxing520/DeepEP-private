@@ -68,8 +68,16 @@ constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
 constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
+// The rows of the second quarter of the destination's experts form the
+// middle cut. Its own signal lets Gather start before the last half lands.
+constexpr int middleSignal = 88;
+// The queue serves the edges of a rank in a fixed order, so a large cut
+// posted behind another edge's head delays it. A sender holds the larger
+// cuts for this many microseconds after its head signal.
+constexpr int headDelayUs = 24;
+constexpr int senders = 15;
 static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
-              returnSignal + sizeof(uint64_t) <= signalStride);
+              returnSignal + sizeof(uint64_t) <= signalStride && middleSignal + sizeof(uint64_t) <= signalStride);
 
 __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
 {
@@ -111,7 +119,23 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     LIQUID_TRACE_MARK(12);
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
-    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (rows - head) * w.width, peer);
+    // Let every head of this rank reach the wire before the larger cuts
+    // of this edge are posted behind it.
+    {
+        const uint64_t leave = asc_get_system_cycle() + 1000 * headDelayUs;
+        while (asc_get_system_cycle() < leave) {}
+    }
+    // The rows of the second quarter of the destination's experts form the
+    // middle cut, which AIV1 gathers before the last half has landed.
+    const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
+    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width,
+                     (middle - head) * w.width, peer);
+    PublishEpoch(base, w.rank, peer, middleSignal);
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(timer.record + 23, asc_get_system_cycle());
+#endif
+    MegaMoeUrma::Put(base, target + middle * w.width, codes + (first + middle) * w.width,
+                     (rows - middle) * w.width, peer);
     LIQUID_TRACE_MARK(14);
     PublishEpoch(base, w.rank, peer, tailSignal);
     LIQUID_TRACE_MARK(3);
@@ -123,17 +147,19 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
 #endif
 }
 
-__aicore__ inline void WaitDispatchTail(__gm__ uint8_t* base, Wire w, int owner LIQUID_TRACE_PARAM)
+// The middle cut gates the first AIV1 gather, the tail signal the second.
+__aicore__ inline void WaitDispatchCut(__gm__ uint8_t* base, Wire w, int owner, int offset LIQUID_TRACE_PARAM)
 {
     const int peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
     const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
 #ifdef DEEPEP_LIQUID_TRACE
     auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
-    asc_store_dev(record + 6, asc_get_system_cycle());
+    const int word = offset == middleSignal ? 6 : 19;
+    asc_store_dev(record + word, asc_get_system_cycle());
 #endif
-    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + tailSignal, sequence);
+    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + offset, sequence);
 #ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(record + 8, asc_get_system_cycle());
+    asc_store_dev(record + word + 2, asc_get_system_cycle());
 #endif
 }
 
@@ -1055,8 +1081,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int k = w.width;
     auto* gathered = completion + gatherCounter * readyStride;
     auto* received = completion + peerCounter * readyStride;
+    auto* receivedMiddle = completion + (gmm::returnCounter + 1) * readyStride;
 #ifdef __DAV_C310_VEC__
-    if (get_subblockid() == 1 && get_block_idx() <= returnCounter)
+    if (get_subblockid() == 1 && get_block_idx() <= gmm::returnCounter + 1)
         AscendC::WriteGmBypassDCache(completion + get_block_idx() * readyStride, 0);
 #endif
     AscendC::SyncAll<false>();
@@ -1064,38 +1091,52 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     if (get_subblockid() == 1) {
         const int worker = get_block_idx();
         const int workers = get_block_num();
-        // AIV1 waits for incoming payloads and gathers the tail
-        // while AIV0 expands the FC1 weights and Cube consumes the head.
+        // AIV1 gathers the middle cut as soon as its signal arrives and the
+        // last half once the tail signal arrives, while AIV0 expands the FC1
+        // weights and Cube consumes the head.
 #ifdef DEEPEP_LIQUID_TRACE
         auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;
         asc_store_dev(record + 4, asc_get_system_cycle());
 #endif
-        if (worker < 15) {
-            WaitDispatchTail(base, w, worker LIQUID_TRACE_ARG);
-            AscendC::AtomicAdd(received, 1);
-        }
-        while (AscendC::ReadGmBypassDCache(received) < 15) {}
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
         auto* inbox = base + w.Inbox();
         auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
         auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
+        int begin = ends[HeadExperts(experts) - 1];
+        const int middle = ends[MiddleExperts(experts) - 1];
+        if (worker < 15) {
+            WaitDispatchCut(base, w, worker, middleSignal LIQUID_TRACE_ARG);
+            AscendC::AtomicAdd(receivedMiddle, 1);
+        }
+        while (AscendC::ReadGmBypassDCache(receivedMiddle) < senders) {}
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(record + 2, asc_get_system_cycle());
 #endif
-        int begin = ends[HeadExperts(experts) - 1];
-        for (int cut = 0; cut < 2; ++cut) {
-            const int end = ends[(cut == 0 ? MiddleExperts(experts) : experts) - 1];
-            GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
-                       prefix, index, w, begin, end, worker, workers);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
-            AscendC::AtomicAdd(gathered + cut * readyStride, 1);
-            begin = end;
+        GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+                   prefix, index, w, begin, middle, worker, workers);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::AtomicAdd(gathered, 1);
 #ifdef DEEPEP_LIQUID_TRACE
-            asc_store_dev(record + (cut == 0 ? 5 : 3), asc_get_system_cycle());
+        asc_store_dev(record + 5, asc_get_system_cycle());
 #endif
+        begin = middle;
+        if (worker < 15) {
+            WaitDispatchCut(base, w, worker, tailSignal LIQUID_TRACE_ARG);
+            AscendC::AtomicAdd(received, 1);
         }
+        while (AscendC::ReadGmBypassDCache(received) < senders) {}
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+        GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+                   prefix, index, w, begin, ends[experts - 1], worker, workers);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::AtomicAdd(gathered + readyStride, 1);
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(record + 3, asc_get_system_cycle());
+#endif
         Activate(dot, ends, experts, n / 2, k, channels, rowScales, expertIds, smooth, codes, scales,
                  completion LIQUID_TRACE_ARG);
         if (worker < 15) DrainDispatch(w, worker LIQUID_TRACE_ARG);
