@@ -1,0 +1,727 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index 9195a69..fe99ca4 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -67,6 +67,8 @@ constexpr int tailSignal = 72;
+ constexpr int returnSignal = 80;
+ static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
+               returnSignal + sizeof(uint64_t) <= signalStride);
++// The senders order every head before every tail (see PostDispatch).
++constexpr bool headsFirst = false;
+ 
+ __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
+ {
+@@ -108,6 +110,19 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+     LIQUID_TRACE_MARK(12);
+     PublishEpoch(base, w.rank, peer, headSignal);
+     LIQUID_TRACE_MARK(13);
++    // All edges share one QP, served in submission order. The heads of every
++    // peer edge precede every tail, so each destination can start its head
++    // experts while the tails of the other edges are still in flight. The
++    // hard barrier needs every AIV of the die, so the 15 senders count on the
++    // epoch slot of our own rank, which no peer edge ever uses.
++    if constexpr (headsFirst) {
++        __gm__ int32_t* senders = reinterpret_cast<__gm__ int32_t*>(base + (16 + w.rank) * signalStride + 96);
++        // Ticket barrier: a round is complete once the counter reaches the next
++        // multiple of 15 above this core's ticket. Short batches skip the
++        // barrier, so the counter counts large calls only and never resets.
++        const int ticket = AscendC::AtomicAdd(senders, 1);
++        while (AscendC::ReadGmBypassDCache(senders) < (ticket / 15 + 1) * 15) {}
++    }
+     MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (rows - head) * w.width, peer);
+     LIQUID_TRACE_MARK(14);
+     PublishEpoch(base, w.rank, peer, tailSignal);
+@@ -724,65 +739,89 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
+     return cut ? ReadGmBypassDCache(prefix + cut - 1) - first : 0;
+ }
+ 
+-// A hot expert can fill most of a rank. Limit the single-AIV work to
+-// a quarter of the rows, and never read past the FC2 FIX boundary.
+-__aicore__ inline int ReturnHeadEnd(__gm__ int64_t* groups, int local)
+-{
+-    const int fixed = groups[gmm::HeadExperts(local) - 1];
+-    const int budget = (groups[local - 1] + 3) / 4;
+-    return fixed < budget ? fixed : budget;
+-}
++// Return state shared by the cuts of one AIV1. Counts come from the peer's own
++// expert ends, as received with its dispatch rows.
++struct ReturnContext {
++    __gm__ uint8_t* base;
++    __gm__ int32_t* dot;
++    __gm__ float* channels;
++    __gm__ float* rowScales;
++    __gm__ int32_t* expertIds;
++    __gm__ int64_t* groups;
++    __gm__ int32_t* destinations;
++    __gm__ int8_t* codes;
++    __gm__ float* scales;
++    __gm__ int32_t* completion;
++    __gm__ int32_t* counts;
++    int first;
++    int begin;
++    int peer;
++    int experts;
++    int row;
++    int sent;
++    Wire w;
++};
+ 
+-// Start sending the first rows while Cube and AIV0 still work on FC2.
+-// The other cuts use all 56 AIVs after MIX. The source buffers are shared
+-// with Gather, so all FC1 and SwiGLU readers must retire before reuse.
+-__aicore__ inline void ReturnHead(__gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels,
+-    __gm__ float* rowScales, __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
+-    __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion, Wire w LIQUID_TRACE_PARAM)
++// Quantize and send one FC2 cut inside MIX, as soon as all Cubes have fixed
++// its rows. The source buffers are shared with Gather, so all FC1 and SwiGLU
++// readers of the cut must retire before reuse. Every AIV1 calls this for
++// every cut in order, including empty ones, because of the two barriers.
++__aicore__ inline void ReturnCut(ReturnContext& c, int cut LIQUID_TRACE_PARAM)
+ {
+     const int worker = get_block_idx();
+     const int workers = get_block_num();
+-    LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, blocks + worker);
+-    asc_sync_intra_wait(PIPE_MTE2, gmm::firstFixFlag);
++#ifdef DEEPEP_LIQUID_TRACE
++    struct Marks {
++        __gm__ int64_t* record;
++        __aicore__ inline void mark(int index) { asc_store_dev(record + index, asc_get_system_cycle()); }
++    } timer{trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker) * TraceSpan::words};
++#endif
++    asc_sync_intra_wait(PIPE_MTE2, gmm::firstFixFlag + cut);
+     SetFlag<HardEvent::MTE2_S>(0);
+     WaitFlag<HardEvent::MTE2_S>(0);
+-    auto* fixed = completion + gmm::downCounter * gmm::readyStride;
++    auto* fixed = c.completion + (gmm::fc2Counter + cut) * gmm::readyStride;
+     AtomicAdd(fixed, 1);
+     while (ReadGmBypassDCache(fixed) < workers) {}
+     SetFlag<HardEvent::S_MTE2>(0);
+     WaitFlag<HardEvent::S_MTE2>(0);
+-    const int end = ReturnHeadEnd(groups, w.local);
+-    LIQUID_TRACE_MARK(2);
+-    row_quant::ProjectRows<Return>(dot, channels, rowScales, expertIds, nullptr, codes, scales,
+-                                   destinations, 0, end, w.width, worker, workers);
++    if (cut == 0) LIQUID_TRACE_MARK(2);
++    LIQUID_TRACE_MARK(6 + 2 * cut);
++    const int end = c.groups[(cut + 1) * c.experts / gmm::parts - 1];
++    row_quant::ProjectRows<Return>(c.dot, c.channels, c.rowScales, c.expertIds, nullptr, c.codes, c.scales,
++                                   c.destinations, c.row, end, c.w.width, worker, workers);
++    c.row = end;
++    // Every stripe, including an empty one, contributes before a peer row leaves.
+     SetFlag<HardEvent::MTE3_S>(0);
+     WaitFlag<HardEvent::MTE3_S>(0);
+-    LIQUID_TRACE_MARK(3);
+-    auto* ready = completion + gmm::returnCounter * gmm::readyStride;
++    LIQUID_TRACE_MARK(7 + 2 * cut);
++    auto* ready = c.completion + gmm::returnCounter * gmm::readyStride;
+     AtomicAdd(ready, 1);
++    while (ReadGmBypassDCache(ready) < workers * (cut + 1)) {}
+     if (worker < 15) {
+-        const int peer = MegaMoeUrma::PeerForOwner(w.rank, worker);
+-        const int begin = w.rank * w.local;
+-        auto* prefix = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
+-        const int first = begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
+-        const int count = ReturnPrefix(prefix, expertIds, destinations, first, begin, peer, w.slots, end);
+-        while (ReadGmBypassDCache(ready) < workers) {}
+-        LIQUID_TRACE_MARK(4);
+-        MegaMoeUrma::Put(base, w.Return() + first * w.width,
+-            reinterpret_cast<__gm__ uint8_t*>(codes + peer * w.slots * w.width), count * w.width, peer);
++        const int limit = ReturnPrefix(c.counts, c.expertIds, c.destinations, c.first, c.begin, c.peer, c.w.slots, end);
++        if (limit > c.sent) {
++            MegaMoeUrma::Put(c.base, c.w.Return() + (c.first + c.sent) * c.w.width,
++                reinterpret_cast<__gm__ uint8_t*>(c.codes + (c.peer * c.w.slots + c.sent) * c.w.width),
++                (limit - c.sent) * c.w.width, c.peer);
++            c.sent = limit;
++        }
++        if (cut + 1 == gmm::inlineCuts) {
++            // Scales follow the last codes that MIX posts for this peer.
++            const int total = ReadGmBypassDCache(c.counts + c.begin + c.w.local - 1) - c.first;
++            MegaMoeUrma::Put(c.base, c.w.Return() + c.w.slots * c.w.width + c.first * 4,
++                reinterpret_cast<__gm__ uint8_t*>(c.scales + c.peer * c.w.slots), total * 4, c.peer);
++        }
+     }
+-#ifdef DEEPEP_LIQUID_TRACE
+-    asc_store_dev(timer.record + 5, static_cast<int64_t>(end * (worker + 1) / workers - end * worker / workers));
+-#endif
+ }
+ #endif
+ 
+-// Continue the QP0 stream started by ReturnHead. All scales are sent
+-// together once the last code for this peer is available.
++// MIX quantizes and sends every return cut. Finish the QP0 stream of each
++// peer: publish its signal behind the payloads, drain, and wait for theirs.
++// Rows that MIX left undone, if any, use all 56 AIVs in three cuts.
+ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
+     __gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+     __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
+-    __gm__ int8_t* codes, __gm__ float* scales, Wire w LIQUID_TRACE_PARAM)
++    __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion, Wire w LIQUID_TRACE_PARAM)
+ {
+     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+ #ifdef __DAV_C310_VEC__
+@@ -793,7 +832,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
+     auto* prefix = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
+     const int first = owner < 15 && begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
+     const int total = owner < 15 ? ReadGmBypassDCache(prefix + begin + w.local - 1) - first : 0;
+-    const int head = ReturnHeadEnd(groups, w.local);
++    // The progress word is final once MIX completed on this stream.
++    const int cuts = ReadGmBypassDCache(completion + gmm::progressCounter * gmm::readyStride);
++    const int head = cuts >= gmm::parts ? groups[w.local - 1] :
++        (cuts ? groups[cuts * w.local / gmm::parts - 1] : 0);
+     const int remaining = groups[w.local - 1] - head;
+     int sent = owner < 15 ? ReturnPrefix(prefix, expertIds, destinations, first, begin, peer, w.slots, head) : 0;
+     constexpr int parts = 3;
+@@ -806,10 +848,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
+     {
+         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
+ #ifdef DEEPEP_LIQUID_TRACE
+-        asc_store_dev(timer.record + 2, static_cast<int64_t>(parts));
++        asc_store_dev(timer.record + 2, static_cast<int64_t>(remaining ? parts : 0));
++        if (!remaining) firstReady = firstPosted = asc_get_system_cycle();
+ #endif
+         int row = head;
+-        for (int part = 1; part <= parts; ++part) {
++        // Nothing is left when MIX retired every cut; all AIVs agree on the word.
++        for (int part = 1; remaining && part <= parts; ++part) {
+             const int end = head + (part * remaining + parts - 1) / parts;
+ #ifdef DEEPEP_LIQUID_TRACE
+             const int mark = 3 + (part - 1) * 5;
+@@ -837,7 +881,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
+                     MegaMoeUrma::Put(base, w.Return() + dst * w.width,
+                         reinterpret_cast<__gm__ uint8_t*>(codes + src * w.width), (limit - sent) * w.width, peer);
+                 }
+-                // Include peers whose entire payload was posted by ReturnHead.
++                // Include peers whose entire payload was posted by an earlier cut.
+                 if (total && limit == total && (part == 1 || sent < total)) {
+ #ifdef DEEPEP_LIQUID_TRACE
+                     scaleStart = asc_get_system_cycle();
+@@ -882,11 +926,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
+ 
+ extern "C" void liquid_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
+     int32_t* expertIds, int64_t* groups, int32_t* destinations, int8_t* codes, float* scales,
+-    int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
++    int32_t* completion, int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
+ {
+     Wire w{rank, slots, width, local, capacitySlots};
+     LiquidReturn<<<blocks, nullptr, stream>>>(
+-        base, dot, channels, rowScales, expertIds, groups, destinations, codes, scales, w LIQUID_TRACE_ARG);
++        base, dot, channels, rowScales, expertIds, groups, destinations, codes, scales, completion,
++        w LIQUID_TRACE_ARG);
+ }
+ 
+ // Read the return inbox directly. One queue entry holds a token's valid
+@@ -1044,7 +1089,8 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
+     __gm__ uint8_t* base, __gm__ int32_t* prefix, __gm__ uint32_t* localQ, __gm__ float* localS,
+     __gm__ int32_t* index, __gm__ uint8_t* down, __gm__ uint8_t* downParams,
+-    __gm__ float* downChannels, Wire w LIQUID_TRACE_PARAM)
++    __gm__ float* downChannels, __gm__ int8_t* returnCodes, __gm__ float* returnScales,
++    Wire w LIQUID_TRACE_PARAM)
+ {
+     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+ #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+@@ -1055,8 +1101,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     auto* gathered = completion + gatherCounter * readyStride;
+     auto* received = completion + peerCounter * readyStride;
+ #ifdef __DAV_C310_VEC__
+-    if (get_subblockid() == 1 && get_block_idx() <= returnCounter)
+-        AscendC::WriteGmBypassDCache(completion + get_block_idx() * readyStride, 0);
++    if (get_subblockid() == 1) {
++        AscendC::WriteGmBypassDCache(completion + get_block_idx() * gmm::readyStride, 0);
++        if (get_block_idx() + get_block_num() <= gmm::progressCounter) {
++            AscendC::WriteGmBypassDCache(completion + (get_block_idx() + get_block_num()) * gmm::readyStride, 0);
++        }
++    }
+ #endif
+     AscendC::SyncAll<false>();
+ #ifdef __DAV_C310_VEC__
+@@ -1095,18 +1145,84 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+             asc_store_dev(record + (cut == 0 ? 5 : 3), asc_get_system_cycle());
+ #endif
+         }
+-        Activate(dot, ends, experts, n / 2, k, channels, rowScales, expertIds, smooth, codes, scales,
+-                 completion LIQUID_TRACE_ARG);
+-        if (worker < 15) DrainDispatch(w, worker LIQUID_TRACE_ARG);
+-        ReturnHead(base, dot, downChannels, scales, expertIds, ends, index, x, rowScales,
+-                   completion, w LIQUID_TRACE_ARG);
++        int row = 0;
++        // Return rows have their own buffers: FC1 of later chunks still reads x.
++        ReturnContext context{base, dot, downChannels, scales, expertIds, ends, index, returnCodes, returnScales,
++                              completion,
++                              reinterpret_cast<__gm__ int32_t*>(base + 4096) +
++                                  static_cast<int>(MegaMoeUrma::PeerForOwner(w.rank, worker)) * w.Experts(),
++                              0, w.rank * experts, static_cast<int>(MegaMoeUrma::PeerForOwner(w.rank, worker)),
++                              experts, 0, 0, w};
++        context.first = context.begin ? ReadGmBypassDCache(context.counts + context.begin - 1) : 0;
++        LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, blocks + worker);
++        {
++            LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
++            // Activate every chunk once its FC1 is fixed, then return the
++            // previous chunk while Cube and AIV0 still run the schedule.
++            for (int chunk = 0; chunk < gmm::waves; ++chunk) {
++                for (int part = chunk * gmm::chunkParts; part < (chunk + 1) * gmm::chunkParts; ++part) {
++                    gmm::ActivatePart(part, row, dot, ends, experts, n / 2, k, channels, rowScales, expertIds, smooth,
++                                      codes, scales, completion LIQUID_TRACE_ARG);
++                }
++                if (chunk == 0) {
++                    // Outgoing dispatch PUTs share QP0 with the return rows.
++                    if (worker < 15) DrainDispatch(w, worker LIQUID_TRACE_ARG);
++                } else {
++                    for (int cut = (chunk - 1) * gmm::chunkParts; cut < chunk * gmm::chunkParts; ++cut) {
++                        ReturnCut(context, cut LIQUID_TRACE_ARG);
++                    }
++                }
++            }
++            for (int cut = (gmm::waves - 1) * gmm::chunkParts; cut < gmm::inlineCuts; ++cut) {
++                ReturnCut(context, cut LIQUID_TRACE_ARG);
++            }
++        }
++        LIQUID_TRACE_MARK(3);
++        LIQUID_TRACE_MARK(4);
++#ifdef DEEPEP_LIQUID_TRACE
++        {
++            auto* record = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker) * TraceSpan::words;
++            const int returned = context.row;
++            asc_store_dev(record + 5, static_cast<int64_t>(returned * (worker + 1) / workers - returned * worker / workers));
++            asc_store_dev(record + 22, static_cast<int64_t>(1));
++        }
++#endif
++        if (worker == 0) {
++            AscendC::WriteGmBypassDCache(completion + gmm::progressCounter * gmm::readyStride, gmm::inlineCuts);
++        }
+         return;
+     }
+ #endif
+     uint32_t sequence = 0;
+-    RunGmm<2, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
+-    RunGmm<2, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion,
+-                          sequence LIQUID_TRACE_ARG);
++    int issued[2] = {0, 0};
++#ifdef DEEPEP_LIQUID_TRACE
++    const int64_t start = asc_get_system_cycle();
++#endif
++    for (int index = 0; index < opCount; ++index) {
++        const Op op = ScheduleOp(index);
++        const bool lastOp = index + 1 == opCount;
++        if (op.pass == Pass::Up) {
++            RunGmm<2, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence, issued[0],
++                                op.firstPart, op.lastPart, lastOp LIQUID_TRACE_ARG);
++        } else {
++            RunGmm<2, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion, sequence,
++                                  issued[1], op.firstPart, op.lastPart, lastOp LIQUID_TRACE_ARG);
++        }
++    }
++#ifdef DEEPEP_LIQUID_TRACE
++    // One record per projection covers all of its passes in the schedule.
++    for (int phase = 0; phase < 2; ++phase) {
++#ifdef __DAV_C310_CUBE__
++        const int lane = get_block_idx();
++#else
++        const int lane = 28 + get_block_idx() * 2 + get_subblockid();
++#endif
++        auto* record = trace + ((static_cast<int>(TraceStage::Gmm1) + phase) * TraceSpan::lanes + lane) * TraceSpan::words;
++        asc_store_dev(record, start);
++        asc_store_dev(record + 1, asc_get_system_cycle());
++        asc_store_dev(record + 2, static_cast<int64_t>(issued[phase]));
++    }
++#endif
+ #endif
+ }
+ }  // namespace liquid256::gmm
+@@ -1115,11 +1231,13 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed,
+     int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
+     int8_t* codes, float* scales, int32_t* completion, uint8_t* base, int32_t* prefix,
+     uint32_t* localQ, float* localS, int32_t* index, uint8_t* down, uint8_t* downParams, float* downChannels,
++    int8_t* returnCodes, float* returnScales,
+     int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
+ {
+     liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+         rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, index,
+-        down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
++        down, downParams, downChannels, returnCodes, returnScales,
++        liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+ }
+ 
+ #endif
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+index 92e5c17..b1b9f01 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+@@ -199,75 +199,121 @@ constexpr int peerCounter = gatherCounter + 2;
+ constexpr int activationCounter = peerCounter + 1;
+ constexpr int downCounter = activationCounter + parts;
+ constexpr int returnCounter = downCounter + 1;
+-static_assert(returnCounter < 28);
++// One counter per return cut: the AIV1s of blocks whose Cube fixed that cut.
++constexpr int fc2Counter = returnCounter + 1;
++constexpr int progressCounter = fc2Counter + parts;
++static_assert(progressCounter < 2 * 28);
+ 
+ #ifdef __DAV_C310_VEC__
+ // AIV1 consumes complete row ranges. Every Cube publishes one FIX event per
+-// part, including empty ranges, before it can wait for any FC2 inputs.
+-__aicore__ inline void Activate(__gm__ int32_t* dot, __gm__ int64_t* ends, int experts, int width, int dotStride,
+-    __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds, __gm__ float* smooth,
+-    __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion LIQUID_TRACE_PARAM)
++// part, including empty ranges, before it can wait for any FC2 inputs. The
++// caller interleaves parts with return cuts, so one call handles one part.
++__aicore__ inline void ActivatePart(int part, int& row, __gm__ int32_t* dot, __gm__ int64_t* ends, int experts,
++    int width, int dotStride, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
++    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion LIQUID_TRACE_PARAM)
+ {
+     const int worker = get_block_idx();
+     const int workers = get_block_num();
+-    int row = 0;
+-    LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
+-    for (int part = 0; part < parts; ++part) {
+-        asc_sync_intra_wait(PIPE_MTE2, firstFixFlag + part);
+-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+-        LIQUID_TRACE_MARK(20 + part);
+-        auto* ready = completion + part * readyStride;
+-        AscendC::AtomicAdd(ready, 1);
+-        while (AscendC::ReadGmBypassDCache(ready) < workers) {}
+-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+-        const int end = ends[(part + 1) * experts / parts - 1];
+ #ifdef DEEPEP_LIQUID_TRACE
+-        const int rows = end - row;
+-        asc_store_dev(timer.record + 28 + part,
+-                      static_cast<int64_t>(rows * (worker + 1) / workers - rows * worker / workers));
++    struct Marks {
++        __gm__ int64_t* record;
++        __aicore__ inline void mark(int index) { asc_store_dev(record + index, asc_get_system_cycle()); }
++    } timer{trace + (static_cast<int>(TraceStage::ActivationQuant) * TraceSpan::lanes + worker) * TraceSpan::words};
+ #endif
+-        LIQUID_TRACE_MARK(3 + 2 * part);
+-        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes, scales,
+-                                            nullptr, row, end, width, worker, workers, dotStride);
+-        // Every stripe, including an empty one, contributes once. FC2 reads
+-        // only the completed part. Its weight producer never waits here.
+-        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+-        AscendC::AtomicAdd(ready + activationCounter * readyStride, 1);
+-        LIQUID_TRACE_MARK(4 + 2 * part);
+-        row = end;
+-    }
++    asc_sync_intra_wait(PIPE_MTE2, firstFixFlag + part);
++    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
++    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
++    LIQUID_TRACE_MARK(20 + part);
++    auto* ready = completion + part * readyStride;
++    AscendC::AtomicAdd(ready, 1);
++    while (AscendC::ReadGmBypassDCache(ready) < workers) {}
++    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
++    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
++    const int end = ends[(part + 1) * experts / parts - 1];
+ #ifdef DEEPEP_LIQUID_TRACE
+-    asc_store_dev(timer.record + 2, static_cast<int64_t>(parts));
++    const int rows = end - row;
++    asc_store_dev(timer.record + 28 + part,
++                  static_cast<int64_t>(rows * (worker + 1) / workers - rows * worker / workers));
+ #endif
++    LIQUID_TRACE_MARK(3 + 2 * part);
++    row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes, scales,
++                                       nullptr, row, end, width, worker, workers, dotStride);
++    // Every stripe, including an empty one, contributes once. FC2 reads
++    // only the completed part. Its weight producer never waits here.
++    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
++    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
++    AscendC::AtomicAdd(ready + activationCounter * readyStride, 1);
++    LIQUID_TRACE_MARK(4 + 2 * part);
++    row = end;
+ }
+ #endif
+ 
+ enum class Pass { Standalone, Up, Down };
+ 
++// Schedule of the two projections inside one MIX launch. Cube and AIV0 walk
++// the same list of passes over chunks of FC1 parts. Switching passes inside
++// the launch stalls the weight ring, so the default is one wave: all of FC1,
++// then all of FC2. The schedule stays parameterized for experiments.
++constexpr int waves = 1;
++constexpr int chunkParts = parts / waves;
++constexpr int opCount = 2 * waves;
++static_assert(parts % waves == 0);
++
++// AIV1 quantizes and sends this many FC2 cuts inside MIX. AIV1 needs about as
++// long for a cut as the Cube, and it starts only after the last SwiGLU part,
++// so later cuts would only push the end of the launch back. The remaining
++// rows use all 56 AIVs after MIX.
++constexpr int inlineCuts = 1;
++static_assert(inlineCuts <= parts);
++struct Op {
++    Pass pass;
++    int firstPart;
++    int lastPart;
++};
++
++__aicore__ inline Op ScheduleOp(int index)
++{
++    if (index == 0) return {Pass::Up, 0, chunkParts};
++    const int chunk = (index + 1) / 2;
++    if (index % 2 == 1) {
++        if (chunk < waves) return {Pass::Up, chunk * chunkParts, (chunk + 1) * chunkParts};
++        return {Pass::Down, (waves - 1) * chunkParts, parts};
++    }
++    return {Pass::Down, (chunk - 1) * chunkParts, chunk * chunkParts};
++}
++
+ template <uint32_t banks, Pass pass>
+ __aicore__ inline void RunGmm(
+     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+     __gm__ int32_t* dot, uint32_t experts, uint32_t n, uint32_t k, __gm__ int32_t* completion,
+-    uint32_t& sequence LIQUID_TRACE_PARAM)
++    uint32_t& sequence, int& issued, int firstPart, int lastPart, bool lastOp LIQUID_TRACE_PARAM)
+ {
+ #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+     constexpr bool single = pass != Pass::Standalone;
++    // One pass of the schedule. The ring credits are set up by its first
++    // entry and drained by its last one.
++    const bool prologue = pass != Pass::Down && firstPart == 0;
+ #ifdef DEEPEP_LIQUID_TRACE
+     // AIV1 handles the FC1 epilogue while AIV0 streams both sets of weights.
++    // The caller owns the stage records because a pass may run in several ops.
+     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
+-    int issued = 0;
+ #ifdef __DAV_C310_CUBE__
+-    LIQUID_TRACE_SCOPE(phase, get_block_idx());
++    const int lane = get_block_idx();
+ #else
+-    LIQUID_TRACE_SCOPE(phase, 28 + get_block_idx() * 2 + get_subblockid());
++    const int lane = 28 + get_block_idx() * 2 + get_subblockid();
+ #endif
++    struct Marks {
++        __gm__ int64_t* record;
++        __aicore__ inline void mark(int index) { asc_store_dev(record + index, asc_get_system_cycle()); }
++    } mark{trace + (static_cast<int>(phase) * TraceSpan::lanes + lane) * TraceSpan::words};
++#else
++    struct {
++        __aicore__ inline void mark(int) {}
++    } mark{};
+ #endif
+     // The two projections share one continuous ring. Keep the live slot
+     // credits and bank indices across the boundary, including partial rings.
+-    if constexpr (pass != Pass::Down) {
++    if (prologue) {
+ #ifdef __DAV_C310_CUBE__
+         for (uint32_t slot = 0; slot < stages; ++slot) {
+             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+@@ -289,34 +335,34 @@ __aicore__ inline void RunGmm(
+     const uint32_t columns = n / tile;
+     const uint32_t groups = k / tile;
+ #ifdef __DAV_C310_CUBE__
+-    uint32_t part = 0;
++    uint32_t part = firstPart;
+ #endif
+     uint32_t task = get_block_idx();
+     uint32_t begin = 0;
+-    for (uint32_t e = 0; e < experts; ++e) {
++    for (uint32_t e = firstPart * experts / parts; e < lastPart * experts / parts; ++e) {
+ #ifdef __DAV_C310_CUBE__
+         if constexpr (pass == Pass::Up) {
+             if (e == HeadExperts(experts) || e == MiddleExperts(experts)) {
+                 // The middle quarter is available before the last half.
+                 const int cut = e == HeadExperts(experts) ? 0 : 1;
+-                LIQUID_TRACE_MARK(186 + 2 * cut);
++                mark.mark(186 + 2 * cut);
+                 auto* ready = completion + (gatherCounter + cut) * readyStride;
+                 while (AscendC::ReadGmBypassDCache(ready) < get_block_num()) {}
+                 AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+-                LIQUID_TRACE_MARK(187 + 2 * cut);
++                mark.mark(187 + 2 * cut);
+             }
+         }
+         if constexpr (pass == Pass::Down) {
+             if (e == part * experts / parts) {
+                 // FC1 FIX signals have all been issued by this Cube. No
+                 // FC2 reader can block the producer of an earlier stripe.
+-                LIQUID_TRACE_MARK(174 + 2 * part);
++                mark.mark(174 + 2 * part);
+                 auto* ready = completion + (activationCounter + part) * readyStride;
+                 while (AscendC::ReadGmBypassDCache(ready) < get_block_num()) {}
+                 AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+-                LIQUID_TRACE_MARK(175 + 2 * part);
++                mark.mark(175 + 2 * part);
+                 ++part;
+             }
+         }
+@@ -358,7 +404,7 @@ __aicore__ inline void RunGmm(
+ #endif
+ #ifdef DEEPEP_LIQUID_TRACE
+             // At most ceil((256 + 40) * 16 / 28) = 170 tasks per lane.
+-            if (issued < 170) timer.mark(3 + issued);
++            if (issued < 170) mark.mark(3 + issued);
+             ++issued;
+ #endif
+         }
+@@ -370,21 +416,23 @@ __aicore__ inline void RunGmm(
+             }
+         }
+         if constexpr (pass == Pass::Down) {
+-            // FC2 input readiness implies AIV1 already consumed the first
+-            // FC1 flag. Reuse it after FIX commits the first quarter.
+-            if (e + 1 == HeadExperts(experts))
+-                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag));
++            // FC2 input readiness implies AIV1 already consumed the FC1 flag of
++            // this cut. Reuse it once FIX has committed the whole cut, so that
++            // AIV1 can quantize and return it while later experts still run.
++            if ((e + 1) * parts % experts == 0 && (e + 1) * parts / experts <= inlineCuts) {
++                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + (e + 1) * parts / experts - 1));
++            }
+         }
+ #endif
+         task -= tasks;
+         begin = end;
+     }
+ #ifdef DEEPEP_LIQUID_TRACE
+-    asc_store_dev(timer.record + 2, static_cast<int64_t>(issued));
+-    asc_store_dev(timer.record + 191, static_cast<int64_t>(1));
+-    if constexpr (pass == Pass::Down) asc_store_dev(timer.record + 190, static_cast<int64_t>(parts));
++    asc_store_dev(mark.record + 191, static_cast<int64_t>(1));
++    if constexpr (pass == Pass::Down) asc_store_dev(mark.record + 190, static_cast<int64_t>(parts));
+ #endif
+     if constexpr (pass == Pass::Up) return;
++    if (!lastOp) return;
+ #ifdef __DAV_C310_CUBE__
+     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+@@ -411,7 +459,23 @@ __global__ __aicore__ void LiquidGmm(
+     asc_init();
+ #endif
+     uint32_t sequence = 0;
+-    RunGmm<banks, Pass::Standalone>(x, packed, params, ends, dot, experts, n, k, nullptr, sequence LIQUID_TRACE_ARG);
++    int issued = 0;
++#ifdef DEEPEP_LIQUID_TRACE
++    const int64_t start = asc_get_system_cycle();
++#endif
++    RunGmm<banks, Pass::Standalone>(x, packed, params, ends, dot, experts, n, k, nullptr, sequence,
++                                   issued, 0, parts, true LIQUID_TRACE_ARG);
++#ifdef DEEPEP_LIQUID_TRACE
++#ifdef __DAV_C310_CUBE__
++    const int lane = get_block_idx();
++#else
++    const int lane = 28 + get_block_idx() * 2 + get_subblockid();
++#endif
++    auto* record = trace + ((n == 2560 || n == 3072 ? static_cast<int>(TraceStage::Gmm1) : static_cast<int>(TraceStage::Gmm2)) * TraceSpan::lanes + lane) * TraceSpan::words;
++    asc_store_dev(record, start);
++    asc_store_dev(record + 1, asc_get_system_cycle());
++    asc_store_dev(record + 2, static_cast<int64_t>(issued));
++#endif
+ }
+ 
+ }  // namespace liquid256::gmm
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+index 8cca403..1618f3a 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -27,7 +27,7 @@ class UrmaKernels(LiquidKernels):
+             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
+             func.restype = None
+         if fused:
+-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 21 + [ctypes.c_int] * 5
++            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 5
+             self.lib.liquid_gmm_activation.restype = None
+             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
+             self.lib.liquid_route.restype = None
+@@ -35,7 +35,7 @@ class UrmaKernels(LiquidKernels):
+             self.lib.liquid_pack_dispatch.restype = None
+             self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
+             self.lib.liquid_smooth_dispatch.restype = None
+-            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
++            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 5
+             self.lib.liquid_return.restype = None
+             self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
+             self.lib.liquid_combine.restype = None
+@@ -152,29 +152,30 @@ class UrmaPlan:
+                        None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
+         rx_q, rx_s = move(packed, index, 0)
+         if kernels.fused and not self.small:
+-            # GMM1 and its epilogue are the last readers of the gathered
+-            # rows. Reuse both buffers for the disjoint return cuts.
+             intermediate = buf.intermediate_hidden
++            # The return rows get their own buffers: MIX sends them while FC1
++            # of later experts still reads the gathered rows.
++            tx_q, tx_s = rx_q.new_empty((rows, width)), torch.empty_like(rx_s)
+             qa = rx_q.new_empty((rows, intermediate))
+             sa = torch.empty_like(rx_s)
+             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
+             dot = index.new_empty((rows, width))
+-            # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
+-            # Two more counters protect FC2 head reads and outbound PUTs.
+-            completion = index.new_empty((21, 32))
++            # Eight FIX counters, two gathers, peer arrivals, eight FC2 input fences,
++            # the return barrier, and one readiness counter per FC2 return cut.
++            completion = index.new_empty((30, 32))
+             lib.liquid_gmm_activation(
+                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
+                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
+                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
+                 completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                 index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(),
+-                weights.w2.scales.data_ptr(), *self.wire, *trace_args,
++                weights.w2.scales.data_ptr(), tx_q.data_ptr(), tx_s.data_ptr(), *self.wire, *trace_args,
+             )
+-            del completion
+-            tx = rx_q, rx_s
++            tx = tx_q, tx_s
+             lib.liquid_return(
+                 *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
+-                groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, *trace_args,
++                groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), completion.data_ptr(),
++                *self.wire, *trace_args,
+             )
+         else:
+             # The short static path uses vector epilogues and one send.
+diff --git a/experiments/megamoe/scripts/export_liquid_trace.py b/experiments/megamoe/scripts/export_liquid_trace.py
+index d6cf8a1..ef64204 100644
+--- a/experiments/megamoe/scripts/export_liquid_trace.py
++++ b/experiments/megamoe/scripts/export_liquid_trace.py
+@@ -83,8 +83,9 @@ def decode(path, case, bs, rank):
+     events = []
+     bounds = {}
+     activation = raw[STAGES.index("SwiGLU quant")]
+-    parts = int(activation[0, 2])
+-    if parts and (parts != 8 or not np.all(activation[:28, 2] == parts)):
++    # Every AIV1 records the FIX wait of the eighth FC1 part at word 27.
++    parts = 8 if np.all(activation[:28, 27] > 0) else 0
++    if parts and not np.all(activation[:28, 20:28] > 0):
+         raise ValueError(f"{path}: inconsistent activation partition count")
+     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
+     fused_down = bool(raw[STAGES.index("GMM2"), 0, 190])
+@@ -135,7 +136,8 @@ def decode(path, case, bs, rank):
+                     resume, quiet, done = map(int, rec[6:9])
+                     if rec[17]:
+                         draining, drained = map(int, rec[17:19])
+-                        if not stop <= resume <= done <= activation[lane, 1] <= draining <= drained:
++                        # The drain follows the last FC1 FIX signal of this lane's AIV1.
++                        if not stop <= resume <= done <= activation[lane, 27] <= draining <= drained:
+                             raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
+                         tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
+                     else:
+@@ -192,6 +194,23 @@ def decode(path, case, bs, rank):
+                 ready, done, send, rows = map(int, rec[2:6])
+                 if not start <= ready <= done <= stop or rows < 0:
+                     raise ValueError(f"{path}: invalid FC2 head on AIV1 {worker}")
++                # MIX retires one return cut per FC2 readiness signal. Two words per cut
++                # delimit its quantization; the first word is zero for the older single head.
++                cuts = [(int(rec[6 + 2 * c]), int(rec[7 + 2 * c])) for c in range(8)]
++                if cuts[0][0] and cuts[0][1]:
++                    cursor = start
++                    for c, (begin, end) in enumerate(cuts):
++                        if not (begin and end):
++                            break
++                        if not cursor <= begin <= end <= done:
++                            raise ValueError(f"{path}: invalid return cut {c} on AIV1 {worker}")
++                        if begin > cursor:
++                            events.append((stage, "Vector", vector, f"Wait FC2 {c}", cursor, begin))
++                        events.append((stage, "Vector", vector, f"Cut {c}", begin, end))
++                        cursor = end
++                    if done > cursor:
++                        events.append((stage, "Vector", vector, "Send", cursor, done))
++                    continue
+                 events.append((stage, "Vector", vector, "Wait FC2 FIX + sync", start, ready))
+                 label = "Part 0" if rows else "Empty part"
+                 events.append((stage, "Vector", vector, label, ready, done))
