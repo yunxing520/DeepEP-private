@@ -1,0 +1,681 @@
+#pragma once
+
+#include <kernel_operator.h>
+#include <simt_api/device_functions.h>
+#if defined(__NPU_DEVICE__)
+#include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
+#endif
+
+namespace liquid256 {
+constexpr int shortSlots = 10 * 8;
+
+// Metadata is a matrix of exclusive expert ends, indexed [source, global expert].
+// Static senders transmit only the part needed by each destination.
+struct Wire {
+    int rank;
+    int slots;
+    int width;
+    int local;
+
+    __aicore__ inline int Experts() const { return 16 * local; }
+    __aicore__ inline int Inbox() const { return 4096 + 16 * Experts() * 4; }
+    __aicore__ inline int Return() const { return Inbox() + 16 * slots * (width + 4); }
+};
+
+extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int rank)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    AscendC::InitSocState();
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
+    pipe.InitBuffer(storage, 32);
+    auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + 2048);
+    const auto sequence = AscendC::ReadGmByPassDCache(epoch) + 1ULL;
+    AscendC::WriteGmByPassDCache(epoch, static_cast<uint64_t>(sequence));
+    MegaMoeUrma::RankBarrier(base, 0, rank, sequence, storage.Get<uint64_t>(), 0);
+#endif
+}
+
+#if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
+// One AIV owns both directions of a peer edge. The first 2 KiB hold
+// incoming epochs, the next 2 KiB hold local counters, one cache line per
+// peer. They outlive all graphs and batch sizes sharing this workspace.
+__aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
+                                     AscendC::LocalTensor<uint64_t> signal)
+{
+    constexpr uint32_t stride = MegaMoeUrma::kSignalSlotBytes;
+    static_assert(2 * 16 * stride <= 4096);
+    auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * stride);
+    const uint64_t sequence = AscendC::ReadGmBypassDCache(epoch) + 1;
+    AscendC::WriteGmBypassDCache(epoch, sequence);
+    MegaMoeUrma::PublishDone(base, rank * stride, peer, sequence, signal, 0);
+    MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);
+}
+#endif
+
+extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ int32_t* ends,
+    __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int returning)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    AscendC::InitSocState();
+    const int peer = MegaMoeUrma::PeerForOwner(w.rank, get_block_idx());
+#ifdef DEEPEP_LIQUID_STATIC
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
+    pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes);
+    auto signal = storage.Get<uint64_t>();
+    // Previous Combine must retire at both ends before either side reuses
+    // the inbox. Its active layout can change between graph replays.
+    if (!returning) PeerHandshake(base, w.rank, peer, signal);
+#endif
+    if (returning) {
+        ends = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
+    }
+    const int dest = returning ? w.rank : peer;
+    const int begin = dest * w.local;
+    const int first = begin ? AscendC::ReadGmByPassDCache(ends + begin - 1) : 0;
+    const int count = AscendC::ReadGmByPassDCache(ends + begin + w.local - 1) - first;
+    if (!returning) {
+#ifdef DEEPEP_LIQUID_STATIC
+        // BuildMap and the return sender need only the peer's expert ends
+        // and the preceding end. Round the start down to a 32-byte boundary.
+        const int start = begin ? (begin - 1) / 8 * 8 : 0;
+        MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
+                         reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + w.local - start) * 4, peer);
+#else
+        MegaMoeUrma::Put(base, 4096 + w.rank * w.Experts() * 4,
+                         reinterpret_cast<__gm__ uint8_t*>(ends), w.Experts() * 4, peer);
+#endif
+    }
+    const int offset = returning ? w.Return() : w.Inbox();
+    const int capacity = returning ? w.slots : 16 * w.slots;
+    const int src = returning ? peer * w.slots : first;
+    const int dst = returning ? first : w.rank * w.slots;
+    for (int i = 0; i < count; i += 128) {
+        const int n = count - i < 128 ? count - i : 128;
+        MegaMoeUrma::Put(base, offset + (dst + i) * w.width, codes + (src + i) * w.width, n * w.width, peer);
+        MegaMoeUrma::Put(base, offset + capacity * w.width + (dst + i) * 4, scales + (src + i) * 4, n * 4, peer);
+    }
+    if (!returning || count) MegaMoeUrma::Quiet(peer);
+#ifdef DEEPEP_LIQUID_STATIC
+    // Publish only after the payload is visible. Even empty edges advance
+    // all three epochs. Kernel completion joins the 15 incoming edges.
+    PeerHandshake(base, w.rank, peer, signal);
+#endif
+#endif
+}
+}  // namespace liquid256
+
+extern "C" void liquid_barrier(void* stream, uint8_t* base, int rank)
+{
+    liquid256::LiquidBarrier<<<1, nullptr, stream>>>(base, rank);
+}
+
+extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes,
+                             uint8_t* scales, int rank, int slots, int width, int local, int returning)
+{
+    liquid256::Wire w{rank, slots, width, local};
+    liquid256::LiquidSend<<<15, nullptr, stream>>>(base, ends, codes, scales, w, returning);
+}
+
+namespace liquid256 {
+#ifdef DEEPEP_LIQUID_STATIC
+// With at most 80 slots, a warp can scan the entire input in three steps.
+// Produce the packed position of each original slot, including masked slots.
+template <typename Index>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
+    __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts, int slots)
+{
+    const int tid = Simt::GetThreadIdx<0>();
+    const int lane = tid % 32;
+    constexpr int warps = threads / 32;
+    for (int item = Simt::GetBlockIdx() * warps + tid / 32; item < slots + experts; item += blocks * warps) {
+        const bool slot = item < slots;
+        const Index id = slot ? ids[item] : item - slots;
+        const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
+        const int limit = slot ? item : slots;
+        int count = 0;
+        for (int j = lane; j < slots; j += 32) {
+            const Index other = ids[j];
+            const int dest = other >= 0 && other < experts ? static_cast<int>(other) : experts;
+            count += dest < key || (dest == key && j < limit);
+        }
+        const int prefix = Simt::WarpReduceAddSync(count);
+        if (lane == 0) {
+            if (slot) inverse[item] = prefix;
+            else ends[key] = prefix;
+        }
+    }
+}
+
+// Each block owns a contiguous stripe of slots. Count all routes (low 16
+// bits) and earlier stripes (high 16 bits) together. At most 4096 slots
+// can contribute, so neither half overflows even for a fully masked batch.
+constexpr int routeStripe = 80;
+constexpr int maxExperts = 640;
+constexpr int stripeUnit = 1 << 16;
+constexpr int countMask = stripeUnit - 1;
+static_assert(blocks * routeStripe >= 512 * 8);
+static_assert(512 * 8 < stripeUnit / 2);
+
+template <typename Index>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
+    __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends,
+    __ubuf__ int32_t* histogram, int experts, int slots)
+{
+    const int tid = Simt::GetThreadIdx<0>();
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int first = Simt::GetBlockIdx() * routeStripe;
+    auto* keys = histogram + maxExperts + 1;
+    for (int e = tid; e <= experts; e += threads) histogram[e] = 0;
+    Simt::ThreadBarrier();
+    for (int j = tid; j < slots; j += threads) {
+        const Index id = ids[j];
+        const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
+        Simt::AtomicAdd(histogram + key, j < first ? stripeUnit + 1 : 1);
+        if (j >= first && j < first + routeStripe) keys[j - first] = key;
+    }
+    Simt::ThreadBarrier();
+    // Each warp reduces its own prefix. Distribute expert ends across
+    // blocks so each GM position has exactly one writer.
+    constexpr int warps = threads / 32;
+    for (int e = Simt::GetBlockIdx() * warps + warp; e < experts; e += blocks * warps) {
+        int total = 0;
+        for (int j = lane; j <= e; j += 32) total += histogram[j] & countMask;
+        const int end = Simt::WarpReduceAddSync(total);
+        if (lane == 0) ends[e] = end;
+    }
+    for (int i = warp; i < routeStripe && first + i < slots; i += warps) {
+        const int key = keys[i];
+        int count = 0;
+        for (int e = lane; e < key; e += 32) count += histogram[e] & countMask;
+        for (int j = lane; j < i; j += 32) count += keys[j] == key;
+        const int row = Simt::WarpReduceAddSync(count) + histogram[key] / stripeUnit;
+        if (lane == 0) inverse[first + i] = row;
+    }
+}
+
+template <typename Index>
+__global__ __aicore__ void LiquidRoute(__gm__ Index* ids, __gm__ int32_t* inverse,
+                                       __gm__ int32_t* ends, int experts, int slots)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    if (slots <= shortSlots) {
+        Simt::VF_CALL<RouteSmall<Index>>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots);
+    } else {
+        auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
+        Simt::VF_CALL<RouteLarge<Index>>(Simt::Dim3{threads}, ids, inverse, ends, histogram, experts, slots);
+    }
+#endif
+}
+
+extern "C" void liquid_route(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
+                             int experts, int slots, int bytes)
+{
+    if (bytes == 8) {
+        LiquidRoute<int64_t><<<blocks, nullptr, stream>>>(reinterpret_cast<int64_t*>(ids), inverse, ends, experts, slots);
+    } else {
+        LiquidRoute<int32_t><<<blocks, nullptr, stream>>>(ids, inverse, ends, experts, slots);
+    }
+}
+
+// Both hidden widths fit four 256-word stripes. Issue the row loads before
+// stores, including the partial fourth stripe for H=3840.
+__simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_t* dst, int words)
+{
+    const int lane = Simt::GetThreadIdx<0>();
+    uint32_t value[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = i * threads + lane;
+        if (col < words) value[i] = src[col];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = i * threads + lane;
+        if (col < words) dst[col] = value[i];
+    }
+}
+
+// Both ends of the exchange use the same original-slot to packed-row map.
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void PackDispatch(
+    __gm__ const uint32_t* q, __gm__ const float* scale, __gm__ const int32_t* inverse,
+    __gm__ const int32_t* ends, __gm__ uint32_t* packed, __gm__ float* packedScale,
+    int experts, int slots, int words)
+{
+    const int block = Simt::GetBlockIdx();
+    const int tid = Simt::GetThreadIdx<0>();
+    const int valid = ends[experts - 1];
+    if (slots <= shortSlots) {
+        // Split short batches across columns for more concurrent loads.
+        for (int tile = block; tile < slots * 4; tile += blocks) {
+            const int row = inverse[tile / 4];
+            if (row >= valid) continue;
+            const int col = tile % 4 * threads + tid;
+            const int token = tile / 32;
+            if (col < words) packed[row * words + col] = q[token * words + col];
+            if (col == 0) packedScale[row] = scale[token];
+        }
+        return;
+    }
+    for (int slot = block; slot < slots; slot += blocks) {
+        const int row = inverse[slot];
+        if (row >= valid) continue;
+        const int token = slot / 8;
+        CopyToken(q + token * words, packed + row * words, words);
+        if (tid == 0) packedScale[row] = scale[token];
+    }
+}
+
+extern "C" __global__ __aicore__ void LiquidPackDispatch(__gm__ uint32_t* q, __gm__ float* scale,
+    __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ uint32_t* packed, __gm__ float* packedScale,
+    int experts, int slots, int width)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    Simt::VF_CALL<PackDispatch>(Simt::Dim3{threads}, q, scale, inverse, ends, packed, packedScale,
+                               experts, slots, width / 4);
+#endif
+}
+
+extern "C" void liquid_pack_dispatch(void* stream, uint32_t* q, float* scale, int32_t* inverse,
+    int32_t* ends, uint32_t* packed, float* packedScale, int experts, int slots, int width)
+{
+    LiquidPackDispatch<<<blocks, nullptr, stream>>>(q, scale, inverse, ends, packed, packedScale, experts, slots, width);
+}
+
+namespace row_quant {
+#ifdef __DAV_C310_VEC__
+__simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth,
+                                 __ubuf__ float* values, __ubuf__ int8_t* codes, uint16_t vectors)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> maximum;
+    Duplicate(maximum, 1.0e-12f);
+    for (uint16_t i = 0; i < vectors; ++i) {
+        RegTensor<bfloat16_t> input;
+        RegTensor<float> value, multiplier, magnitude;
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(input, x + i * 64);
+        LoadAlign(multiplier, smooth + i * 64);
+        Cast<float, bfloat16_t, fromBf16>(value, input, mask);
+        Mul(value, value, multiplier, mask);
+        StoreAlign(values + i * 64, value, mask);
+        Abs(magnitude, value, mask);
+        Max(maximum, maximum, magnitude, mask);
+    }
+    Encode(values, codes, reinterpret_cast<__ubuf__ float*>(codes + vectors * 64), maximum, mask, vectors);
+}
+#endif
+
+// The layer shares one Smooth vector. Quantize once per token and fan out
+// the same UB row and FP32 scale directly into all valid expert segments.
+extern "C" __global__ __aicore__ void LiquidSmoothDispatch(__gm__ bfloat16_t* x, __gm__ float* smooth,
+    __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ int8_t* packed, __gm__ float* packedScale,
+    int experts, int slots, int width)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    const int first = GetBlockIdx();
+    const int stride = GetBlockNum();
+    const int tokens = slots / 8;
+    const int valid = ends[experts - 1];
+    if (first >= tokens || valid == 0) return;
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> inputs;
+    TQue<QuePosition::VECOUT, 2> outputs;
+    TBuf<TPosition::VECCALC> scratch;
+    pipe.InitBuffer(inputs, 2, width * sizeof(bfloat16_t));
+    pipe.InitBuffer(outputs, 2, width + 32);
+    pipe.InitBuffer(scratch, 2 * width * sizeof(float));
+    GlobalTensor<bfloat16_t> gX;
+    GlobalTensor<float> gSmooth, gScales;
+    GlobalTensor<int8_t> gCodes;
+    gX.SetGlobalBuffer(x);
+    gSmooth.SetGlobalBuffer(smooth);
+    gCodes.SetGlobalBuffer(packed);
+    gScales.SetGlobalBuffer(packedScale);
+    auto scratchRow = scratch.Get<float>();
+    auto* values = reinterpret_cast<__ubuf__ float*>(scratchRow.GetPhyAddr());
+    DataCopy(scratchRow[width], gSmooth, width);
+    auto initial = inputs.AllocTensor<bfloat16_t>();
+    DataCopy(initial, gX[first * width], width);
+    inputs.EnQue(initial);
+    for (int token = first; token < tokens; token += stride) {
+        if (token + stride < tokens) {
+            auto next = inputs.AllocTensor<bfloat16_t>();
+            DataCopy(next, gX[(token + stride) * width], width);
+            inputs.EnQue(next);
+        }
+        auto data = inputs.DeQue<bfloat16_t>();
+        auto out = outputs.AllocTensor<int8_t>();
+        SmoothRow(reinterpret_cast<__ubuf__ bfloat16_t*>(data.GetPhyAddr()), values + width, values,
+                  reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()), width / 64);
+        inputs.FreeTensor(data);
+        outputs.EnQue(out);
+        auto ready = outputs.DeQue<int8_t>();
+        for (int slot = token * 8; slot < token * 8 + 8; ++slot) {
+            const int target = inverse[slot];
+            if (target >= valid) continue;
+            DataCopy(gCodes[target * width], ready, width);
+            DataCopyPad(gScales[target], ready[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+        }
+        outputs.FreeTensor(ready);
+    }
+#endif
+}
+}  // namespace row_quant
+
+extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smooth, int32_t* inverse,
+    int32_t* ends, int8_t* packed, float* packedScale, int experts, int slots, int width)
+{
+    row_quant::LiquidSmoothDispatch<<<blocks, nullptr, stream>>>(
+        x, smooth, inverse, ends, packed, packedScale, experts, slots, width);
+}
+#endif
+
+// For each (expert, source), assign the intersection of its source-major
+// wire interval and its expert-major GMM interval. Only valid rows get a map.
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
+    __gm__ int32_t* summaries, __gm__ int32_t* selfEnds, __gm__ int64_t* groupEnds,
+    __gm__ int32_t* index, __gm__ int32_t* expertId, int rank, int slots, int local)
+{
+    const int lane = Simt::GetThreadIdx<0>() % 32;
+    const int experts = local * 16;
+    const int base = rank * local;
+    for (int pair = Simt::GetBlockIdx() * 8 + Simt::GetThreadIdx<0>() / 32;
+         pair < local * 16; pair += blocks * 8) {
+        const int e = pair / 16;
+        const int src = pair % 16;
+        int part = 0;
+        if (lane < 16) {
+            auto* ends = lane == rank ? selfEnds : summaries + lane * experts;
+            const int before = base ? ends[base - 1] : 0;
+            const int stop = base + e + (lane < src);
+            part = stop ? ends[stop - 1] - before : 0;
+        }
+        const int row = Simt::WarpReduceAddSync(part);
+        auto* ends = src == rank ? selfEnds : summaries + src * experts;
+        const int first = base + e ? ends[base + e - 1] : 0;
+        const int count = ends[base + e] - first;
+        const int sendBase = base ? ends[base - 1] : 0;
+        if (src == 15 && lane == 0) groupEnds[e] = row + count;
+        for (int i = lane; i < count; i += 32) {
+            index[row + i] = src * slots + first - sendBase + i;
+            expertId[row + i] = e;
+        }
+    }
+}
+
+extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int32_t* ends,
+    __gm__ int64_t* groups, __gm__ int32_t* index, __gm__ int32_t* expert, Wire w)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
+    Simt::VF_CALL<BuildMap>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, w.rank, w.slots, w.local);
+#endif
+}
+
+// Gather into GMM order, scatter back to the original source segments, then
+// restore the local TopK slot order. Q and scale always share the same index.
+enum Move { Gather, Scatter, Unpack };
+#if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
+// The map is expert-major, with consecutive rows from the same source.
+// Coalesce runs inside an eight-row stripe without crossing a source boundary.
+__aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
+    __gm__ uint32_t* localQ, __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS,
+    __gm__ int32_t* ends, __gm__ int64_t* groups, __gm__ int32_t* index, Wire w)
+{
+    constexpr int rowsPerStripe = 8;
+    constexpr int banks = 4;
+    constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
+    static_assert(banks * bankBytes <= 248 * 1024);
+    InitSocState();
+    const int rows = static_cast<int>(groups[w.local - 1]);
+    const int localBegin = w.rank * w.slots;
+    const int first = w.rank ? ends[w.rank * w.local - 1] : 0;
+    GlobalTensor<uint32_t> codesOut;
+    GlobalTensor<float> scalesOut;
+    codesOut.SetGlobalBuffer(dstQ);
+    scalesOut.SetGlobalBuffer(dstS);
+    for (int bank = 0; bank < banks; ++bank) SetFlag<HardEvent::MTE3_MTE2>(bank);
+    int bank = 0;
+    for (int start = GetBlockIdx() * rowsPerStripe; start < rows; start += GetBlockNum() * rowsPerStripe) {
+        const int stop = start + rowsPerStripe < rows ? start + rowsPerStripe : rows;
+        for (int row = start; row < stop;) {
+            const int mapped = index[row];
+            const bool local = mapped >= localBegin && mapped < localBegin + w.slots;
+            const int from = local ? first + mapped - localBegin : mapped;
+            const int available = w.slots - mapped % w.slots;
+            int count = 1;
+            while (row + count < stop && count < available && index[row + count] == mapped + count) ++count;
+            GlobalTensor<uint32_t> codesIn;
+            GlobalTensor<float> scalesIn;
+            codesIn.SetGlobalBuffer(local ? localQ : wireQ);
+            scalesIn.SetGlobalBuffer(local ? localS : wireS);
+            const int words = w.width / 4;
+            LocalTensor<uint32_t> codes(TPosition::VECCALC, bank * bankBytes, rowsPerStripe * words);
+            LocalTensor<float> scales(TPosition::VECCALC, bank * bankBytes + rowsPerStripe * w.width, rowsPerStripe);
+            const DataCopyExtParams scaleCopy{1U, static_cast<uint32_t>(count * sizeof(float)), 0U, 0U, 0U};
+            WaitFlag<HardEvent::MTE3_MTE2>(bank);
+            DataCopy(codes, codesIn[from * words], count * words);
+            DataCopyPad(scales, scalesIn[from], scaleCopy, {false, 0U, 0U, 0.0f});
+            SetFlag<HardEvent::MTE2_MTE3>(bank);
+            WaitFlag<HardEvent::MTE2_MTE3>(bank);
+            DataCopy(codesOut[row * words], codes, count * words);
+            DataCopyPad(scalesOut[row], scales, scaleCopy);
+            SetFlag<HardEvent::MTE3_MTE2>(bank);
+            bank = (bank + 1) % banks;
+            row += count;
+        }
+    }
+    for (int i = 0; i < banks; ++i) WaitFlag<HardEvent::MTE3_MTE2>(i);
+}
+#endif
+
+template <int phase>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void MoveRows(
+    __gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* srcQ, __gm__ float* srcS,
+    __gm__ uint32_t* dstQ, __gm__ float* dstS, __gm__ int32_t* ends, __gm__ int64_t* groups,
+    __gm__ int32_t* index, int rank, int slots, int local, int width)
+{
+    const int tid = Simt::GetThreadIdx<0>();
+    const int begin = rank ? ends[rank * local - 1] : 0;
+    const int end = ends[(rank + 1) * local - 1];
+    const int rows = phase == Unpack ? ends[16 * local - 1] : static_cast<int>(groups[local - 1]);
+    for (int row = Simt::GetBlockIdx(); row < rows; row += blocks) {
+        const int mapped = index[row];
+        int from = row;
+        int to = row;
+        bool remote = false;
+        if constexpr (phase == Gather) {
+            remote = mapped / slots != rank;
+            from = remote ? mapped : begin + mapped % slots;
+        } else if constexpr (phase == Scatter) {
+            to = mapped;
+        } else {
+            remote = row < begin || row >= end;
+            from = remote ? row : rank * slots + row - begin;
+            to = mapped;
+        }
+        auto* q = remote ? wireQ : srcQ;
+        auto* s = remote ? wireS : srcS;
+        if (tid == 0) dstS[to] = s[from];
+#ifdef DEEPEP_LIQUID_STATIC
+        CopyToken(q + from * width, dstQ + to * width, width);
+#else
+        for (int i = tid; i < width; i += threads) dstQ[to * width + i] = q[from * width + i];
+#endif
+    }
+}
+
+extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ uint32_t* srcQ,
+    __gm__ float* srcS, __gm__ uint32_t* dstQ, __gm__ float* dstS, __gm__ int32_t* ends,
+    __gm__ int64_t* groups, __gm__ int32_t* index, Wire w, int phase)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    const int capacity = phase == Unpack ? w.slots : 16 * w.slots;
+    auto* data = base + (phase == Unpack ? w.Return() : w.Inbox());
+    auto* q = reinterpret_cast<__gm__ uint32_t*>(data);
+    auto* s = reinterpret_cast<__gm__ float*>(data + capacity * w.width);
+    if (phase == Gather) {
+#ifdef DEEPEP_LIQUID_STATIC
+        if (w.slots > shortSlots) {
+            GatherRuns(q, s, srcQ, srcS, dstQ, dstS, ends, groups, index, w);
+            return;
+        }
+#endif
+        Simt::VF_CALL<MoveRows<Gather>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends,
+                                         groups, index, w.rank, w.slots, w.local, w.width / 4);
+    } else if (phase == Scatter) {
+        Simt::VF_CALL<MoveRows<Scatter>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends,
+                                          groups, index, w.rank, w.slots, w.local, w.width / 4);
+    } else {
+        Simt::VF_CALL<MoveRows<Unpack>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends,
+                                         groups, index, w.rank, w.slots, w.local, w.width / 4);
+    }
+#endif
+}
+}  // namespace liquid256
+
+extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* groups,
+                           int32_t* index, int32_t* expert, int rank, int slots, int width, int local)
+{
+    liquid256::Wire w{rank, slots, width, local};
+    liquid256::LiquidMap<<<liquid256::blocks, nullptr, stream>>>(base, ends, groups, index, expert, w);
+}
+
+extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ,
+                            float* dstS, int32_t* ends, int64_t* groups, int32_t* index,
+                            int rank, int slots, int width, int local, int phase)
+{
+    liquid256::Wire w{rank, slots, width, local};
+    liquid256::LiquidMove<<<liquid256::blocks, nullptr, stream>>>(base, srcQ, srcS, dstQ, dstS, ends, groups, index, w, phase);
+}
+
+#ifdef DEEPEP_LIQUID_STATIC
+namespace liquid256 {
+// Read the return inbox directly. One queue entry holds a token's valid
+// contributions in original TopK order; local experts bypass the wire.
+struct ReturnRows {
+    __gm__ int8_t* remoteQ;
+    __gm__ float* remoteScale;
+    __gm__ int8_t* localQ;
+    __gm__ float* localScale;
+    __gm__ int32_t* inverse;
+    __gm__ float* weights;
+    int begin;
+    int end;
+    int valid;
+    int localOffset;
+    int width;
+    int column;
+    int length;
+};
+
+struct TokenScales {
+    int count;
+    float scale[8];
+    float weight[8];
+};
+
+__aicore__ inline void LoadContributions(const ReturnRows& src, int token,
+                                        TQue<QuePosition::VECIN, 2>& inputs, TokenScales& meta)
+{
+    auto codes = inputs.AllocTensor<int8_t>();
+    meta.count = 0;
+    for (int slot = token * 8; slot < token * 8 + 8; ++slot) {
+        const int j = src.inverse[slot];
+        if (j >= src.valid) continue;
+        const bool local = j >= src.begin && j < src.end;
+        const int row = local ? j + src.localOffset : j;
+        GlobalTensor<int8_t> data;
+        data.SetGlobalBuffer((local ? src.localQ : src.remoteQ) + row * src.width + src.column);
+        DataCopy(codes[meta.count * src.length], data, src.length);
+        meta.scale[meta.count] = local ? src.localScale[row] : src.remoteScale[row];
+        meta.weight[meta.count] = src.weights[slot];
+        ++meta.count;
+    }
+    inputs.EnQue(codes);
+}
+
+extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__ int8_t* localQ,
+    __gm__ float* localScale, __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ float* weights,
+    __gm__ bfloat16_t* y, Wire w)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    InitSocState();
+    const int tokens = w.slots / 8;
+    // For short batches, partition 64-channel vectors across AIVs. Each
+    // shard owns a disjoint output interval and walks all eight slots.
+    const int shards = tokens < blocks ? blocks / tokens : 1;
+    const int shard = GetBlockIdx() % shards;
+    const int first = GetBlockIdx() / shards;
+    if (first >= tokens) return;
+    const int stride = GetBlockNum() / shards;
+    const int vectors = w.width / 64;
+    const int column = (shard * vectors / shards) * 64;
+    const int width = ((shard + 1) * vectors / shards) * 64 - column;
+    const int begin = w.rank ? ends[w.rank * w.local - 1] : 0;
+    auto* inbox = base + w.Return();
+    ReturnRows src{reinterpret_cast<__gm__ int8_t*>(inbox),
+                   reinterpret_cast<__gm__ float*>(inbox + w.slots * w.width),
+                   localQ, localScale, inverse, weights, begin, ends[(w.rank + 1) * w.local - 1],
+                   ends[w.Experts() - 1], w.rank * w.slots - begin, w.width, column, width};
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> inputs;
+    TQue<QuePosition::VECOUT, 2> outputs;
+    TBuf<TPosition::VECCALC> scratch;
+    pipe.InitBuffer(inputs, 2, 8 * width);
+    pipe.InitBuffer(outputs, 2, width * sizeof(bfloat16_t));
+    pipe.InitBuffer(scratch, 3 * width * sizeof(float));
+    auto sum = scratch.Get<float>();
+    auto term = sum[width];
+    auto mid = sum[2 * width].ReinterpretCast<half>();
+    auto rounded = mid.ReinterpretCast<bfloat16_t>();
+    GlobalTensor<bfloat16_t> dst;
+    dst.SetGlobalBuffer(y);
+    TokenScales meta[2];
+    int bank = 0;
+    LoadContributions(src, first, inputs, meta[0]);
+    for (int token = first; token < tokens; token += stride, bank ^= 1) {
+        if (token + stride < tokens) LoadContributions(src, token + stride, inputs, meta[bank ^ 1]);
+        auto codes = inputs.DeQue<int8_t>();
+        Duplicate(sum, 0.0f, width);
+        for (int s = 0; s < meta[bank].count; ++s) {
+            // Half represents every INT8 exactly. Round the dequantized
+            // contribution to BF16 before weighting, then accumulate in FP32.
+            Cast(mid, codes[s * width], RoundMode::CAST_NONE, width);
+            Cast(term, mid, RoundMode::CAST_NONE, width);
+            Muls(term, term, meta[bank].scale[s], width);
+            Cast(rounded, term, RoundMode::CAST_RINT, width);
+            Cast(term, rounded, RoundMode::CAST_NONE, width);
+            Muls(term, term, meta[bank].weight[s], width);
+            Add(sum, sum, term, width);
+        }
+        inputs.FreeTensor(codes);
+        auto out = outputs.AllocTensor<bfloat16_t>();
+        Cast(out, sum, RoundMode::CAST_RINT, width);
+        outputs.EnQue(out);
+        auto ready = outputs.DeQue<bfloat16_t>();
+        DataCopy(dst[token * w.width + column], ready, width);
+        outputs.FreeTensor(ready);
+    }
+#endif
+}
+}  // namespace liquid256
+
+extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, float* localScale,
+    int32_t* inverse, int32_t* ends, float* weights, bfloat16_t* y, int rank, int slots, int width, int local)
+{
+    liquid256::Wire w{rank, slots, width, local};
+    liquid256::LiquidCombine<<<liquid256::blocks, nullptr, stream>>>(
+        base, localQ, localScale, inverse, ends, weights, y, w);
+}
+#endif
