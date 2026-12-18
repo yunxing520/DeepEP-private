@@ -20,14 +20,14 @@ class UrmaKernels(LiquidKernels):
         super().__init__(urma=True, fused=fused, trace=trace)
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
-            (self.lib.liquid_send, 5, 5),
-            (self.lib.liquid_map, 7, 4),
-            (self.lib.liquid_move, 9, 5),
+            (self.lib.liquid_send, 5, 6),
+            (self.lib.liquid_map, 7, 5),
+            (self.lib.liquid_move, 9, 6),
         ):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 18 + [ctypes.c_int] * 4
+            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 20 + [ctypes.c_int] * 5
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
@@ -35,9 +35,9 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_pack_dispatch.restype = None
             self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
             self.lib.liquid_smooth_dispatch.restype = None
-            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 4
+            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
             self.lib.liquid_return.restype = None
-            self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 4
+            self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
             self.lib.liquid_combine.restype = None
         if trace:
             for function in (
@@ -57,9 +57,8 @@ class UrmaPlan:
 
         self.bs = bs
         self.local = buf.num_experts // 16
-        # prepare() agrees on BS across all ranks. Keep the symmetric allocation
-        # at capacity, but use the active stride on both sides of each transfer.
-        self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local)
+        # Active strides within the two regions, fixed boundary across graph replays.
+        self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
         self.small = bs in SMALL_BATCHES
         self.base = require_native("integer URMA").megamoe_workspace_address(buf._runtime.native)
         self.kernels = buf._runtime.kernels
@@ -74,7 +73,7 @@ class UrmaPlan:
     def run(self, buf, weights, x, y, stats, *, timer=None):
         import torch
 
-        rank, slots, width, local = self.wire
+        rank, slots, width, local, _ = self.wire
         rows = 16 * slots
         kernels = self.kernels if timer is None else buf._runtime.trace_kernels
         trace_args = () if timer is None else (timer.data_ptr(),)
@@ -158,18 +157,19 @@ class UrmaPlan:
             intermediate = buf.intermediate_hidden
             qa = rx_q.new_empty((rows, intermediate))
             sa = torch.empty_like(rx_s)
-            first_dot = index.new_empty((rows, 2 * intermediate))
-            # Eight FIX counters, tail gather and peer completion, each on its own 128-byte line.
-            completion = index.new_empty((10, 32))
+            # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
+            dot = index.new_empty((rows, width))
+            # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
+            completion = index.new_empty((19, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
-                weights.w1.params.data_ptr(), groups.data_ptr(), first_dot.data_ptr(), weights.w1.scales.data_ptr(),
+                weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                index.data_ptr(), *self.wire, *trace_args,
+                index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(),
+                *self.wire, *trace_args,
             )
-            del first_dot, completion
-            dot = kernels.matmul(qa, weights.w2, groups, trace_args=trace_args)
+            del completion
             tx = rx_q, rx_s
             lib.liquid_return(
                 *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),

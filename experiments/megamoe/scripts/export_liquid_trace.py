@@ -30,27 +30,43 @@ def decode_gmm(events, stage, lane, rec, tasks):
         return
     if count != len(range(block, tasks, 28)) or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
-    wait, ready = map(int, rec[188:190])
-    if (wait or ready) and not (cube and stage == "GMM1" and start <= wait <= ready <= stop):
-        raise ValueError(f"Invalid gather wait in {stage} on {track} {number}")
+    waits = []
+    if rec[190]:
+        if stage != "GMM2" or rec[190] != 8:
+            raise ValueError(f"Invalid activation count on {track} {number}")
+        if cube:
+            for part in range(8):
+                wait, ready = map(int, rec[174 + 2 * part:176 + 2 * part])
+                waits.append((wait, ready, f"Wait SwiGLU {part}"))
+    elif rec[188] or rec[189]:
+        if not cube or stage != "GMM1":
+            raise ValueError(f"Unexpected gather wait in {stage} on {track} {number}")
+        if rec[186]:
+            waits.append((int(rec[186]), int(rec[187]), "Wait for middle gather"))
+        waits.append((int(rec[188]), int(rec[189]), "Wait for tail gather"))
+    pending = iter(waits)
+    interval = next(pending, None)
     for i in range(count + 1):
         end = int(rec[3 + i]) if i < count else stop
         task = block + 28 * i
         label = f"Issue {task}" if cube else f"Dequant {task}"
         if i == count:
             label = "Drain" if count else "Empty block"
-        if wait and wait <= end:
+        while interval and (interval[0] < end or (i == count and interval[0] == end)):
+            wait, ready, reason = interval
             if not start <= wait <= ready <= end:
-                raise ValueError(f"Gather wait crosses issue on Cube {number}")
+                raise ValueError(f"{reason} crosses issue on Cube {number}")
             if start < wait:
                 events.append((stage, track, number, label, start, wait))
-            events.append((stage, track, number, "Wait for tail gather", wait, ready))
+            events.append((stage, track, number, reason, wait, ready))
             start = ready
-            wait = 0
+            interval = next(pending, None)
         if not start <= end <= stop:
             raise ValueError(f"Non-monotonic marks in {stage} on {track} {number}")
         events.append((stage, track, number, label, start, end))
         start = end
+    if interval:
+        raise ValueError(f"Wait outside {stage} on Cube {number}")
 
 
 def decode(path, case, bs, rank):
@@ -71,6 +87,7 @@ def decode(path, case, bs, rank):
     if parts and (parts != 8 or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
+    fused_down = bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
     return_parts = raw[STAGES.index("Return"), :15, 5]
     pipelined = bool(return_parts.any())
@@ -87,7 +104,7 @@ def decode(path, case, bs, rank):
                 continue
         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
         mask = np.arange(len(records)) < lanes
-        if parts and stage == "GMM1":
+        if (parts and stage == "GMM1") or (fused_down and stage == "GMM2"):
             mask[29::2] = False  # AIV1 is the epilogue consumer.
         if parts and stage == "SwiGLU quant":
             mask[28:] = False
@@ -100,25 +117,41 @@ def decode(path, case, bs, rank):
             start, stop = map(int, rec[:2])
             if stage in TRANSFERS:
                 peer = lane + int(lane >= rank)
+                ticks = [start, *map(int, rec[2:5]), stop]
                 names = ("Reuse" if stage == "Dispatch" else "Setup", "Submit", "Quiet", "Handshake")
                 if stage == "Dispatch" and split_dispatch:
                     names = ("Reuse", "Submit", "Wait head", "Exit")
+                    if rec[9]:
+                        head_rows, tail_rows = map(int, rec[15:17])
+                        ticks = [start, int(rec[2]), *map(int, rec[9:15]), *map(int, rec[3:5]), stop]
+                        names = ("Epoch", "Read prefix", "Submit prefix", "Submit scales",
+                                 f"Submit head ({head_rows} rows)", "Submit head signal",
+                                 f"Submit tail ({tail_rows} rows)", "Submit tail signal", "Wait head", "Exit")
                     resume, quiet, done = map(int, rec[6:9])
-                    if not stop <= resume <= quiet <= done:
-                        raise ValueError(f"{path}: invalid tail completion on peer {peer}")
-                    for label, left, right in (("Quiet", resume, quiet), ("Wait tail", quiet, done)):
+                    if rec[17]:
+                        draining, drained = map(int, rec[17:19])
+                        if not stop <= resume <= done <= activation[lane, 1] <= draining <= drained:
+                            raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
+                        tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
+                    else:
+                        if not stop <= resume <= quiet <= done:
+                            raise ValueError(f"{path}: invalid tail completion on peer {peer}")
+                        tail = (("Quiet", resume, quiet), ("Wait tail", quiet, done))
+                    for label, left, right in tail:
                         events.append((stage, "Peer", peer, label, left, right))
-                        events.append((stage, "Vector", 2 * lane + 1, label, left, right))
+                        events.append((stage, "Vector", 2 * lane + 1, f"{label} · peer {peer}", left, right))
                 if stage == "Return" and pipelined:
                     names = ("First cut", "Remaining cuts", "Quiet", "Handshake")
+                    if rec[8]:
+                        ticks.insert(3, int(rec[8]))
+                        names = ("First cut", "Remaining cuts", "Submit return signal", "Quiet", "Wait return")
                     quant_start, quant_end = return_quant[lane, :2]
                     if not quant_start <= start <= quant_end <= rec[3]:
                         raise ValueError(f"{path}: return cuts outside owner scope on peer {peer}")
-                ticks = [start, *map(int, rec[2:5]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: non-monotonic peer {peer} in {stage}")
-                for label, left, right in zip(names, ticks, ticks[1:]):
-                    if stage == "Return" and label == "Quiet" and return_quant[lane, 2]:
+                for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
+                    if stage == "Return" and label == "Quiet" and return_quant[lane, 2] and not rec[8]:
                         submitted = int(rec[6]) or right
                         if not left <= submitted <= right:
                             raise ValueError(f"{path}: invalid scale submission on peer {peer}")
@@ -130,7 +163,7 @@ def decode(path, case, bs, rank):
                     # Cut submission interleaves with quantization on the same AIV.
                     # Its coarse peer envelope would double-count those intervals.
                     if label not in ("First cut", "Remaining cuts"):
-                        events.append((stage, "Vector", lane, label, left, right))
+                        events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
             elif stage in GMM:
                 decode_gmm(events, stage, lane, rec, tasks[stage])
             elif stage == "SwiGLU quant" and parts:
@@ -159,9 +192,18 @@ def decode(path, case, bs, rank):
                     label = f"Part {part}" if rows else "Empty part"
                     events.append((stage, "Vector", lane, label, begin, end))
                     events.append((stage, "Vector", lane, "Wait SyncAll", end, ready))
-                    if lane < 15:
-                        events.append(("Return", "Vector", lane, f"Submit cut {part}", ready, sent))
                     start = sent
+                    if lane < 15:
+                        peer = lane + int(lane >= rank)
+                        scale_end, scale_start = map(int, raw[STAGES.index("Return"), lane, 6:8])
+                        if scale_start and ready <= scale_start <= sent:
+                            if not scale_start <= scale_end <= sent:
+                                raise ValueError(f"{path}: invalid scale submission on peer {peer}")
+                            events.append(("Return", "Vector", lane, f"Submit scales · peer {peer}",
+                                           scale_start, scale_end))
+                            events.append(("Return", "Vector", lane, "Exit", scale_end, sent))
+                            sent = scale_start
+                        events.append(("Return", "Vector", lane, f"Submit cut {part} · peer {peer}", ready, sent))
             else:
                 events.append((stage, "Vector", lane, "Scope", start, stop))
                 if stage == "Gather" and split_dispatch and lane < 28:
@@ -174,8 +216,23 @@ def decode(path, case, bs, rank):
                         if not entered <= waiting <= begin:
                             raise ValueError(f"{path}: invalid peer wait on AIV1 {lane}")
                         events.append((stage, "Vector", vector, "Wait peers", waiting, begin))
+                    if rec[5]:
+                        middle = int(rec[5])
+                        if not begin <= middle <= end:
+                            raise ValueError(f"{path}: invalid middle gather on AIV1 {lane}")
+                        events.append((stage, "Vector", vector, "Middle", begin, middle))
+                        begin = middle
                     events.append((stage, "Vector", vector, "Tail", begin, end))
-    if parts:
+    if fused_down:
+        # Attribute the overlap to FC2 from its first Cube entry. Per-lane
+        # records preserve the earlier dequant and any unfinished FC1 work.
+        boundary = int(raw[STAGES.index("GMM2"), :28, 0].min())
+        up_end = bounds["GMM1"][1]
+        down_end = max(bounds["GMM2"][1], up_end, int(activation[:, 1].max()))
+        bounds["GMM1"] = (bounds["GMM1"][0], boundary)
+        bounds["SwiGLU quant"] = (boundary, boundary)
+        bounds["GMM2"] = (boundary, down_end)
+    elif parts:
         # The additive summary counts only the exposed epilogue tail.
         # Vector tracks retain each part's actual timestamps including overlap.
         begin, end = bounds["SwiGLU quant"]
@@ -186,7 +243,7 @@ def decode(path, case, bs, rank):
         begin, end = bounds["Return quant"]
         drain = max(end, int(raw[STAGES.index("Return"), :15, 3].max()))
         bounds["Return quant"] = (begin, drain)
-        bounds["Return"] = (drain, bounds["Return"][1])
+        bounds["Return"] = (drain, max(drain, bounds["Return"][1]))
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):
@@ -209,7 +266,7 @@ COLORS = {
 def activity(stage, label):
     if label.startswith("Empty"):
         return "empty"
-    if label.startswith("Wait") or label in ("Quiet", "Reuse", "Handshake"):
+    if label.startswith(("Wait", "Quiet", "Reuse", "Handshake")):
         return "wait"
     if label == "Drain":
         return "drain"
@@ -299,7 +356,7 @@ def perfetto(path, selected, first_rank=0):
                                separators=(",", ":")) + "\n")
 
 
-def snapshot(title, selected, critical, first_rank=0):
+def snapshot(title, selected, critical, first_rank=0, timings=None):
     labels = {}
     ranks = []
     for rank, (windows, events) in enumerate(selected, start=first_rank):
@@ -313,7 +370,11 @@ def snapshot(title, selected, critical, first_rank=0):
             index = labels.setdefault((stage, label, state), len(labels))
             lanes[engine].append((us(start), us(end), index))
         stages = [(stage, us(a), us(b)) for stage, (a, b) in windows.items()]
-        ranks.append(dict(rank=rank, lanes=lanes, windows=stages, span=us(windows["Combine"][1])))
+        span = us(windows["Combine"][1])
+        row = dict(rank=rank, lanes=lanes, windows=stages, span=span)
+        if timings is not None:
+            row["event"] = timings[rank]
+        ranks.append(row)
     return dict(title=title, ranks=ranks, labels=list(labels), critical=critical)
 
 
@@ -388,7 +449,8 @@ def export(directory):
                 selected.append((windows, events))
             window_us = data["windows"][index]["rank_max_us"][-1]
             title = f"{data['case']} · BS{data['bs']} · W{index:02d} · {window_us:.1f} µs"
-            views.append(snapshot(title, selected, slow_rank))
+            timings = [times[-1] for times in data["windows"][index]["per_rank_us"]]
+            views.append(snapshot(title, selected, slow_rank, timings=timings))
             if index == chosen:
                 perfetto(directory / "pipeline.json", selected)
             elif index == longest:

@@ -19,6 +19,7 @@ i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px
 </style>
 <header><h1>EP16 逐核流水</h1><label>快照<select id="snapshot"></select></label><label>Rank<select id="rank"></select></label><label>放大<input type="range" id="zoom" min="1" max="10" value="1"></label></header>
 <main><div id="legend"></div><div id="panel"><div id="axis"></div><div id="plot"></div></div>
+<div id="timing"></div>
 <div id="status" aria-live="polite"></div>
 <small>每组依次为 AIC、AIV0、AIV1。各 rank 按本地起点对齐。悬停查看区间，点击固定，双击解除。灰色表示该逻辑核没有打点覆盖，硬件可能仍在执行已提交的指令。提交和阶段范围可包含内部等待。</small></main>
 <script>
@@ -67,7 +68,10 @@ function draw() {
     }
   }
   const cursor=element(plot,''); cursor.id='cursor'; cursor.hidden=true;
-  $('status').textContent=`${view.title}  ·  Rank ${r.rank}  ·  打点跨度 ${r.span.toFixed(3)} µs  ·  28 AIC / 56 AIV`;
+  const elapsed=Number.isFinite(r.event)
+    ? `  ·  本卡事件 ${r.event.toFixed(3)} µs  ·  打点外 ${(r.event-r.span).toFixed(3)} µs` : '';
+  $('timing').textContent=`Rank ${r.rank}  ·  打点跨度 ${r.span.toFixed(3)} µs${elapsed}  ·  28 AIC / 56 AIV`;
+  $('status').textContent='';
   function inspect(event) {
     if(!event.target.dataset.desc) return;
     $('status').textContent=event.target.dataset.desc;

@@ -294,10 +294,10 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
 #endif
 
 __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 2>& inputs,
-                               const GlobalTensor<int32_t>& gDot, int row, int inputWidth)
+                               const GlobalTensor<int32_t>& gDot, int row, int inputWidth, int rowStride)
 {
     auto data = inputs.AllocTensor<int32_t>();
-    DataCopy(data, gDot[row * inputWidth], inputWidth);
+    DataCopy(data, gDot[row * rowStride], inputWidth);
     inputs.EnQue(data);
 }
 
@@ -309,13 +309,14 @@ __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
     __gm__ int32_t* destinations, int begin, int end, int width,
-    int worker = GetBlockIdx(), int workers = GetBlockNum())
+    int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0)
 {
     const int rows = end - begin;
     const int first = begin + rows * worker / workers;
     const int limit = begin + rows * (worker + 1) / workers;
     if (first == limit) return;
     const int inputWidth = stage == Activation ? width * 2 : width;
+    const int rowStride = dotStride ? dotStride : inputWidth;
     TPipe pipe;
     TQue<QuePosition::VECIN, 2> inputs;
     TQue<QuePosition::VECIN, 1> coefficients;
@@ -337,7 +338,7 @@ __aicore__ inline void ProjectRows(
         gSmooth.SetGlobalBuffer(smooth);
         DataCopy(values[width], gSmooth, width);
     }
-    LoadDots(inputs, gDot, first, inputWidth);
+    LoadDots(inputs, gDot, first, inputWidth, rowStride);
     LocalTensor<float> channel;
     int previous = -1;
     for (int row = first; row < limit; ++row) {
@@ -350,7 +351,7 @@ __aicore__ inline void ProjectRows(
             channel = coefficients.DeQue<float>();
             previous = expert;
         }
-        if (row + 1 < limit) LoadDots(inputs, gDot, row + 1, inputWidth);
+        if (row + 1 < limit) LoadDots(inputs, gDot, row + 1, inputWidth, rowStride);
         const float rowScale = rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
         auto data = inputs.DeQue<int32_t>();

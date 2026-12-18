@@ -17,10 +17,13 @@ struct Wire {
     int slots;
     int width;
     int local;
+    int capacitySlots;
 
     __aicore__ inline int Experts() const { return 16 * local; }
     __aicore__ inline int Inbox() const { return 4096 + 16 * Experts() * 4; }
-    __aicore__ inline int Return() const { return Inbox() + 16 * slots * (width + 4); }
+    // Combine may still be reading the previous return while a faster peer
+    // starts Dispatch with a different batch size. Keep the two ranges disjoint.
+    __aicore__ inline int Return() const { return Inbox() + 16 * capacitySlots * (width + 4); }
 };
 
 extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int rank)
@@ -54,16 +57,39 @@ __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
     MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);
 }
 
-// After the reuse handshake, two ordered increments publish the head and
-// tail on QP0. Empty transfers still advance both epochs. A fast peer may
-// reach the second epoch before we observe the first, so wait for >=.
+// The previous Return handshake already retired every reader of this peer's
+// dispatch rows and prefix. Its Combine reads only the fixed return region.
+// Short batches use the first 32 bytes for MTE. Large batches use one
+// immutable local sequence and three independent incoming QP0 signals.
+constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
+constexpr int headSignal = 64;
+constexpr int tailSignal = 72;
+constexpr int returnSignal = 80;
+static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
+              returnSignal + sizeof(uint64_t) <= signalStride);
+
+__aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
+{
+    return reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * signalStride + headSignal);
+}
+
+// Match the data path's QP and write opcode. SO orders the flag after the
+// preceding RO payloads. The source stays live until the final Return Quiet.
+__aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, int offset)
+{
+    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
+        base + rank * signalStride + offset, reinterpret_cast<__gm__ uint8_t*>(LocalEpoch(base, peer)),
+        nullptr, sizeof(uint64_t), peer, MegaMoeUrma::kCommunicationQp, 0U);
+}
+
 __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int peer LIQUID_TRACE_PARAM)
 {
     LIQUID_TRACE_SCOPE(TraceStage::Dispatch, get_block_idx());
-    constexpr int stride = MegaMoeUrma::kSignalSlotBytes;
-    LocalTensor<uint64_t> signal(TPosition::VECCALC, 192 * 1024, 4);
-    PeerHandshake(base, w.rank, peer, signal);
+    auto* epoch = LocalEpoch(base, peer);
+    const uint64_t sequence = ReadGmBypassDCache(epoch) + 1;
+    WriteGmBypassDCache(epoch, sequence);
+    asc_sync_data_barrier(DSB_DDR);
     LIQUID_TRACE_MARK(2);
     const int begin = peer * w.local;
     const int start = begin ? (begin - 1) / 8 * 8 : 0;
@@ -71,39 +97,54 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     const int head = ReadGmBypassDCache(ends + begin + gmm::HeadExperts(w.local) - 1) - first;
     const int rows = ReadGmBypassDCache(ends + begin + w.local - 1) - first;
     const int target = w.Inbox() + w.rank * w.slots * w.width;
+    LIQUID_TRACE_MARK(9);
     MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
                      reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + w.local - start) * 4, peer);
+    LIQUID_TRACE_MARK(10);
     MegaMoeUrma::Put(base, w.Inbox() + (16 * w.width + 4 * w.rank) * w.slots,
                      scales + first * 4, rows * 4, peer);
+    LIQUID_TRACE_MARK(11);
     MegaMoeUrma::Put(base, target, codes + first * w.width, head * w.width, peer);
-    MegaMoeUrma::PublishOrdered(base, w.rank * stride, peer, 1);
+    LIQUID_TRACE_MARK(12);
+    PublishEpoch(base, w.rank, peer, headSignal);
+    LIQUID_TRACE_MARK(13);
     MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (rows - head) * w.width, peer);
-    MegaMoeUrma::PublishOrdered(base, w.rank * stride, peer, 1);
+    LIQUID_TRACE_MARK(14);
+    PublishEpoch(base, w.rank, peer, tailSignal);
     LIQUID_TRACE_MARK(3);
-    auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * stride);
-    const uint64_t sequence = ReadGmBypassDCache(epoch) + 1;
-    WriteGmBypassDCache(epoch, sequence + 1);
-    MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);
+    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + headSignal, sequence);
     LIQUID_TRACE_MARK(4);
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(timer.record + 15, static_cast<int64_t>(head));
+    asc_store_dev(timer.record + 16, static_cast<int64_t>(rows - head));
+#endif
 }
 
-__aicore__ inline void FinishDispatch(__gm__ uint8_t* base, Wire w, int owner LIQUID_TRACE_PARAM)
+__aicore__ inline void WaitDispatchTail(__gm__ uint8_t* base, Wire w, int owner LIQUID_TRACE_PARAM)
 {
     const int peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
-    constexpr int stride = MegaMoeUrma::kSignalSlotBytes;
-    auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * stride);
-    const uint64_t sequence = ReadGmBypassDCache(epoch);
+    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
 #ifdef DEEPEP_LIQUID_TRACE
     auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
     asc_store_dev(record + 6, asc_get_system_cycle());
 #endif
-    MegaMoeUrma::Quiet(peer);
-#ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(record + 7, asc_get_system_cycle());
-#endif
-    MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);
+    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + tailSignal, sequence);
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(record + 8, asc_get_system_cycle());
+#endif
+}
+
+// The source buffers live through this MIX launch. Only incoming signals
+// gate Gather. Retire the outgoing queue while Cube is processing FC2.
+__aicore__ inline void DrainDispatch(Wire w, int owner LIQUID_TRACE_PARAM)
+{
+#ifdef DEEPEP_LIQUID_TRACE
+    auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
+    asc_store_dev(record + 17, asc_get_system_cycle());
+#endif
+    MegaMoeUrma::Quiet(MegaMoeUrma::PeerForOwner(w.rank, owner));
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(record + 18, asc_get_system_cycle());
 #endif
 }
 #endif
@@ -127,8 +168,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
     pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes);
     auto signal = storage.Get<uint64_t>();
-    // Previous Combine must retire at both ends before either side reuses
-    // the inbox. Its active layout can change between graph replays.
+    // The short path uses the MTE handshake for all three phases.
     if (!returning) PeerHandshake(base, w.rank, peer, signal);
     LIQUID_TRACE_MARK(2);
 #endif
@@ -178,9 +218,10 @@ extern "C" void liquid_barrier(void* stream, uint8_t* base, int rank)
 }
 
 extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes,
-                             uint8_t* scales, int rank, int slots, int width, int local, int returning LIQUID_TRACE_HOST_PARAM)
+                             uint8_t* scales, int rank, int slots, int width, int local, int capacitySlots,
+                             int returning LIQUID_TRACE_HOST_PARAM)
 {
-    liquid256::Wire w{rank, slots, width, local};
+    liquid256::Wire w{rank, slots, width, local, capacitySlots};
     liquid256::LiquidSend<<<15, nullptr, stream>>>(base, ends, codes, scales, w, returning LIQUID_TRACE_ARG);
 }
 
@@ -651,17 +692,17 @@ extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ ui
 
 extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* groups,
                            int32_t* index, int32_t* expert, int32_t* stats,
-                           int rank, int slots, int width, int local LIQUID_TRACE_HOST_PARAM)
+                           int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
-    liquid256::Wire w{rank, slots, width, local};
+    liquid256::Wire w{rank, slots, width, local, capacitySlots};
     liquid256::LiquidMap<<<liquid256::blocks, nullptr, stream>>>(base, ends, groups, index, expert, stats, w LIQUID_TRACE_ARG);
 }
 
 extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ,
                             float* dstS, int32_t* ends, int64_t* groups, int32_t* index,
-                            int rank, int slots, int width, int local, int phase LIQUID_TRACE_HOST_PARAM)
+                            int rank, int slots, int width, int local, int capacitySlots, int phase LIQUID_TRACE_HOST_PARAM)
 {
-    liquid256::Wire w{rank, slots, width, local};
+    liquid256::Wire w{rank, slots, width, local, capacitySlots};
     liquid256::LiquidMove<<<liquid256::blocks, nullptr, stream>>>(
         base, srcQ, srcS, dstQ, dstS, ends, groups, index, w, phase LIQUID_TRACE_ARG);
 }
@@ -684,11 +725,14 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
     const int begin = w.rank * w.local;
     auto* prefix = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
     const int first = owner < 15 && begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
+    const int total = owner < 15 ? ReadGmBypassDCache(prefix + begin + w.local - 1) - first : 0;
     int sent = 0;
     constexpr int parts = 8;
 #ifdef DEEPEP_LIQUID_TRACE
     int64_t firstReady = 0;
     int64_t firstPosted = 0;
+    int64_t scaleStart = 0;
+    int64_t scaleEnd = 0;
 #endif
     {
         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
@@ -717,13 +761,25 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
 #ifdef DEEPEP_LIQUID_TRACE
                 if (part == 1) firstReady = asc_get_system_cycle();
 #endif
-                const int limit = ReadGmBypassDCache(prefix + begin + cut - 1) - first;
+                const int limit = sent == total ? total : ReadGmBypassDCache(prefix + begin + cut - 1) - first;
                 if (limit > sent) {
                     const int src = peer * w.slots + sent;
                     const int dst = first + sent;
                     MegaMoeUrma::Put(base, w.Return() + dst * w.width,
                         reinterpret_cast<__gm__ uint8_t*>(codes + src * w.width), (limit - sent) * w.width, peer);
                     sent = limit;
+                    // Once the last nonempty cut is visible, the whole
+                    // scale prefix is final. Overlap it with later cuts.
+                    if (sent == total) {
+#ifdef DEEPEP_LIQUID_TRACE
+                        scaleStart = asc_get_system_cycle();
+#endif
+                        MegaMoeUrma::Put(base, w.Return() + w.slots * w.width + first * 4,
+                            reinterpret_cast<__gm__ uint8_t*>(scales + peer * w.slots), sent * 4, peer);
+#ifdef DEEPEP_LIQUID_TRACE
+                        scaleEnd = asc_get_system_cycle();
+#endif
+                    }
                 }
 #ifdef DEEPEP_LIQUID_TRACE
                 if (part == 1) firstPosted = asc_get_system_cycle();
@@ -741,32 +797,26 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
         timer.start = firstReady;
         asc_store_dev(timer.record + 2, firstPosted);
         asc_store_dev(timer.record + 5, static_cast<int64_t>(parts));
-        // A graph can switch from a populated peer to an empty one on replay.
-        if (!sent) asc_store_dev(timer.record + 6, static_cast<int64_t>(0));
+        asc_store_dev(timer.record + 6, scaleEnd);
+        asc_store_dev(timer.record + 7, scaleStart);
 #endif
-        // Combine consumes scales only after the final handshake. All
-        // slices for this peer are contiguous and the last SyncAll has
-        // retired their producers, including a final empty slice.
-        if (sent) {
-            MegaMoeUrma::Put(base, w.Return() + w.slots * w.width + first * 4,
-                reinterpret_cast<__gm__ uint8_t*>(scales + peer * w.slots), sent * 4, peer);
-            LIQUID_TRACE_MARK(6);
-            MegaMoeUrma::Quiet(peer);
-        }
+        // Publish behind both payloads on QP0 before draining the local
+        // queue. Even empty edges retire the prefix and release the peer.
+        const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+        PublishEpoch(base, w.rank, peer, returnSignal);
+        LIQUID_TRACE_MARK(8);
+        MegaMoeUrma::Quiet(peer);
         LIQUID_TRACE_MARK(4);
-        TPipe pipe;
-        TBuf<TPosition::VECCALC> storage;
-        pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes);
-        PeerHandshake(base, w.rank, peer, storage.Get<uint64_t>());
+        MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
     }
 #endif
 }
 
 extern "C" void liquid_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
     int32_t* expertIds, int64_t* groups, int32_t* destinations, int8_t* codes, float* scales,
-    int rank, int slots, int width, int local LIQUID_TRACE_HOST_PARAM)
+    int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
-    Wire w{rank, slots, width, local};
+    Wire w{rank, slots, width, local, capacitySlots};
     LiquidReturn<<<blocks, nullptr, stream>>>(
         base, dot, channels, rowScales, expertIds, groups, destinations, codes, scales, w LIQUID_TRACE_ARG);
 }
@@ -909,10 +959,10 @@ extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__
 }  // namespace liquid256
 
 extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, float* localScale,
-    int32_t* inverse, int32_t* ends, float* weights, bfloat16_t* y, int rank, int slots, int width, int local
-    LIQUID_TRACE_HOST_PARAM)
+    int32_t* inverse, int32_t* ends, float* weights, bfloat16_t* y, int rank, int slots, int width, int local,
+    int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
-    liquid256::Wire w{rank, slots, width, local};
+    liquid256::Wire w{rank, slots, width, local, capacitySlots};
     liquid256::LiquidCombine<<<liquid256::blocks, nullptr, stream>>>(
         base, localQ, localScale, inverse, ends, weights, y, w LIQUID_TRACE_ARG);
 }
@@ -925,7 +975,8 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
     __gm__ uint8_t* base, __gm__ int32_t* prefix, __gm__ uint32_t* localQ, __gm__ float* localS,
-    __gm__ int32_t* index, Wire w LIQUID_TRACE_PARAM)
+    __gm__ int32_t* index, __gm__ uint8_t* down, __gm__ uint8_t* downParams,
+    Wire w LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
@@ -933,10 +984,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int experts = w.local;
     const int n = w.local == 24 ? 2560 : 3072;
     const int k = w.width;
-    auto* gathered = completion + parts * readyStride;
-    auto* drained = gathered + readyStride;
+    auto* gathered = completion + gatherCounter * readyStride;
+    auto* received = completion + peerCounter * readyStride;
 #ifdef __DAV_C310_VEC__
-    if (get_subblockid() == 1 && get_block_idx() < parts + 2)
+    if (get_subblockid() == 1 && get_block_idx() < activationCounter + parts)
         AscendC::WriteGmBypassDCache(completion + get_block_idx() * readyStride, 0);
 #endif
     AscendC::SyncAll<false>();
@@ -944,17 +995,17 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     if (get_subblockid() == 1) {
         const int worker = get_block_idx();
         const int workers = get_block_num();
-        // AIV1 drains the outstanding peer queues and gathers the tail
+        // AIV1 waits for incoming payloads and gathers the tail
         // while AIV0 expands the FC1 weights and Cube consumes the head.
 #ifdef DEEPEP_LIQUID_TRACE
         auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;
         asc_store_dev(record + 4, asc_get_system_cycle());
 #endif
         if (worker < 15) {
-            FinishDispatch(base, w, worker LIQUID_TRACE_ARG);
-            AscendC::AtomicAdd(drained, 1);
+            WaitDispatchTail(base, w, worker LIQUID_TRACE_ARG);
+            AscendC::AtomicAdd(received, 1);
         }
-        while (AscendC::ReadGmBypassDCache(drained) < 15) {}
+        while (AscendC::ReadGmBypassDCache(received) < 15) {}
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
         auto* inbox = base + w.Inbox();
@@ -963,20 +1014,29 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(record + 2, asc_get_system_cycle());
 #endif
-        GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
-                   prefix, index, w, ends[gmm::HeadExperts(w.local) - 1], ends[w.local - 1], worker, workers);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        AscendC::AtomicAdd(gathered, 1);
+        int begin = ends[HeadExperts(experts) - 1];
+        for (int cut = 0; cut < 2; ++cut) {
+            const int end = ends[(cut == 0 ? MiddleExperts(experts) : experts) - 1];
+            GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+                       prefix, index, w, begin, end, worker, workers);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::AtomicAdd(gathered + cut * readyStride, 1);
+            begin = end;
 #ifdef DEEPEP_LIQUID_TRACE
-        asc_store_dev(record + 3, asc_get_system_cycle());
+            asc_store_dev(record + (cut == 0 ? 5 : 3), asc_get_system_cycle());
 #endif
-        Activate(dot, ends, experts, n / 2, channels, rowScales, expertIds, smooth, codes, scales,
+        }
+        Activate(dot, ends, experts, n / 2, k, channels, rowScales, expertIds, smooth, codes, scales,
                  completion LIQUID_TRACE_ARG);
+        if (worker < 15) DrainDispatch(w, worker LIQUID_TRACE_ARG);
         return;
     }
 #endif
-    RunGmm<2, true>(x, packed, params, ends, dot, experts, n, k, gathered LIQUID_TRACE_ARG);
+    uint32_t sequence = 0;
+    RunGmm<2, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
+    RunGmm<2, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion,
+                          sequence LIQUID_TRACE_ARG);
 #endif
 }
 }  // namespace liquid256::gmm
@@ -984,11 +1044,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
     int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
     int8_t* codes, float* scales, int32_t* completion, uint8_t* base, int32_t* prefix,
-    uint32_t* localQ, float* localS, int32_t* index, int rank, int slots, int width, int local LIQUID_TRACE_HOST_PARAM)
+    uint32_t* localQ, float* localS, int32_t* index, uint8_t* down, uint8_t* downParams,
+    int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
     liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
         rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, index,
-        liquid256::Wire{rank, slots, width, local} LIQUID_TRACE_ARG);
+        down, downParams, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
 }
 
 #endif
