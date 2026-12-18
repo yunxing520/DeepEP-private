@@ -1,0 +1,481 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index f77de4c..d983bd9 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -68,8 +68,13 @@ constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
+ constexpr int headSignal = 64;
+ constexpr int tailSignal = 72;
+ constexpr int returnSignal = 80;
++// The rows of the second quarter of the destination's experts form the
++// middle cut. Its own signal lets Gather start before the last half lands.
++constexpr int middleSignal = 88;
++constexpr int senderTicket = 96;
+ static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
+-              returnSignal + sizeof(uint64_t) <= signalStride);
++              middleSignal + sizeof(uint64_t) <= senderTicket && senderTicket + 4 <= signalStride);
++constexpr int senders = 15;
+ 
+ __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
+ {
+@@ -85,6 +90,18 @@ __aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, in
+         nullptr, sizeof(uint64_t), peer, MegaMoeUrma::kCommunicationQp, 0U);
+ }
+ 
++// Every sender of a rank joins once its own head has left the queue. The
++// counter is monotonic: each large-batch call adds fifteen, and the target is
++// the next multiple of fifteen above the value read before this add.
++__aicore__ inline void JoinSenders(__gm__ uint8_t* base, int rank)
++{
++    auto* ticket = reinterpret_cast<__gm__ int32_t*>(base + (16 + rank) * signalStride + senderTicket);
++    const int before = AscendC::ReadGmBypassDCache(ticket);
++    AscendC::AtomicAdd(ticket, 1);
++    const int target = (before / senders + 1) * senders;
++    while (AscendC::ReadGmBypassDCache(ticket) < target) {}
++}
++
+ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+     __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int peer LIQUID_TRACE_PARAM)
+ {
+@@ -111,7 +128,23 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+     LIQUID_TRACE_MARK(12);
+     PublishEpoch(base, w.rank, peer, headSignal);
+     LIQUID_TRACE_MARK(13);
+-    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (rows - head) * w.width, peer);
++    // The queue serves edges in a fixed order, so a tail posted behind
++    // another edge's head delays it. Let this head leave, then wait until
++    // every head of this rank has left, before posting the middle cut.
++    MegaMoeUrma::Quiet(peer);
++#ifdef DEEPEP_LIQUID_TRACE
++    asc_store_dev(timer.record + 21, asc_get_system_cycle());
++#endif
++    JoinSenders(base, w.rank);
++#ifdef DEEPEP_LIQUID_TRACE
++    asc_store_dev(timer.record + 22, asc_get_system_cycle());
++#endif
++    const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
++    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width,
++                     (middle - head) * w.width, peer);
++    PublishEpoch(base, w.rank, peer, middleSignal);
++    MegaMoeUrma::Put(base, target + middle * w.width, codes + (first + middle) * w.width,
++                     (rows - middle) * w.width, peer);
+     LIQUID_TRACE_MARK(14);
+     PublishEpoch(base, w.rank, peer, tailSignal);
+     LIQUID_TRACE_MARK(3);
+@@ -123,17 +156,19 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+ #endif
+ }
+ 
+-__aicore__ inline void WaitDispatchTail(__gm__ uint8_t* base, Wire w, int owner LIQUID_TRACE_PARAM)
++// The middle cut gates the first AIV1 gather, the tail signal the second.
++__aicore__ inline void WaitDispatchCut(__gm__ uint8_t* base, Wire w, int owner, int offset LIQUID_TRACE_PARAM)
+ {
+     const int peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
+     const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+ #ifdef DEEPEP_LIQUID_TRACE
+     auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
+-    asc_store_dev(record + 6, asc_get_system_cycle());
++    const int word = offset == middleSignal ? 6 : 19;
++    asc_store_dev(record + word, asc_get_system_cycle());
+ #endif
+-    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + tailSignal, sequence);
++    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + offset, sequence);
+ #ifdef DEEPEP_LIQUID_TRACE
+-    asc_store_dev(record + 8, asc_get_system_cycle());
++    asc_store_dev(record + word + 2, asc_get_system_cycle());
+ #endif
+ }
+ 
+@@ -1055,8 +1090,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     const int k = w.width;
+     auto* gathered = completion + gatherCounter * readyStride;
+     auto* received = completion + peerCounter * readyStride;
++    auto* receivedMiddle = completion + middleCounter * readyStride;
+ #ifdef __DAV_C310_VEC__
+-    if (get_subblockid() == 1 && get_block_idx() <= returnCounter)
++    if (get_subblockid() == 1 && get_block_idx() <= middleCounter)
+         AscendC::WriteGmBypassDCache(completion + get_block_idx() * readyStride, 0);
+ #endif
+     AscendC::SyncAll<false>();
+@@ -1064,38 +1100,85 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     if (get_subblockid() == 1) {
+         const int worker = get_block_idx();
+         const int workers = get_block_num();
+-        // AIV1 waits for incoming payloads and gathers the tail
+-        // while AIV0 expands the FC1 weights and Cube consumes the head.
++        // AIV1 expands the upper half of every FC1 tile of the head experts
++        // and gathers the middle cut as soon as it arrives. The tail cut is
++        // gathered after the last head tile, so Cube never waits for it.
+ #ifdef DEEPEP_LIQUID_TRACE
+         auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;
+         asc_store_dev(record + 4, asc_get_system_cycle());
+ #endif
+-        if (worker < 15) {
+-            WaitDispatchTail(base, w, worker LIQUID_TRACE_ARG);
+-            AscendC::AtomicAdd(received, 1);
+-        }
+-        while (AscendC::ReadGmBypassDCache(received) < 15) {}
+-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+         auto* inbox = base + w.Inbox();
+         auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
+         auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
++        const int peer = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
++        const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
++        const int begin = ends[HeadExperts(experts) - 1];
++        const int middle = ends[MiddleExperts(experts) - 1];
++        bool arrived = worker >= 15;
++        bool gatheredMiddle = false;
++        gmm::HeadTiles<2> head(packed, params, ends, experts, n, k);
++        gmm::OpenProducer<2>();
++        for (uint32_t produced = 0; head.Next(); ++produced) {
++            if ((produced & 3) != 3) continue;
++            if (!arrived && ReadGmBypassDCache(base + peer * signalStride + middleSignal) >= sequence) {
++                arrived = true;
++                AscendC::AtomicAdd(receivedMiddle, 1);
++            }
++            if (!gatheredMiddle && AscendC::ReadGmBypassDCache(receivedMiddle) >= senders) {
++                // The gather reuses the producer banks.
++                gatheredMiddle = true;
++                gmm::PauseProducer<2>();
++                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
++                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+ #ifdef DEEPEP_LIQUID_TRACE
+-        asc_store_dev(record + 2, asc_get_system_cycle());
++                asc_store_dev(record + 2, asc_get_system_cycle());
++#endif
++                GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
++                           prefix, index, w, begin, middle, worker, workers);
++                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
++                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
++                AscendC::AtomicAdd(gathered, 1);
++#ifdef DEEPEP_LIQUID_TRACE
++                asc_store_dev(record + 5, asc_get_system_cycle());
++#endif
++            }
++        }
++        gmm::CloseProducer<2>();
++        if (!arrived) {
++            WaitDispatchCut(base, w, worker, middleSignal LIQUID_TRACE_ARG);
++            AscendC::AtomicAdd(receivedMiddle, 1);
++        }
++        if (!gatheredMiddle) {
++            while (AscendC::ReadGmBypassDCache(receivedMiddle) < senders) {}
++            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
++            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
++#ifdef DEEPEP_LIQUID_TRACE
++            asc_store_dev(record + 2, asc_get_system_cycle());
+ #endif
+-        int begin = ends[HeadExperts(experts) - 1];
+-        for (int cut = 0; cut < 2; ++cut) {
+-            const int end = ends[(cut == 0 ? MiddleExperts(experts) : experts) - 1];
+             GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+-                       prefix, index, w, begin, end, worker, workers);
++                       prefix, index, w, begin, middle, worker, workers);
+             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+-            AscendC::AtomicAdd(gathered + cut * readyStride, 1);
+-            begin = end;
++            AscendC::AtomicAdd(gathered, 1);
+ #ifdef DEEPEP_LIQUID_TRACE
+-            asc_store_dev(record + (cut == 0 ? 5 : 3), asc_get_system_cycle());
++            asc_store_dev(record + 5, asc_get_system_cycle());
+ #endif
+         }
++        if (worker < 15) {
++            WaitDispatchCut(base, w, worker, tailSignal LIQUID_TRACE_ARG);
++            AscendC::AtomicAdd(received, 1);
++        }
++        while (AscendC::ReadGmBypassDCache(received) < senders) {}
++        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
++        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
++        GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
++                   prefix, index, w, middle, ends[experts - 1], worker, workers);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
++        AscendC::AtomicAdd(gathered + readyStride, 1);
++#ifdef DEEPEP_LIQUID_TRACE
++        asc_store_dev(record + 3, asc_get_system_cycle());
++#endif
+         Activate(dot, ends, experts, n / 2, k, channels, rowScales, expertIds, smooth, codes, scales,
+                  completion LIQUID_TRACE_ARG);
+         if (worker < 15) DrainDispatch(w, worker LIQUID_TRACE_ARG);
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+index 92e5c17..055bdc6 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+@@ -109,14 +109,23 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t*
+     }
+ }
+ 
+-template <uint32_t banks, bool single>
++// Bank addresses. The MIX kernel keeps the single-producer layout for both
++// tile kinds, so that no bank is written while a copy of the other layout
++// still reads it. The two producers of the standalone kernel use less.
++template <bool spacious>
++struct BankLayout {
++    static constexpr uint32_t input = WeightLayout<spacious>::inputBytes;
++    static constexpr uint32_t output = WeightLayout<spacious>::outputBytes;
++};
++
++template <uint32_t banks, bool single, bool spacious = false>
+ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
+                                   uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
+ {
+     using Layout = WeightLayout<single>;
+     const uint32_t producer = single ? 0 : get_subblockid();
+     const uint32_t bank = sequence % banks;
+-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
++    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * BankLayout<spacious>::input);
+     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
+                          1, Layout::packedSize, 0, 0, false, policy, 0, 0);
+@@ -127,16 +136,17 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
+     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
+ }
+ 
+-template <uint32_t banks, bool single>
++template <uint32_t banks, bool single, bool spacious = false>
+ __aicore__ inline void Produce(uint32_t sequence)
+ {
+     using Layout = WeightLayout<single>;
+     const uint32_t producer = single ? 0 : get_subblockid();
+     const uint32_t bank = sequence % banks;
+-    static_assert(banks * (Layout::inputBytes + Layout::outputBytes) <= 248 * 1024);
++    static_assert(banks * (BankLayout<spacious>::input + BankLayout<spacious>::output) <= 248 * 1024);
+     const uint32_t slot = sequence % stages;
+-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+-    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * Layout::inputBytes + bank * Layout::outputBytes);
++    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * BankLayout<spacious>::input);
++    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * BankLayout<spacious>::input +
++                                                       bank * BankLayout<spacious>::output);
+     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
+     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
+     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+@@ -149,6 +159,94 @@ __aicore__ inline void Produce(uint32_t sequence)
+     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
+     asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
+ }
++
++// Every K tile of one output block, in the order Consume reads them.
++template <uint32_t banks, bool single, bool spacious>
++__aicore__ inline void ProduceTile(__gm__ uint8_t* packed, __gm__ uint8_t* params, uint32_t startTile,
++                                   uint32_t groups, uint32_t& sequence, asc_load_l2_cache_mode policy)
++{
++    LoadWeight<banks, single, spacious>(packed, params, startTile, sequence, policy);
++    for (uint32_t g = 0; g < groups; ++g, ++sequence) {
++        if (g + 1 < groups) LoadWeight<banks, single, spacious>(packed, params, startTile + g + 1, sequence + 1, policy);
++        Produce<banks, single, spacious>(sequence);
++    }
++}
++
++// Producer state of AIV1 in the MIX kernel. The bank events start set, as in
++// RunGmm. Closing waits for the last copies and for the slot credits Cube
++// returns after reading every upper half, which leaves the counters at zero.
++template <uint32_t banks>
++__aicore__ inline void OpenProducer()
++{
++    for (uint32_t bank = 0; bank < banks; ++bank) {
++        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
++    }
++}
++
++template <uint32_t banks>
++__aicore__ inline void CloseProducer()
++{
++    for (uint32_t bank = 0; bank < banks; ++bank) {
++        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
++    }
++    for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
++}
++
++// A pause that leaves the slot credits alone: the banks are idle and the
++// producer state is restored, so producing resumes with the next tile.
++template <uint32_t banks>
++__aicore__ inline void PauseProducer()
++{
++    for (uint32_t bank = 0; bank < banks; ++bank) {
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
++    }
++}
++
++// AIV1 of the MIX kernel expands the upper half of each FC1 tile of the head
++// experts while the middle cut is still in flight. The tiles follow the task
++// order of RunGmm, so all three engines of a block agree on every sequence.
++template <uint32_t banks>
++struct HeadTiles {
++    __gm__ uint8_t* packed;
++    __gm__ uint8_t* params;
++    __gm__ int64_t* ends;
++    uint32_t experts;
++    uint32_t columns;
++    uint32_t groups;
++    uint32_t sequence = 0;
++    uint32_t expert = 0;
++    uint32_t task;
++
++    __aicore__ inline HeadTiles(__gm__ uint8_t* packedIn, __gm__ uint8_t* paramsIn, __gm__ int64_t* endsIn,
++                                uint32_t expertsIn, uint32_t n, uint32_t k)
++        : packed(packedIn), params(paramsIn), ends(endsIn), experts(expertsIn), columns(n / tile), groups(k / tile),
++          task(get_block_idx()) {}
++
++    // Expand the next K tile. False once the head experts are complete.
++    __aicore__ inline bool Next()
++    {
++        while (expert < HeadExperts(experts)) {
++            const uint32_t begin = expert ? static_cast<uint32_t>(ends[expert - 1]) : 0;
++            const uint32_t end = static_cast<uint32_t>(ends[expert]);
++            const uint32_t tasks = ((end - begin + tile - 1) / tile) * columns;
++            if (task >= tasks) {
++                task -= tasks;
++                ++expert;
++                continue;
++            }
++            const uint32_t startTile = (expert * columns + task % columns) * groups;
++            const auto policy = experts == 40 && tasks > columns ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
++                                                                 : asc_load_l2_cache_mode::NOTALLOC_KEEP;
++            ProduceTile<banks, false, true>(packed, params, startTile, groups, sequence, policy);
++            task += get_block_num();
++            return true;
++        }
++        return false;
++    }
++};
+ #endif
+ 
+ #ifdef __DAV_C310_CUBE__
+@@ -164,7 +262,7 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m,
+ }
+ 
+ template <bool single>
+-__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group)
++__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group, bool dual)
+ {
+     const uint32_t slot = sequence % stages;
+     const uint32_t mBlocks = (m + 15) / 16;
+@@ -177,9 +275,23 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
+         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
+         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
+         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
+-        if (!single || part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
++        if constexpr (single) {
++            // A dual tile takes its upper half from AIV1. Both producers
++            // get the slot back once the whole tile has left L1.
++            if (part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, slot));
++            if (dual && part == 1) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(1, slot));
++        } else {
++            asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
++        }
+         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
+-        if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
++        if constexpr (single) {
++            if (part == 1) {
++                asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
++                if (dual) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
++            }
++        } else {
++            asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(part, emptyFlag + slot));
++        }
+         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(part);
+         // Only the last K128 product releases this tile to the NZ-to-ND store.
+@@ -199,7 +311,9 @@ constexpr int peerCounter = gatherCounter + 2;
+ constexpr int activationCounter = peerCounter + 1;
+ constexpr int downCounter = activationCounter + parts;
+ constexpr int returnCounter = downCounter + 1;
+-static_assert(returnCounter < 28);
++// The middle dispatch cut has its own arrival counter in the MIX kernel.
++constexpr int middleCounter = returnCounter + 1;
++static_assert(middleCounter < 28);
+ 
+ #ifdef __DAV_C310_VEC__
+ // AIV1 consumes complete row ranges. Every Cube publishes one FIX event per
+@@ -272,7 +386,10 @@ __aicore__ inline void RunGmm(
+         for (uint32_t slot = 0; slot < stages; ++slot) {
+             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+             asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
+-            if constexpr (!single) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
++            // AIV1 produces the upper half of the FC1 head tiles in MIX.
++            if constexpr (!single || pass == Pass::Up) {
++                asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
++            }
+         }
+         for (uint32_t bank = 0; bank < 2; ++bank) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bank);
+         AscendC::SetMMRowMajor();
+@@ -324,6 +441,8 @@ __aicore__ inline void RunGmm(
+         const uint32_t end = ends[e];
+         const uint32_t rowTiles = (end - begin + tile - 1) / tile;
+         const uint32_t tasks = rowTiles * columns;
++        // In MIX, AIV1 expands the upper half of each FC1 tile of the head experts.
++        const bool dual = !single || (pass == Pass::Up && e < HeadExperts(experts));
+         for (; task < tasks; task += get_block_num()) {
+             const uint32_t row = begin + task / columns * tile;
+             const uint32_t col = task % columns;
+@@ -336,16 +455,18 @@ __aicore__ inline void RunGmm(
+             // streaming B leaves more L2 space for the shared activations.
+             const auto policy = experts == 40 && rowTiles > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                                               : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+-            LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
++            if constexpr (single) {
++                if (dual) ProduceTile<banks, false, true>(packed, params, startTile, groups, sequence, policy);
++                else ProduceTile<banks, true, true>(packed, params, startTile, groups, sequence, policy);
++            } else {
++                ProduceTile<banks, false, false>(packed, params, startTile, groups, sequence, policy);
++            }
+ #endif
+             // Preload the next K tile on both sides of the MIX group.
+             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
+-#ifdef __DAV_C310_VEC__
+-                if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+-                Produce<banks, single>(sequence);
+-#else
++#ifdef __DAV_C310_CUBE__
+                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
+-                Consume<single>(k, m, sequence, g);
++                Consume<single>(k, m, sequence, g, dual);
+ #endif
+             }
+ #ifdef __DAV_C310_CUBE__
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+index 8cca403..0ec109d 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -160,8 +160,9 @@ class UrmaPlan:
+             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
+             dot = index.new_empty((rows, width))
+             # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
+-            # Two more counters protect FC2 head reads and outbound PUTs.
+-            completion = index.new_empty((21, 32))
++            # Two more counters protect FC2 head reads and outbound PUTs, one
++            # counts the middle dispatch cut.
++            completion = index.new_empty((22, 32))
+             lib.liquid_gmm_activation(
+                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
+                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
+diff --git a/experiments/megamoe/scripts/export_liquid_trace.py b/experiments/megamoe/scripts/export_liquid_trace.py
+index d6cf8a1..e8f0dfa 100644
+--- a/experiments/megamoe/scripts/export_liquid_trace.py
++++ b/experiments/megamoe/scripts/export_liquid_trace.py
+@@ -132,12 +132,19 @@ def decode(path, case, bs, rank):
+                         names = ("Epoch", "Read prefix", "Submit prefix", "Submit scales",
+                                  f"Submit head ({head_rows} rows)", "Submit head signal",
+                                  f"Submit tail ({tail_rows} rows)", "Submit tail signal", "Wait head", "Exit")
++                        if rec[21]:
++                            # Heads leave before any tail: record 21 is the local
++                            # Quiet, 22 the join of all senders, and record 14
++                            # follows the middle cut, its signal and the tail.
++                            ticks = [*ticks[:7], int(rec[21]), int(rec[22]), *ticks[7:]]
++                            names = (*names[:6], "Quiet head", "Join senders", *names[6:])
+                     resume, quiet, done = map(int, rec[6:9])
+                     if rec[17]:
+                         draining, drained = map(int, rec[17:19])
+                         if not stop <= resume <= done <= activation[lane, 1] <= draining <= drained:
+                             raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
+-                        tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
++                        tail = (("Wait middle" if rec[19] else "Wait tail", resume, done),
++                                ("Quiet", draining, drained))
+                     else:
+                         if not stop <= resume <= quiet <= done:
+                             raise ValueError(f"{path}: invalid tail completion on peer {peer}")
