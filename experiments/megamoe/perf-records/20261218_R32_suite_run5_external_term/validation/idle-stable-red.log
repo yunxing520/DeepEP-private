@@ -1,0 +1,22 @@
+FF
+======================================================================
+FAIL: test_transient_idle_does_not_start_suite (test_gpt_device_idle.DeviceIdleTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/megamoe-goal-1217/source/experiments/megamoe/tests/w4a8/test_gpt_device_idle.py", line 36, in test_transient_idle_does_not_start_suite
+    self.assertIn('IDLE_CONFIRMED_AT=105', result.stdout)
+AssertionError: 'IDLE_CONFIRMED_AT=105' not found in 'IDLE_CONFIRMED_AT=5\n'
+
+======================================================================
+FAIL: test_wait_deadline_expires_before_idle_is_stable (test_gpt_device_idle.DeviceIdleTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/private/tmp/megamoe-goal-1217/source/experiments/megamoe/tests/w4a8/test_gpt_device_idle.py", line 40, in test_wait_deadline_expires_before_idle_is_stable
+    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+AssertionError: 0 != 75 : IDLE_CONFIRMED_AT=0
+
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.466s
+
+FAILED (failures=2)

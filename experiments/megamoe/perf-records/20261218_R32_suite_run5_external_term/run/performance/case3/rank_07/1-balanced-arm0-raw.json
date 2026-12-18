@@ -1,0 +1,1226 @@
+[
+  {
+    "replay": 0,
+    "calls": [
+      {
+        "call": 0,
+        "retained": false,
+        "reference_cycle": 88258625000000,
+        "deadline_address": 19793321134080,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88257132064391,
+            "released_cycle": 88258625000000,
+            "completed_cycle": 88258625182839,
+            "release_to_completion_us": 182.839
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88257142033910,
+            "released_cycle": 88258635135628,
+            "completed_cycle": 88258635318577,
+            "release_to_completion_us": 182.949
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88257107776301,
+            "released_cycle": 88258600838692,
+            "completed_cycle": 88258601019462,
+            "release_to_completion_us": 180.77
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88257110367159,
+            "released_cycle": 88258603414834,
+            "completed_cycle": 88258603595474,
+            "release_to_completion_us": 180.64
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88257120871507,
+            "released_cycle": 88258613793311,
+            "completed_cycle": 88258613975621,
+            "release_to_completion_us": 182.31
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88257014417369,
+            "released_cycle": 88258507372954,
+            "completed_cycle": 88258507552335,
+            "release_to_completion_us": 179.381
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88257021249934,
+            "released_cycle": 88258514155009,
+            "completed_cycle": 88258514333615,
+            "release_to_completion_us": 178.606
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88257008364984,
+            "released_cycle": 88258501277023,
+            "completed_cycle": 88258501455739,
+            "release_to_completion_us": 178.716
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88257117801422,
+            "released_cycle": 88258610543512,
+            "completed_cycle": 88258610723937,
+            "release_to_completion_us": 180.425
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88257189482151,
+            "released_cycle": 88258682382566,
+            "completed_cycle": 88258682563866,
+            "release_to_completion_us": 181.3
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88257153932807,
+            "released_cycle": 88258646705598,
+            "completed_cycle": 88258646884854,
+            "release_to_completion_us": 179.256
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88257179698761,
+            "released_cycle": 88258672470790,
+            "completed_cycle": 88258672650252,
+            "release_to_completion_us": 179.462
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88257130619052,
+            "released_cycle": 88258623502261,
+            "completed_cycle": 88258623680058,
+            "release_to_completion_us": 177.797
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88257174571390,
+            "released_cycle": 88258667400900,
+            "completed_cycle": 88258667580354,
+            "release_to_completion_us": 179.454
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88257150837101,
+            "released_cycle": 88258643726526,
+            "completed_cycle": 88258643904925,
+            "release_to_completion_us": 178.399
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88258625000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88257157597031,
+            "released_cycle": 88258650303046,
+            "completed_cycle": 88258650483626,
+            "release_to_completion_us": 180.58
+          }
+        ]
+      },
+      {
+        "call": 1,
+        "retained": false,
+        "reference_cycle": 88260125000000,
+        "deadline_address": 19793321154560,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88258627940779,
+            "released_cycle": 88260125000000,
+            "completed_cycle": 88260125175014,
+            "release_to_completion_us": 175.014
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88258638077805,
+            "released_cycle": 88260135135628,
+            "completed_cycle": 88260135312407,
+            "release_to_completion_us": 176.779
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88258603782578,
+            "released_cycle": 88260100838692,
+            "completed_cycle": 88260101015456,
+            "release_to_completion_us": 176.764
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88258606351971,
+            "released_cycle": 88260103414833,
+            "completed_cycle": 88260103589216,
+            "release_to_completion_us": 174.383
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88258616732595,
+            "released_cycle": 88260113793311,
+            "completed_cycle": 88260113967513,
+            "release_to_completion_us": 174.202
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88258510311040,
+            "released_cycle": 88260007372954,
+            "completed_cycle": 88260007544501,
+            "release_to_completion_us": 171.547
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88258517090362,
+            "released_cycle": 88260014155008,
+            "completed_cycle": 88260014324053,
+            "release_to_completion_us": 169.045
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88258504215977,
+            "released_cycle": 88260001277023,
+            "completed_cycle": 88260001447689,
+            "release_to_completion_us": 170.666
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88258613480995,
+            "released_cycle": 88260110543512,
+            "completed_cycle": 88260110713975,
+            "release_to_completion_us": 170.463
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88258685322097,
+            "released_cycle": 88260182382566,
+            "completed_cycle": 88260182556367,
+            "release_to_completion_us": 173.801
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88258649644247,
+            "released_cycle": 88260146705599,
+            "completed_cycle": 88260146875625,
+            "release_to_completion_us": 170.026
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88258675408400,
+            "released_cycle": 88260172470789,
+            "completed_cycle": 88260172641258,
+            "release_to_completion_us": 170.469
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88258626435875,
+            "released_cycle": 88260123502261,
+            "completed_cycle": 88260123671748,
+            "release_to_completion_us": 169.487
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88258670335187,
+            "released_cycle": 88260167400899,
+            "completed_cycle": 88260167575463,
+            "release_to_completion_us": 174.564
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88258646662130,
+            "released_cycle": 88260143726525,
+            "completed_cycle": 88260143897479,
+            "release_to_completion_us": 170.954
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88260125000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88258653240409,
+            "released_cycle": 88260150303045,
+            "completed_cycle": 88260150475432,
+            "release_to_completion_us": 172.387
+          }
+        ]
+      },
+      {
+        "call": 2,
+        "retained": false,
+        "reference_cycle": 88261625000000,
+        "deadline_address": 19793321159168,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88260127931411,
+            "released_cycle": 88261625000001,
+            "completed_cycle": 88261625176877,
+            "release_to_completion_us": 176.876
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88260138069837,
+            "released_cycle": 88261635135628,
+            "completed_cycle": 88261635313303,
+            "release_to_completion_us": 177.675
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88260103775716,
+            "released_cycle": 88261600838692,
+            "completed_cycle": 88261601014928,
+            "release_to_completion_us": 176.236
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88260106345930,
+            "released_cycle": 88261603414834,
+            "completed_cycle": 88261603590920,
+            "release_to_completion_us": 176.086
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88260116727652,
+            "released_cycle": 88261613793312,
+            "completed_cycle": 88261613970529,
+            "release_to_completion_us": 177.217
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88260010300922,
+            "released_cycle": 88261507372954,
+            "completed_cycle": 88261507545132,
+            "release_to_completion_us": 172.178
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88260017082271,
+            "released_cycle": 88261514155008,
+            "completed_cycle": 88261514327618,
+            "release_to_completion_us": 172.61
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88260004203743,
+            "released_cycle": 88261501277023,
+            "completed_cycle": 88261501447474,
+            "release_to_completion_us": 170.451
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88260113471412,
+            "released_cycle": 88261610543512,
+            "completed_cycle": 88261610713615,
+            "release_to_completion_us": 170.103
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88260185315321,
+            "released_cycle": 88261682382566,
+            "completed_cycle": 88261682555086,
+            "release_to_completion_us": 172.52
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88260149632608,
+            "released_cycle": 88261646705598,
+            "completed_cycle": 88261646875242,
+            "release_to_completion_us": 169.644
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88260175403464,
+            "released_cycle": 88261672470790,
+            "completed_cycle": 88261672642336,
+            "release_to_completion_us": 171.546
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88260126429075,
+            "released_cycle": 88261623502261,
+            "completed_cycle": 88261623670917,
+            "release_to_completion_us": 168.656
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88260170333894,
+            "released_cycle": 88261667400900,
+            "completed_cycle": 88261667573746,
+            "release_to_completion_us": 172.846
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88260146658421,
+            "released_cycle": 88261643726526,
+            "completed_cycle": 88261643896267,
+            "release_to_completion_us": 169.741
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88261625000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88260153233478,
+            "released_cycle": 88261650303046,
+            "completed_cycle": 88261650475319,
+            "release_to_completion_us": 172.273
+          }
+        ]
+      },
+      {
+        "call": 3,
+        "retained": true,
+        "reference_cycle": 88263125000000,
+        "deadline_address": 19793321163776,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88261627936730,
+            "released_cycle": 88263125000000,
+            "completed_cycle": 88263125179435,
+            "release_to_completion_us": 179.435
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88261638069174,
+            "released_cycle": 88263135135629,
+            "completed_cycle": 88263135318383,
+            "release_to_completion_us": 182.754
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88261603773350,
+            "released_cycle": 88263100838692,
+            "completed_cycle": 88263101019636,
+            "release_to_completion_us": 180.944
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88261606351260,
+            "released_cycle": 88263103414834,
+            "completed_cycle": 88263103594267,
+            "release_to_completion_us": 179.433
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88261616730621,
+            "released_cycle": 88263113793311,
+            "completed_cycle": 88263113972808,
+            "release_to_completion_us": 179.497
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88261510302745,
+            "released_cycle": 88263007372955,
+            "completed_cycle": 88263007545976,
+            "release_to_completion_us": 173.021
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88261517084959,
+            "released_cycle": 88263014155008,
+            "completed_cycle": 88263014327007,
+            "release_to_completion_us": 171.999
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88261504204581,
+            "released_cycle": 88263001277023,
+            "completed_cycle": 88263001449870,
+            "release_to_completion_us": 172.847
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88261613473597,
+            "released_cycle": 88263110543512,
+            "completed_cycle": 88263110713644,
+            "release_to_completion_us": 170.132
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88261685314670,
+            "released_cycle": 88263182382566,
+            "completed_cycle": 88263182560633,
+            "release_to_completion_us": 178.067
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88261649639748,
+            "released_cycle": 88263146705599,
+            "completed_cycle": 88263146876413,
+            "release_to_completion_us": 170.814
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88261675402978,
+            "released_cycle": 88263172470790,
+            "completed_cycle": 88263172644580,
+            "release_to_completion_us": 173.79
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88261626426678,
+            "released_cycle": 88263123502262,
+            "completed_cycle": 88263123671956,
+            "release_to_completion_us": 169.694
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88261670331275,
+            "released_cycle": 88263167400899,
+            "completed_cycle": 88263167577216,
+            "release_to_completion_us": 176.317
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88261646656368,
+            "released_cycle": 88263143726526,
+            "completed_cycle": 88263143898478,
+            "release_to_completion_us": 171.952
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88263125000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88261653232151,
+            "released_cycle": 88263150303046,
+            "completed_cycle": 88263150477123,
+            "release_to_completion_us": 174.077
+          }
+        ]
+      },
+      {
+        "call": 4,
+        "retained": true,
+        "reference_cycle": 88264625000000,
+        "deadline_address": 19793321168384,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88263127935381,
+            "released_cycle": 88264625000000,
+            "completed_cycle": 88264625180925,
+            "release_to_completion_us": 180.925
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88263138075737,
+            "released_cycle": 88264635135628,
+            "completed_cycle": 88264635318412,
+            "release_to_completion_us": 182.784
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88263103778324,
+            "released_cycle": 88264600838692,
+            "completed_cycle": 88264601019391,
+            "release_to_completion_us": 180.699
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88263106350330,
+            "released_cycle": 88264603414833,
+            "completed_cycle": 88264603596224,
+            "release_to_completion_us": 181.391
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88263116730771,
+            "released_cycle": 88264613793311,
+            "completed_cycle": 88264613974032,
+            "release_to_completion_us": 180.721
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88263010307181,
+            "released_cycle": 88264507372954,
+            "completed_cycle": 88264507545041,
+            "release_to_completion_us": 172.087
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88263017083299,
+            "released_cycle": 88264514155009,
+            "completed_cycle": 88264514326268,
+            "release_to_completion_us": 171.259
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88263004208194,
+            "released_cycle": 88264501277024,
+            "completed_cycle": 88264501447087,
+            "release_to_completion_us": 170.063
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88263113469284,
+            "released_cycle": 88264610543512,
+            "completed_cycle": 88264610712730,
+            "release_to_completion_us": 169.218
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88263185317832,
+            "released_cycle": 88264682382566,
+            "completed_cycle": 88264682557512,
+            "release_to_completion_us": 174.946
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88263149638099,
+            "released_cycle": 88264646705598,
+            "completed_cycle": 88264646877790,
+            "release_to_completion_us": 172.192
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88263175403535,
+            "released_cycle": 88264672470789,
+            "completed_cycle": 88264672642360,
+            "release_to_completion_us": 171.571
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88263126426498,
+            "released_cycle": 88264623502261,
+            "completed_cycle": 88264623669692,
+            "release_to_completion_us": 167.431
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88263170334316,
+            "released_cycle": 88264667400900,
+            "completed_cycle": 88264667575825,
+            "release_to_completion_us": 174.925
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88263146655418,
+            "released_cycle": 88264643726525,
+            "completed_cycle": 88264643896099,
+            "release_to_completion_us": 169.574
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88264625000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88263153236410,
+            "released_cycle": 88264650303046,
+            "completed_cycle": 88264650473301,
+            "release_to_completion_us": 170.255
+          }
+        ]
+      },
+      {
+        "call": 5,
+        "retained": true,
+        "reference_cycle": 88266125000000,
+        "deadline_address": 19793321172992,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88264627937917,
+            "released_cycle": 88266125000000,
+            "completed_cycle": 88266175838562,
+            "release_to_completion_us": 50838.562
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88264638079720,
+            "released_cycle": 88266135135629,
+            "completed_cycle": 88266185976244,
+            "release_to_completion_us": 50840.615
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88264603781818,
+            "released_cycle": 88266100838692,
+            "completed_cycle": 88266151675123,
+            "release_to_completion_us": 50836.431
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88264606354287,
+            "released_cycle": 88266103414834,
+            "completed_cycle": 88266154252821,
+            "release_to_completion_us": 50837.987
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88264616731862,
+            "released_cycle": 88266113793312,
+            "completed_cycle": 88266164630522,
+            "release_to_completion_us": 50837.21
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88264510306645,
+            "released_cycle": 88266007372954,
+            "completed_cycle": 88266058200091,
+            "release_to_completion_us": 50827.137
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88264517082342,
+            "released_cycle": 88266014155009,
+            "completed_cycle": 88266064982436,
+            "release_to_completion_us": 50827.427
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88264504206377,
+            "released_cycle": 88266001277023,
+            "completed_cycle": 88266052102729,
+            "release_to_completion_us": 50825.706
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88264613470703,
+            "released_cycle": 88266110543512,
+            "completed_cycle": 88266161366399,
+            "release_to_completion_us": 50822.887
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88264685315756,
+            "released_cycle": 88266182382566,
+            "completed_cycle": 88266233213330,
+            "release_to_completion_us": 50830.764
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88264649635752,
+            "released_cycle": 88266146705598,
+            "completed_cycle": 88266197531796,
+            "release_to_completion_us": 50826.198
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88264675399232,
+            "released_cycle": 88266172470790,
+            "completed_cycle": 88266222218781,
+            "release_to_completion_us": 49747.991
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88264626428754,
+            "released_cycle": 88266123502262,
+            "completed_cycle": 88266174326235,
+            "release_to_completion_us": 50823.973
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88264670331923,
+            "released_cycle": 88266167400900,
+            "completed_cycle": 88266218230144,
+            "release_to_completion_us": 50829.244
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88264646655172,
+            "released_cycle": 88266143726525,
+            "completed_cycle": 88266194552973,
+            "release_to_completion_us": 50826.448
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88266125000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88264653231010,
+            "released_cycle": 88266150303046,
+            "completed_cycle": 88266201129499,
+            "release_to_completion_us": 50826.453
+          }
+        ]
+      },
+      {
+        "call": 6,
+        "retained": true,
+        "reference_cycle": 88267625000000,
+        "deadline_address": 19793321177600,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88266181108025,
+            "released_cycle": 88267625000000,
+            "completed_cycle": 88267625188531,
+            "release_to_completion_us": 188.531
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88266191242915,
+            "released_cycle": 88267635135629,
+            "completed_cycle": 88267635328952,
+            "release_to_completion_us": 193.323
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88266156949998,
+            "released_cycle": 88267600838691,
+            "completed_cycle": 88267601027896,
+            "release_to_completion_us": 189.205
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88266159527232,
+            "released_cycle": 88267603414834,
+            "completed_cycle": 88267603605190,
+            "release_to_completion_us": 190.356
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88266169903345,
+            "released_cycle": 88267613793311,
+            "completed_cycle": 88267613979687,
+            "release_to_completion_us": 186.376
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88266063470256,
+            "released_cycle": 88267507372955,
+            "completed_cycle": 88267507550172,
+            "release_to_completion_us": 177.217
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88266070246757,
+            "released_cycle": 88267514155009,
+            "completed_cycle": 88267514333280,
+            "release_to_completion_us": 178.271
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88266057374309,
+            "released_cycle": 88267501277023,
+            "completed_cycle": 88267501454560,
+            "release_to_completion_us": 177.537
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88266166641251,
+            "released_cycle": 88267610543512,
+            "completed_cycle": 88267610717417,
+            "release_to_completion_us": 173.905
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88266238485681,
+            "released_cycle": 88267682382567,
+            "completed_cycle": 88267682565251,
+            "release_to_completion_us": 182.684
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88266202806076,
+            "released_cycle": 88267646705599,
+            "completed_cycle": 88267646879066,
+            "release_to_completion_us": 173.467
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88266227500009,
+            "released_cycle": 88267672470790,
+            "completed_cycle": 88267672649453,
+            "release_to_completion_us": 178.663
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88266179593800,
+            "released_cycle": 88267623502261,
+            "completed_cycle": 88267623676414,
+            "release_to_completion_us": 174.153
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88266223504500,
+            "released_cycle": 88267667400900,
+            "completed_cycle": 88267667582121,
+            "release_to_completion_us": 181.221
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88266199825118,
+            "released_cycle": 88267643726526,
+            "completed_cycle": 88267643904608,
+            "release_to_completion_us": 178.082
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88267625000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88266206400691,
+            "released_cycle": 88267650303046,
+            "completed_cycle": 88267650480231,
+            "release_to_completion_us": 177.185
+          }
+        ]
+      },
+      {
+        "call": 7,
+        "retained": true,
+        "reference_cycle": 88269125000000,
+        "deadline_address": 19793321182208,
+        "ranks": [
+          {
+            "rank": 0,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 0,
+            "entered_cycle": 88267627979402,
+            "released_cycle": 88269125000000,
+            "completed_cycle": 88269125186007,
+            "release_to_completion_us": 186.007
+          },
+          {
+            "rank": 1,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -10135628,
+            "entered_cycle": 88267638115731,
+            "released_cycle": 88269135135628,
+            "completed_cycle": 88269135327520,
+            "release_to_completion_us": 191.892
+          },
+          {
+            "rank": 2,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 24161309,
+            "entered_cycle": 88267603818010,
+            "released_cycle": 88269100838691,
+            "completed_cycle": 88269101023297,
+            "release_to_completion_us": 184.606
+          },
+          {
+            "rank": 3,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 21585167,
+            "entered_cycle": 88267606394660,
+            "released_cycle": 88269103414833,
+            "completed_cycle": 88269103602125,
+            "release_to_completion_us": 187.292
+          },
+          {
+            "rank": 4,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 11206689,
+            "entered_cycle": 88267616773696,
+            "released_cycle": 88269113793312,
+            "completed_cycle": 88269113979882,
+            "release_to_completion_us": 186.57
+          },
+          {
+            "rank": 5,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 117627046,
+            "entered_cycle": 88267510338305,
+            "released_cycle": 88269007372955,
+            "completed_cycle": 88269007545824,
+            "release_to_completion_us": 172.869
+          },
+          {
+            "rank": 6,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 110844992,
+            "entered_cycle": 88267517115511,
+            "released_cycle": 88269014155008,
+            "completed_cycle": 88269014327973,
+            "release_to_completion_us": 172.965
+          },
+          {
+            "rank": 7,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 123722977,
+            "entered_cycle": 88267504236830,
+            "released_cycle": 88269001277023,
+            "completed_cycle": 88269001448816,
+            "release_to_completion_us": 171.793
+          },
+          {
+            "rank": 8,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 14456488,
+            "entered_cycle": 88267613499910,
+            "released_cycle": 88269110543512,
+            "completed_cycle": 88269110711904,
+            "release_to_completion_us": 168.392
+          },
+          {
+            "rank": 9,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -57382566,
+            "entered_cycle": 88267685356104,
+            "released_cycle": 88269182382566,
+            "completed_cycle": 88269182560234,
+            "release_to_completion_us": 177.668
+          },
+          {
+            "rank": 10,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -21705598,
+            "entered_cycle": 88267649667821,
+            "released_cycle": 88269146705598,
+            "completed_cycle": 88269146875560,
+            "release_to_completion_us": 169.962
+          },
+          {
+            "rank": 11,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -47470789,
+            "entered_cycle": 88267675441903,
+            "released_cycle": 88269172470790,
+            "completed_cycle": 88269172645977,
+            "release_to_completion_us": 175.187
+          },
+          {
+            "rank": 12,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": 1497739,
+            "entered_cycle": 88267626465773,
+            "released_cycle": 88269123502261,
+            "completed_cycle": 88269123671480,
+            "release_to_completion_us": 169.219
+          },
+          {
+            "rank": 13,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -42400899,
+            "entered_cycle": 88267670377540,
+            "released_cycle": 88269167400899,
+            "completed_cycle": 88269167577619,
+            "release_to_completion_us": 176.72
+          },
+          {
+            "rank": 14,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -18726525,
+            "entered_cycle": 88267646699017,
+            "released_cycle": 88269143726526,
+            "completed_cycle": 88269143898815,
+            "release_to_completion_us": 172.289
+          },
+          {
+            "rank": 15,
+            "reference_cycle": 88269125000000,
+            "offset_cycles": -25303045,
+            "entered_cycle": 88267653263886,
+            "released_cycle": 88269150303045,
+            "completed_cycle": 88269150474048,
+            "release_to_completion_us": 171.003
+          }
+        ]
+      }
+    ],
+    "clock_calibration": "replay",
+    "calibration_file": "1-balanced-arm0-replay0-clock-calibration.json",
+    "deadline_address": 19793321134080
+  }
+]

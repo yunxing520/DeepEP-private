@@ -1,0 +1,178 @@
+[
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 0,
+    "arm": 0,
+    "model": [
+      0,
+      0
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 1,
+    "arm": 0,
+    "model": [
+      -10135628,
+      1005
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 2,
+    "arm": 0,
+    "model": [
+      24161309,
+      1001
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 3,
+    "arm": 0,
+    "model": [
+      21585167,
+      1003
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 4,
+    "arm": 0,
+    "model": [
+      11206689,
+      1395
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 5,
+    "arm": 0,
+    "model": [
+      117627046,
+      1370
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 6,
+    "arm": 0,
+    "model": [
+      110844992,
+      1395
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 7,
+    "arm": 0,
+    "model": [
+      123722977,
+      1426
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 8,
+    "arm": 0,
+    "model": [
+      14456488,
+      1508
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 9,
+    "arm": 0,
+    "model": [
+      -57382566,
+      1443
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 10,
+    "arm": 0,
+    "model": [
+      -21705598,
+      1443
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 11,
+    "arm": 0,
+    "model": [
+      -47470789,
+      1462
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 12,
+    "arm": 0,
+    "model": [
+      1497739,
+      1426
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 13,
+    "arm": 0,
+    "model": [
+      -42400899,
+      1493
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 14,
+    "arm": 0,
+    "model": [
+      -18726525,
+      1400
+    ]
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "rank": 15,
+    "arm": 0,
+    "model": [
+      -25303045,
+      1449
+    ]
+  }
+]

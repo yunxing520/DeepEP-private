@@ -1,0 +1,12 @@
+{
+  "ok": false,
+  "identity": "user",
+  "error": {
+    "type": "api",
+    "subtype": "unknown",
+    "code": 3380004,
+    "message": "No permission to operate on this document: the current user lacks view or edit access. Confirm the current user has edit permission on the target document; if not, contact the document owner for authorization",
+    "log_id": "202612181748323703DEF199D733511B20",
+    "troubleshooter": "排查建议查看(Troubleshooting suggestions): https://open.feishu.cn/search?from=openapi&log_id=202612181748323703DEF199D733511B20&code=3380004&method_id=7624117956138650561"
+  }
+}

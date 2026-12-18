@@ -1,0 +1,39 @@
+{
+  "shape": [
+    3840,
+    1280,
+    24,
+    1
+  ],
+  "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+  "flags": [
+    "--npu-arch=dav-3510",
+    "-O2",
+    "-ffp-contract=off",
+    "-fPIC",
+    "-shared",
+    "-DDEEPEP_LIQUID_STATIC=1",
+    "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+    "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+    "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+    "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+    "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+    "-std=c++17",
+    "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+    "-DDEEPEP_MEGAMOE_URMA=1",
+    "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+    "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+    "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+    "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+    "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+    "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+    "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+    "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+  ],
+  "headers": {
+    "liquid.hpp": "073cab7ceb477c2d2f7d0ca3f9d2483f2c9a0683bf55fed14a054bb88144b37c",
+    "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+    "exchange.hpp": "f0e20c89d7d09c6254ec9a61fc6d9a69955d0ce3c6c9611731475342684c0466",
+    "liquid_fragment.hpp": "d6c1d5eb5b2b0d65bbecab117a7edefd6365d270e00ff754a6007581affaeb85"
+  }
+}

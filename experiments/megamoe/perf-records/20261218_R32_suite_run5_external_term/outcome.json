@@ -1,0 +1,29 @@
+{
+  "round": "R32",
+  "evidence_complete": false,
+  "actual": {
+    "points": 0,
+    "rank_calls": 128,
+    "preparation": 128,
+    "a5_calls": 8,
+    "calibrations": 16
+  },
+  "expected": {
+    "points": 8,
+    "rank_calls": 4096,
+    "preparation": 4096,
+    "a5_calls": 256,
+    "calibrations": 512
+  },
+  "results": [],
+  "failures": 9,
+  "standard_sha256": "442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad",
+  "acceptance": "正式验收待确认",
+  "pending": [
+    "在线revision",
+    "客户StaticKernel解释",
+    "低BS整数P90偏差",
+    "物理跨rank时钟解释"
+  ],
+  "scalar": "本次显式开启4场景；独立scalar-outcome.json验核"
+}

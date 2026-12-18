@@ -1,0 +1,54 @@
+[
+  {
+    "kind": "Persistent suite session",
+    "error": "AssertionError()"
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "balanced",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case3",
+    "bs": 1,
+    "load": "p90",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case3",
+    "bs": 448,
+    "load": "balanced",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case3",
+    "bs": 448,
+    "load": "p90",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case4",
+    "bs": 1,
+    "load": "balanced",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case4",
+    "bs": 1,
+    "load": "p90",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case4",
+    "bs": 448,
+    "load": "balanced",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  },
+  {
+    "case": "case4",
+    "bs": 448,
+    "load": "p90",
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+  }
+]

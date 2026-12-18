@@ -1,0 +1,15 @@
+{
+  "shape": [
+    3840,
+    1280,
+    24,
+    1
+  ],
+  "baseline_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.so",
+  "candidate_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.so",
+  "shape_guards": true,
+  "generated_source_manifests": [
+    "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.sources/manifest.json",
+    "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.sources/manifest.json"
+  ]
+}

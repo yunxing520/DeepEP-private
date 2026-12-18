@@ -1,0 +1,118 @@
+{
+  "plan": {
+    "groups": [
+      {
+        "case": "case3",
+        "kind": "performance",
+        "bs": [
+          1,
+          448
+        ],
+        "loads": [
+          "balanced",
+          "p90"
+        ]
+      },
+      {
+        "case": "case4",
+        "kind": "performance",
+        "bs": [
+          1,
+          448
+        ],
+        "loads": [
+          "balanced",
+          "p90"
+        ]
+      },
+      {
+        "case": "case3",
+        "kind": "scalar",
+        "bs": [
+          1,
+          448
+        ],
+        "loads": [
+          "balanced",
+          "p90"
+        ]
+      }
+    ],
+    "performance_cases": 8,
+    "scalar_scenarios": 4,
+    "replays": 1,
+    "calls_per_replay": 8,
+    "discard_first_calls_per_replay": 3,
+    "distributed_initializations": 1
+  },
+  "completed_groups": [],
+  "rank_processes": [
+    {
+      "rank": 0,
+      "pid": 2954462
+    },
+    {
+      "rank": 1,
+      "pid": 2954463
+    },
+    {
+      "rank": 2,
+      "pid": 2954464
+    },
+    {
+      "rank": 3,
+      "pid": 2954465
+    },
+    {
+      "rank": 4,
+      "pid": 2954466
+    },
+    {
+      "rank": 5,
+      "pid": 2954467
+    },
+    {
+      "rank": 6,
+      "pid": 2954468
+    },
+    {
+      "rank": 7,
+      "pid": 2954469
+    },
+    {
+      "rank": 8,
+      "pid": 2954470
+    },
+    {
+      "rank": 9,
+      "pid": 2954471
+    },
+    {
+      "rank": 10,
+      "pid": 2954472
+    },
+    {
+      "rank": 11,
+      "pid": 2954473
+    },
+    {
+      "rank": 12,
+      "pid": 2954474
+    },
+    {
+      "rank": 13,
+      "pid": 2954475
+    },
+    {
+      "rank": 14,
+      "pid": 2954476
+    },
+    {
+      "rank": 15,
+      "pid": 2954477
+    }
+  ],
+  "state": "running",
+  "session": "20261218T094752Z-2914229",
+  "distributed_initializations": 1
+}

@@ -43,14 +43,23 @@ mkdir -p "$logdir"
 exec > >(tee -a "$logdir/lease.log") 2>&1
 printf 'SUITE_DEVICE_LOCK_ACQUIRED session=%s pid=%s\n' "$tag" "$$"
 start=$SECONDS
+idle_start=-1
+stable_seconds=${MEGAMOE_IDLE_STABLE_SECONDS:-60}
+[[ "$stable_seconds" =~ ^[0-9]+$ ]] || { echo 'Invalid idle stability duration' >&2; exit 2; }
 while :; do
     npu-smi info > "$logdir/npu-before.log"
     idle=$(grep -cE 'No running processes found in NPU [0-9]+' "$logdir/npu-before.log" || true)
     healthy=$(grep -cE 'Ascend950PR +\| OK' "$logdir/npu-before.log" || true)
-    [[ "$idle" == 16 && "$healthy" == 16 ]] && break
+    if [[ "$idle" == 16 && "$healthy" == 16 ]]; then
+        (( idle_start >= 0 )) || idle_start=$SECONDS
+        (( SECONDS-idle_start >= stable_seconds )) && break
+    else
+        idle_start=-1
+    fi
     (( SECONDS-start < ${PHASE1_IDLE_WAIT:-900} )) || { echo 'EP16 not idle or healthy' >&2; exit 75; }
     sleep 5
 done
+printf 'SUITE_IDLE_CONFIRMED stable_seconds=%s\n' "$stable_seconds"
 # The SHMEM parser requires a short CPU affinity attribute. Only this launch's
 # private mount namespace sees the adapted topology; the host file stays intact.
 topology=/var/run/ascend-topologyd/virtualTopology.xml

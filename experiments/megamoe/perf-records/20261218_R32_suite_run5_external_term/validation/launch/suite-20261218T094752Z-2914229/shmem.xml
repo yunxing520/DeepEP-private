@@ -1,0 +1,79 @@
+<?xml version='1.0' encoding='utf-8'?>
+<system version="1">
+<cpu numaid="0" arch="x86_64" vendor="AuthenticAMD" familyid="26" modelid="2">
+<pci busid="0000:02:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:05:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_1" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:03:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:04:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+<pci busid="0000:13:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:16:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_2" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:14:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:15:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+<pci busid="0000:7c:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:7f:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_3" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:7d:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:7e:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+<pci busid="0000:8d:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:90:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_4" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:8e:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:8f:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+</cpu>
+<cpu numaid="1" arch="x86_64" vendor="AuthenticAMD" familyid="26" modelid="2">
+<pci busid="0000:9e:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:a1:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_5" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:9f:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:a0:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+<pci busid="0000:af:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:b2:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_6" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:b0:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:b1:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+<pci busid="0000:e0:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:e3:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_7" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:e1:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:e2:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+<pci busid="0000:f1:02.0" class="0x060400" vendor="0x1000" device="0xc030" subsystem_vendor="0x1000" subsystem_device="0x100b" link_speed="16.0 GT/s PCIe" link_width="8">
+<pci busid="0000:f4:00.0" class="0x020000" vendor="0x19e5" device="0x0230" subsystem_vendor="0x19e5" subsystem_device="0x30c8" link_speed="32.0 GT/s PCIe" link_width="4">
+<nic> <net name="hrn5_8" speed="400000" /> </nic>
+</pci>
+<pci busid="0000:f2:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+<pci busid="0000:f3:00.0" class="0x120000" vendor="0x19e5" device="0xd806" subsystem_vendor="0x19e5" subsystem_device="0x7001" link_speed="32.0 GT/s PCIe" link_width="16">
+</pci>
+</pci>
+</cpu>
+</system>

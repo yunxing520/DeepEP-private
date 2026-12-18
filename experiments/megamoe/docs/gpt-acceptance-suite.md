@@ -29,7 +29,7 @@ python3 experiments/megamoe/scripts/bench_gpt_acceptance.py --output /tmp/new-gp
 
 每臂一张图，8个完整调用；replay默认一次，每个replay舍弃call0/1/2。性能四臂都是同一冻结GPT内核，每个用例保留20个rank-max样本。逐调用准备严格为同stream L2无关数据容量刷新→只回装激活→64KiB NOP→A5同步→算子；SK关闭、完整shape静态编译。每个replay保存64轮A5校准、8个独立deadline及16 rank原始释放/完成记录。
 
-环境变量 `MEGAMOE_SDK`、`MEGAMOE_REFERENCE`、`MEGAMOE_WORK`、`CANN_ENV` 可覆盖已验证的默认依赖路径。缓存通过 `DEEPEP_MEGAMOE_INT4_CACHE`、`DEEPEP_MEGAMOE_TIMING_CACHE`、`DEEPEP_MEGAMOE_ACCEPTANCE_CACHE` 指定，可直接复用已编译缓存。`MEGAMOE_TIMEOUT` 默认5400秒；`PHASE1_DEADLINE_EPOCH` 可设置统一停卡时间；`PHASE1_IDLE_WAIT` 默认900秒。
+环境变量 `MEGAMOE_SDK`、`MEGAMOE_REFERENCE`、`MEGAMOE_WORK`、`CANN_ENV` 可覆盖已验证的默认依赖路径。缓存通过 `DEEPEP_MEGAMOE_INT4_CACHE`、`DEEPEP_MEGAMOE_TIMING_CACHE`、`DEEPEP_MEGAMOE_ACCEPTANCE_CACHE` 指定，可直接复用已编译缓存。`MEGAMOE_TIMEOUT` 默认5400秒；`PHASE1_DEADLINE_EPOCH` 可设置统一停卡时间；`PHASE1_IDLE_WAIT` 默认900秒。全16卡必须连续健康且空闲60秒才启动，任何占用都会重新计时，避免外部批量测试切换时的短暂空档；`MEGAMOE_IDLE_STABLE_SECONDS` 可显式调整确认时长。此确认仍在同一次设备锁内，等待截止时间不变。
 
 `suite-status.json` 保存完整计划、16个rank PID和已完成组，失败时保存已完成数据及traceback。`performance/<model>/rank_XX` 与 `scalar/case3/rank_XX` 保存inputs、accuracy、raw、CANN profiler和summary；scalar还保存每call的gzip事件。`logs/suite-<session>` 保存设备空闲、拓扑适配和完整运行输出。
 
