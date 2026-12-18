@@ -1,0 +1,173 @@
+--- liquid_gmm_head.hpp	2026-12-19 07:04:31
++++ lg_tmp.hpp	2026-12-19 07:29:27
+@@ -21,6 +21,14 @@
+     static constexpr uint32_t metaLoad = metaBytes / (single ? 1 : 2);
+     static constexpr uint32_t inputBytes = packedSize + metaLoad;
+ };
++// Bank addresses of the producer. The single producer stages one 32 KiB
++// half at a time; the two producers keep a whole expanded half tile.
++template <bool single>
++struct BankBytes {
++    static constexpr uint32_t input = WeightLayout<single>::inputBytes;
++    static constexpr uint32_t output = single ? halfBytes : WeightLayout<single>::outputBytes;
++};
++
+ constexpr uint32_t stages = 4;
+ constexpr uint32_t emptyFlag = 4;
+ // The first two activation parts are gathered before the MIX launch.
+@@ -82,7 +90,10 @@
+     ExpandPlane<2 * group + 1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+ }
+ 
+-template <bool single>
++// The single producer expands a tile in two halves (planes 0-3, then 4-7)
++// into one 32 KiB buffer, so that a third bank fits and two loads are in
++// flight. The two producers of the standalone kernel expand four planes each.
++template <bool single, int half = 0>
+ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
+ {
+     auto bytes = CreateMask<uint8_t, MaskPattern::ALL>();
+@@ -100,9 +111,11 @@
+     for (uint16_t i = 0; i < tile / 8; ++i) {
+         auto src = CreateAddrReg<uint8_t>(i, 128);
+         auto dst = CreateAddrReg<uint8_t>(i, 256);
+-        ExpandGroup<0>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
+-        ExpandGroup<1>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
+-        if constexpr (single) {
++        if constexpr (!single || half == 0) {
++            ExpandGroup<0>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
++            ExpandGroup<1>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
++        }
++        if constexpr (single && half == 1) {
+             ExpandGroup<2>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
+             ExpandGroup<3>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
+         }
+@@ -111,12 +124,11 @@
+ 
+ template <uint32_t banks, bool single>
+ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
+-                                  uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
++                                  uint32_t weightTile, uint32_t sequence, uint32_t bank, asc_load_l2_cache_mode policy)
+ {
+     using Layout = WeightLayout<single>;
+     const uint32_t producer = single ? 0 : get_subblockid();
+-    const uint32_t bank = sequence % banks;
+-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
++    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * BankBytes<single>::input);
+     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
+                          1, Layout::packedSize, 0, 0, false, policy, 0, 0);
+@@ -128,18 +140,38 @@
+ }
+ 
+ template <uint32_t banks, bool single>
+-__aicore__ inline void Produce(uint32_t sequence)
++__aicore__ inline void Produce(uint32_t sequence, uint32_t bank)
+ {
+     using Layout = WeightLayout<single>;
+     const uint32_t producer = single ? 0 : get_subblockid();
+-    const uint32_t bank = sequence % banks;
+-    static_assert(banks * (Layout::inputBytes + Layout::outputBytes) <= 248 * 1024);
++    static_assert(banks * (BankBytes<single>::input + BankBytes<single>::output) <= 248 * 1024);
+     const uint32_t slot = sequence % stages;
+-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+-    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * Layout::inputBytes + bank * Layout::outputBytes);
++    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * BankBytes<single>::input);
++    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * BankBytes<single>::input +
++                                                       bank * BankBytes<single>::output);
+     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
+     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
+     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
++    if constexpr (single) {
++        ExpandWeight<single, 0>(input, output);
++        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
++        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
++        asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
++        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
++        // The lower half is on its way to L1; Cube reads it with its first product.
++        asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
++        // The copy must leave the buffer before the upper half overwrites it.
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
++        ExpandWeight<single, 1>(input, output - halfBytes);
++        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
++        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
++        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
++        copy_ubuf_to_cbuf(l1 + halfBytes, output, 0, 1, halfBytes / 32, 0, 0);
++        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
++        asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
++        return;
++    }
+     ExpandWeight<single>(input, output);
+     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
+     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
+@@ -177,7 +209,9 @@
+         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
+         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
+         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
+-        if (!single || part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
++        // Every half is signalled: by its producer in the standalone kernel,
++        // by the single producer for each 32 KiB half it copies.
++        asc_sync_intra_wait(PIPE_MTE1, PeerFlag(single ? 0 : part, slot));
+         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
+         if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
+         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
+@@ -290,6 +324,10 @@
+     const uint32_t groups = k / tile;
+ #ifdef __DAV_C310_CUBE__
+     uint32_t part = 0;
++#else
++    // Banks of the single producer follow the K tiles; banks of the two
++    // producers of the standalone kernel are selected from the sequence.
++    uint32_t bank = 0, nextBank = 1 % banks, nextNextBank = 2 % banks;
+ #endif
+     uint32_t task = get_block_idx();
+     uint32_t begin = 0;
+@@ -336,13 +374,31 @@
+             // streaming B leaves more L2 space for the shared activations.
+             const auto policy = experts == 40 && rowTiles > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                                               : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+-            LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
++            if constexpr (single) {
++                // Two loads stay in flight: the third bank holds the tile in expansion.
++                LoadWeight<banks, single>(packed, params, startTile, sequence, bank, policy);
++                if (groups > 1) LoadWeight<banks, single>(packed, params, startTile + 1, sequence + 1, nextBank, policy);
++            } else {
++                LoadWeight<banks, single>(packed, params, startTile, sequence, sequence % banks, policy);
++            }
+ #endif
+             // Preload the next K tile on both sides of the MIX group.
+             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
+ #ifdef __DAV_C310_VEC__
+-                if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+-                Produce<banks, single>(sequence);
++                if constexpr (single) {
++                    if (g + 2 < groups) {
++                        LoadWeight<banks, single>(packed, params, startTile + g + 2, sequence + 2, nextNextBank, policy);
++                    }
++                    Produce<banks, single>(sequence, bank);
++                    bank = nextBank;
++                    nextBank = nextNextBank;
++                    nextNextBank = nextNextBank + 1 == banks ? 0 : nextNextBank + 1;
++                } else {
++                    if (g + 1 < groups) {
++                        LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, (sequence + 1) % banks, policy);
++                    }
++                    Produce<banks, single>(sequence, sequence % banks);
++                }
+ #else
+                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
+                 Consume<single>(k, m, sequence, g);
+--- exchange_head.hpp	2026-12-19 07:29:05
++++ ex_tmp.hpp	2026-12-19 07:29:27
+@@ -1146,8 +1146,8 @@
+     }
+ #endif
+     uint32_t sequence = 0;
+-    RunGmm<2, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
+-    RunGmm<2, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion,
++    RunGmm<3, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
++    RunGmm<3, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion,
+                           sequence LIQUID_TRACE_ARG);
+ #endif
+ }
