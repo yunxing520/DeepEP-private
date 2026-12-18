@@ -25,19 +25,21 @@ def test_batch_ranges_and_capacity():
             check_batch(invalid, 512)
 
 
+@pytest.mark.parametrize("group_k", [64, 256])
 @pytest.mark.parametrize("high_first", [False, True])
-def test_liquid_forward(high_first):
+def test_liquid_forward(high_first, group_k):
     generator = torch.Generator().manual_seed(195)
     x = torch.randn(5, 512, generator=generator).bfloat16()
     x[0].zero_()
     m1 = torch.linspace(0.25, 1.5, 512)
     m2 = torch.linspace(1.25, 0.25, 256)
-    w1 = liquid_quantize(torch.randn(2, 512, 512, generator=generator) / 32, high_first=high_first)
-    w2 = liquid_quantize(torch.randn(2, 512, 256, generator=generator) / 32)
+    w1 = liquid_quantize(torch.randn(2, 512, 512, generator=generator) / 32, group_k=group_k, high_first=high_first)
+    w2 = liquid_quantize(torch.randn(2, 512, 256, generator=generator) / 32, group_k=group_k)
+    spec = IntWeightSpec.liquid64 if group_k == 64 else IntWeightSpec.liquid256
     order = "high_first" if high_first else "low_first"
     weights = prepare_int8_int4_weights(
-        w1, w2, spec1=IntWeightSpec.liquid256(2, "in", nibble_order=order),
-        spec2=IntWeightSpec.liquid256(2, "down"), smooth1=m1, smooth2=m2,
+        w1, w2, spec1=spec(2, "in", nibble_order=order),
+        spec2=spec(2, "down"), smooth1=m1, smooth2=m2,
     )
     for raw, layer in ((w1, weights.w1), (w2, weights.w2)):
         for logical, inverse in zip(raw, layer.unpack(), strict=True):
@@ -58,6 +60,25 @@ def test_liquid_forward(high_first):
     routes = Routes.build(ids, 1, 2)
     assert routes.slots.tolist() == [0, 7, 8, 1, 2, 6, 9]
     assert routes.counts.tolist() == [[3, 4]]
+
+
+def test_liquid64_subgroups_and_carry():
+    raw = liquid_quantize(torch.zeros(1, 512, 256), group_k=64)
+    down = liquid_quantize(torch.zeros(1, 256, 256), group_k=64)
+    cfg = dict(spec1=IntWeightSpec.liquid64(0, "in"), spec2=IntWeightSpec.liquid64(0, "out"),
+               smooth1=torch.ones(256), smooth2=torch.ones(256))
+    raw[0].fill_(0xF1)
+    raw[2][0, 0] = torch.tensor([1, 2, 3, 4])
+    raw[3][0, 0] = torch.tensor([125, 120, 110, 100])
+    weights = prepare_int8_int4_weights(raw, down, **cfg)
+    decoded = _decode_groups(weights.w1, 0)[0, 0]
+    assert torch.equal(decoded, restore(raw, 0)[0])
+    assert decoded.view(4, 64)[:, :2].tolist() == [[-2, 12], [-6, 22], [-15, 27], [-24, 32]]
+    raw[3][0, 0, 3] = 196
+    with pytest.raises(ValueError, match="overflow"):
+        prepare_int8_int4_weights(raw, down, **cfg)
+    with pytest.raises(ValueError, match="same layer"):
+        prepare_int8_int4_weights(raw, down, **{**cfg, "spec2": IntWeightSpec.liquid256(0, "out")})
 
 
 def test_liquid_carry_and_smooth_checks():

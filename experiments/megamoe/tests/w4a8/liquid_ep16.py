@@ -24,13 +24,13 @@ def digest(tensor):
     return hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
-def projection(n, k, local, rank, seed):
+def projection(n, k, local, rank, seed, *, group_k=64):
     # Repeat eight distinct rows to keep the independent CPU integer products small.
     rng = torch.Generator().manual_seed(seed)
     packed = torch.randint(0, 256, (8, k // 2), generator=rng, dtype=torch.uint8)
-    step = torch.randint(2, 14, (8, k // 256), generator=rng, dtype=torch.uint8)
+    step = torch.randint(2, 14, (8, k // group_k), generator=rng, dtype=torch.uint8)
     offset = (128 - 7 * step).byte()
-    codes = torch.stack([packed % 16, packed // 16], dim=-1).int().view(8, -1, 256)
+    codes = torch.stack([packed % 16, packed // 16], dim=-1).int().view(8, -1, group_k)
     restored = codes * step.int().unsqueeze(2) + offset.int().unsqueeze(2) - 128
     scales = torch.randint(64, 129, (16 * local, 8), generator=rng).float() / 262144
     raw = []
@@ -127,7 +127,7 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0):
     m1 = 0.5 + torch.arange(h).remainder(13).float() / 16
     m2 = 0.5 + torch.arange(i).remainder(17).float() / 16
     weights = prepare_int8_int4_weights(
-        w1, w2, spec1=IntWeightSpec.liquid256(0, "fc1"), spec2=IntWeightSpec.liquid256(0, "fc2"),
+        w1, w2, spec1=IntWeightSpec.liquid64(0, "fc1"), spec2=IntWeightSpec.liquid64(0, "fc2"),
         smooth1=m1.npu(), smooth2=m2.npu(),
     )
     del w1, w2

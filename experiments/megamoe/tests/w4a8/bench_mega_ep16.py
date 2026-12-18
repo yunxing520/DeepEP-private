@@ -1,4 +1,4 @@
-"""EP16 DC/Mega acceptance. Run bash scripts/run_mega_ep16.sh --full for the 128-point P99 sweep."""
+"""EP16 DC/Mega acceptance, Liquid W4A8 GroupSize=64. Run bash scripts/run_mega_ep16.sh --full for the 128-point P99 sweep."""
 
 import argparse
 import csv
@@ -167,7 +167,8 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             directory.mkdir(parents=True, exist_ok=True)
             timer.cpu().numpy().tofile(directory / f'rank{rank:02d}.bin')
             continue
-        records.append(dict(case=case, bs=bs, load=load, route=profile, mismatches=mismatches,
+        records.append(dict(case=case, bs=bs, load=load, group_k=weights.w1.spec.group_k, route=profile,
+                            mismatches=mismatches,
                             clock=windows, prefetch=prefetch.metadata(), backend=buf.last_launched_backend))
         if rank == 0:
             print('REPLAY', case, bs, load, flush=True)
@@ -204,7 +205,7 @@ def run_case(api, case, align, l2, icache, output, batches, loads, trace):
     m1 = 0.5 + torch.arange(h).remainder(13).float() / 16
     m2 = 0.5 + torch.arange(i).remainder(17).float() / 16
     weights = api.prepare_int8_int4_weights(
-        w1, w2, spec1=api.IntWeightSpec.liquid256(0, 'fc1'), spec2=api.IntWeightSpec.liquid256(0, 'fc2'),
+        w1, w2, spec1=api.IntWeightSpec.liquid64(0, 'fc1'), spec2=api.IntWeightSpec.liquid64(0, 'fc2'),
         smooth1=m1.npu(), smooth2=m2.npu(),
     )
     del w1, w2
@@ -283,7 +284,7 @@ def publish(output, builds, trace, batches, loads):
         '每个形状预热 5 次前向，固定输入地址，均衡和非均衡路由复用同一张 ACLGraph。'
         '每次 replay 前重新校准 A5 时钟，每张图执行 23 次调用，逐次刷新 128 MiB L2、回载激活、执行 64 KiB NOP 并对齐。'
         '舍弃前 3 次，对其余 20 次的 16 卡最大 Route 至 Combine 跨度计算分位数。单位为 µs。', '',
-        'case3 的 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。输入为 BF16，采用合成 Liquid W4A8 权重，TopK 为 8。'
+        'case3 的 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。输入为 BF16，采用合成 Liquid W4A8 权重，FC1 和 FC2 均为 GroupSize=64，TopK 为 8。'
         '输入种子 20261207 + rank + BS，两层权重种子 100 和 200。逐卡比对末次输出与 CPU 参考值。'
         'StaticKernel 开启，SuperKernel 关闭。'
         f'均衡路由使用参考工程的 ref-balanced，种子 20261014。非均衡路由为合成 {skew.upper()}，种子 20261207 + BS。'
@@ -298,13 +299,15 @@ def publish(output, builds, trace, batches, loads):
     routes_seen = {}
     files = []
     summary = [['version', 'case', 'bs', 'load', 'p50_us', 'p90_us', 'p95_us', 'p99_us',
-                'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256']]
+                'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k']]
     for name in builds:
         path = output / name / 'results.jsonl'
         records = [json.loads(line) for line in path.read_text().splitlines()]
         expected = [(c, b, l) for c in ('case3', 'case4') for b in batches for l in loads]
         if [(r['case'], r['bs'], r['load']) for r in records] != expected:
             raise ValueError(f'Incomplete or duplicate results in {path}')
+        if any(r['group_k'] != 64 for r in records):
+            raise ValueError(f'Expected GroupSize=64 in {path}')
         if name == 'current':
             lines.extend(latency_table(records, batches, skew))
         for key, row in zip(expected, records, strict=True):
@@ -315,7 +318,7 @@ def publish(output, builds, trace, batches, loads):
             route = row['route']
             summary.append([name, *key, *(f'{row[k]:.6f}' for k in ('p50', 'p90', 'p95', 'p99')),
                             route['peak_mean'], route['hot_share'], route['top_fifth_share'],
-                            sum(row['mismatches']), route['route_sha256'], row['binary_sha256']])
+                            sum(row['mismatches']), route['route_sha256'], row['binary_sha256'], row['group_k']])
         files.append(path)
     table = output / 'summary.csv'
     with table.open('w', newline='') as stream:
@@ -349,11 +352,14 @@ def main():
     trace_enabled = not args.no_trace and not args.full
     output = args.output.resolve()
     builds = dict(versions(args.baseline))
+    for name, api in builds.items():
+        if not hasattr(api.IntWeightSpec, 'liquid64'):
+            parser.error(f'{name} requires a checkout supporting LiquidQuant GroupSize=64')
     if args.prepare_only:
         for name, api in builds.items():
             native = importlib.import_module(api.__name__ + '.int4_urma')
             for trace in (False, True) if name == 'current' and trace_enabled else (False,):
-                lib = native.UrmaKernels(fused=True, trace=trace).lib
+                lib = native.UrmaKernels(fused=True, trace=trace, group_k=64).lib
                 print(name, trace, hashlib.sha256(Path(lib._name).read_bytes()).hexdigest())
         for case, (_, _, local) in SHAPES.items():
             for bs in batches:

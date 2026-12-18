@@ -1,4 +1,4 @@
-"""Lossless Group256 checkpoint conversion for integer MegaMoE."""
+"""Lossless INT4 checkpoint conversion for integer MegaMoE."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class IntWeightSpec:
-    """Explicit checkpoint format. liquid256 uses folded K-packed weights and shared activation multipliers."""
+    """Explicit checkpoint format. LiquidQuant uses folded K-packed weights and shared activation multipliers."""
 
     encoding: str = "signed_group"
     group_k: int = 256
@@ -24,15 +24,24 @@ class IntWeightSpec:
     smooth_id: str = ""
     folded: bool = False
 
+    @property
+    def is_liquid(self):
+        return self.encoding in ("liquid64", "liquid256")
+
+    @classmethod
+    def liquid64(cls, layer_id: int, smooth_id: str, *, nibble_order="low_first"):
+        """Phase-one LiquidQuant with independent step and offset per 64 K values."""
+        return cls("liquid64", group_k=64, nibble_order=nibble_order, layer_id=layer_id, smooth_id=smooth_id, folded=True)
+
     @classmethod
     def liquid256(cls, layer_id: int, smooth_id: str, *, nibble_order="low_first"):
         """Bind a projection to the layer and Smooth identity from its checkpoint."""
         return cls("liquid256", nibble_order=nibble_order, layer_id=layer_id, smooth_id=smooth_id, folded=True)
 
     def __post_init__(self):
-        if self.encoding not in ("signed_group", "unsigned_group", "liquid256"):
+        if not self.is_liquid and self.encoding not in ("signed_group", "unsigned_group"):
             raise ValueError(f"Unsupported INT4 encoding {self.encoding!r}")
-        if self.encoding == "liquid256":
+        if self.is_liquid:
             if type(self.layer_id) is not int or self.layer_id < 0:
                 raise ValueError("LiquidQuant requires a nonnegative layer_id")
             if not isinstance(self.smooth_id, str) or not self.smooth_id or self.folded is not True:
@@ -40,9 +49,10 @@ class IntWeightSpec:
             if self.zero_mode != "none":
                 raise ValueError("LiquidQuant uses step and offset instead of zero points")
         elif self.folded or self.smooth_id:
-            raise ValueError("Smooth metadata requires liquid256")
-        if type(self.group_k) is not int or self.group_k != 256:
-            raise ValueError(f"group_k must be 256, got {self.group_k}")
+            raise ValueError("Smooth metadata requires LiquidQuant")
+        expected_k = 64 if self.encoding == "liquid64" else 256
+        if type(self.group_k) is not int or self.group_k != expected_k:
+            raise ValueError(f"{self.encoding} requires group_k={expected_k}, got {self.group_k}")
         if self.nibble_order not in ("low_first", "high_first"):
             raise ValueError(f"Unsupported nibble_order {self.nibble_order!r}")
         if self.zero_mode not in ("none", "integer"):
@@ -78,7 +88,7 @@ class Int4Projection:
         else:
             metadata = self.tensors()[1:]
         for tensor in metadata:
-            values.append(tensor.transpose(2, 3).reshape(experts, nb * 256, groups))
+            values.append(tensor.transpose(2, 3).reshape(experts, nb * 256, -1))
         if self.gate_up:
             values = [_deinterleave_gate_up_128(value) for value in values]
         return tuple(value.contiguous() for value in values)
@@ -98,7 +108,7 @@ def _swap_nibbles(packed):
     return (packed >> 4) | ((packed & 15) << 4)
 
 
-def _validate_liquid(packed, step, offset, name):
+def _validate_liquid(packed, step, offset, name, group_k):
     """Check actual nibble maxima in bounded chunks before using byte arithmetic."""
     import torch
 
@@ -106,7 +116,7 @@ def _validate_liquid(packed, step, offset, name):
     if not valid.all().item():
         raise ValueError(f"{name} requires LiquidQuant step in [1,16] and offset in [9,247]")
     # A legal group need not use code 15. Only the highest *present* code matters.
-    pairs = packed.view(-1, 128)
+    pairs = packed.view(-1, group_k // 2)
     checks = []
     for start in range(0, pairs.size(0), 65536):
         block = pairs[start : start + 65536]
@@ -122,9 +132,9 @@ def _pack(raw, spec, *, gate_up, smooth):
     import torch
 
     name = "W1" if gate_up else "W2"
-    liquid = spec.encoding == "liquid256"
+    liquid = spec.is_liquid
     if not liquid and smooth is not None:
-        raise ValueError("Smooth requires liquid256")
+        raise ValueError("Smooth requires LiquidQuant")
     expected = 4 if liquid else (3 if spec.zero_mode == "integer" else 2)
     if not isinstance(raw, tuple) or len(raw) != expected or not all(isinstance(t, torch.Tensor) for t in raw):
         raise TypeError(f"{name} requires a tuple of {expected} tensors for {spec.encoding}")
@@ -134,7 +144,7 @@ def _pack(raw, spec, *, gate_up, smooth):
     experts, n, half_k = packed.shape
     if min(packed.shape) <= 0 or n % 256 or half_k % 128:
         raise ValueError(f"{name} requires positive dimensions and N,K divisible by 256, got {packed.shape}")
-    groups = half_k // 128
+    groups = half_k * 2 // spec.group_k
     meta_shape = (experts, n, groups)
     if any(t.device != packed.device or not t.is_contiguous() for t in raw):
         raise ValueError(f"{name} tensors must be contiguous and on one device")
@@ -147,7 +157,7 @@ def _pack(raw, spec, *, gate_up, smooth):
         step, offset = raw[2:]
         if any(t.dtype != torch.uint8 or t.shape != meta_shape for t in (step, offset)):
             raise ValueError(f"{name} requires UINT8 step and offset {meta_shape}")
-        _validate_liquid(packed, step, offset, name)
+        _validate_liquid(packed, step, offset, name, spec.group_k)
         if not isinstance(smooth, torch.Tensor) or smooth.shape != (half_k * 2,) or smooth.dtype != torch.float32:
             raise ValueError(f"{name} requires a shared FP32 Smooth multiplier [{half_k * 2}]")
         if smooth.device != packed.device or not smooth.is_contiguous():
@@ -176,7 +186,7 @@ def _pack(raw, spec, *, gate_up, smooth):
     if spec.nibble_order == "high_first":
         packed = _swap_nibbles(packed)
     # [E,N256,N16,ni,K256,K32,byte] -> [E,N256,K256,K32,N16,ni,byte].
-    tiles = physical(packed).reshape(experts, n // 256, 16, 16, groups, 8, 16)
+    tiles = physical(packed).reshape(experts, n // 256, 16, 16, half_k // 128, 8, 16)
     tiles = tiles.permute(0, 1, 4, 5, 2, 3, 6).contiguous()
     if liquid:
         params = torch.stack((metadata(step), metadata(offset)), dim=-1)
@@ -188,12 +198,12 @@ def _pack(raw, spec, *, gate_up, smooth):
 def prepare_int8_int4_weights(
     w1, w2, *, spec1: IntWeightSpec, spec2: IntWeightSpec, smooth1=None, smooth2=None
 ) -> Int4Weights:
-    """Pack planar [gate | up] and down. liquid256 takes (q4, channel_scale, step, offset)
+    """Pack planar [gate | up] and down. LiquidQuant takes (q4, channel_scale, step, offset)
     for each already-folded projection and FP32 activation multipliers [H] and [I].
     """
     if not isinstance(spec1, IntWeightSpec) or not isinstance(spec2, IntWeightSpec):
         raise TypeError("Both projections require explicit IntWeightSpec values")
-    if (spec1.encoding == "liquid256") != (spec2.encoding == "liquid256") or spec1.layer_id != spec2.layer_id:
+    if spec1.is_liquid != spec2.is_liquid or spec1.group_k != spec2.group_k or spec1.layer_id != spec2.layer_id:
         raise ValueError("Both projections must belong to the same layer and LiquidQuant mode")
     first = _pack(w1, spec1, gate_up=True, smooth=smooth1)
     second = _pack(w2, spec2, gate_up=False, smooth=smooth2)

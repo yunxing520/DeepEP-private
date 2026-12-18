@@ -44,19 +44,19 @@ def check_config(group, experts, capacity, topk, hidden, intermediate, spec, sch
         raise TypeError("quant_spec must be the prepared integer weights.spec")
     if schedule not in ("eager", "grouped", "urma", "static"):
         raise ValueError(f"Expected integer schedule 'eager', 'grouped', 'urma' or 'static', got {schedule!r}")
-    if schedule != "eager" and any(s.encoding != "liquid256" for s in spec):
-        raise ValueError(f"The {schedule} schedule requires two liquid256 projections")
+    if schedule != "eager" and (not all(s.is_liquid for s in spec) or spec[0].group_k != spec[1].group_k):
+        raise ValueError(f"The {schedule} schedule requires two LiquidQuant projections of the same group size")
 
 
 class EagerRuntime:
     """Serialize submissions on the creating stream. Process group lifetime is caller-owned."""
 
-    def __init__(self, stream, schedule):
+    def __init__(self, stream, schedule, group_k):
         self.kernels = None
         if schedule == "grouped":
             from .int4_native import LiquidKernels
 
-            self.kernels = LiquidKernels()
+            self.kernels = LiquidKernels(group_k=group_k)
         self.stream = stream
         self.closed = False
 
@@ -189,12 +189,12 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
             ):
                 shape = (local, n // 256, k // 256)
                 _tensor(layer.tiles, "tiles", buf._device, (torch.uint8,), (*shape, 8, 16, 16, 16))
-                liquid = layer.spec.encoding == "liquid256"
                 if layer.gate_up != gate or (layer.zeros is None) != (layer.spec.zero_mode == "none"):
                     raise ValueError("INT4 projection layout or zero mode mismatch")
-                if liquid:
+                if layer.spec.is_liquid:
                     _tensor(layer.scales, "channel_scale", buf._device, (torch.float32,), (*shape[:2], 256))
-                    _tensor(layer.params, "step/offset", buf._device, (torch.uint8,), (*shape, 256, 2))
+                    meta_shape = (*shape[:2], k // layer.spec.group_k, 256, 2)
+                    _tensor(layer.params, "step/offset", buf._device, (torch.uint8,), meta_shape)
                     _tensor(layer.smooth, "smooth", buf._device, (torch.float32,), (k,))
                     if not layer.smooth_hash:
                         raise ValueError("Expected a prepared Smooth identity")
@@ -226,7 +226,7 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
                     raise RuntimeError("Warm up with a timer before capturing the traced graph")
                 from .int4_urma import UrmaKernels
 
-                buf._runtime.trace_kernels = UrmaKernels(fused=True, trace=True)
+                buf._runtime.trace_kernels = UrmaKernels(fused=True, trace=True, group_k=buf.quant_spec[0].group_k)
     except Exception as failure:
         if capturing:
             raise

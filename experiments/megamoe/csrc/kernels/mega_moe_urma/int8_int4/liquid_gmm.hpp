@@ -9,12 +9,15 @@ constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
-constexpr uint32_t metaBytes = tile * 2;
+constexpr uint32_t metaBytes = groupsPerTile * tile * 2;
 template <bool single>
 struct WeightLayout {
     static constexpr uint32_t outputBytes = single ? tileBytes : halfBytes;
     static constexpr uint32_t packedSize = outputBytes / 2;
-    static constexpr uint32_t inputBytes = packedSize + metaBytes;
+    // In the standalone GMM each producer owns half of K. K256 shares
+    // parameters between producers, K64 splits the four groups into two pairs.
+    static constexpr uint32_t paramBytes = single || groupK == 256 ? metaBytes : metaBytes / 2;
+    static constexpr uint32_t inputBytes = packedSize + paramBytes;
 };
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
@@ -56,6 +59,17 @@ __simd_callee__ inline void ExpandPlane(
         reinterpret_cast<RegTensor<uint8_t>&>(value), dst, bytes);
 }
 
+__simd_callee__ inline void LoadParams(__ubuf__ uint16_t* params, AddrReg& metadata,
+                                      RegTensor<uint16_t>& step, RegTensor<uint16_t>& offset,
+                                      RegTensor<uint16_t>& byteMask, MaskReg& pairs)
+{
+    RegTensor<uint16_t> meta;
+    LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta, params, metadata);
+    And(step, meta, byteMask, pairs);
+    ShiftRights(offset, meta, static_cast<int16_t>(8), pairs);
+    Muls(offset, offset, static_cast<uint16_t>(257), pairs);
+}
+
 template <bool single>
 __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
@@ -64,7 +78,7 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* 
     auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + WeightLayout<single>::packedSize);
     RegTensor<uint8_t> low, high, nibbles;
     RegTensor<int8_t> shifts;
-    RegTensor<uint16_t> meta, step, offset, byteMask, signBits;
+    RegTensor<uint16_t> step, offset, byteMask, signBits;
     Duplicate<uint8_t, MaskMergeMode::ZEROING>(low, 0, bytes);
     Duplicate<uint8_t, MaskMergeMode::ZEROING>(high, 4, bytes);
     Select(reinterpret_cast<RegTensor<uint8_t>&>(shifts), low, high, pairs);
@@ -75,18 +89,25 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* 
         auto metadata = CreateAddrReg<uint16_t>(i, 8);
         auto src = CreateAddrReg<uint8_t>(i, 128);
         auto dst = CreateAddrReg<uint8_t>(i, 256);
-        // Eight (step, offset) pairs, each broadcast to 16 packed K pairs.
-        LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta, params, metadata);
-        And(step, meta, byteMask, pairs);
-        ShiftRights(offset, meta, static_cast<int16_t>(8), pairs);
-        Muls(offset, offset, static_cast<uint16_t>(257), pairs);
+        // Each K64 group spans two adjacent K32 planes. Broadcast the eight
+        // channels' parameters to all 16 packed pairs of each plane.
+        LoadParams(params, metadata, step, offset, byteMask, pairs);
         ExpandPlane<0>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+        if constexpr (groupK == 64) {
+            LoadParams(params + 1 * tile, metadata, step, offset, byteMask, pairs);
+        }
         ExpandPlane<2>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<3>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         if constexpr (single) {
+            if constexpr (groupK == 64) {
+                LoadParams(params + 2 * tile, metadata, step, offset, byteMask, pairs);
+            }
             ExpandPlane<4>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
             ExpandPlane<5>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+            if constexpr (groupK == 64) {
+                LoadParams(params + 3 * tile, metadata, step, offset, byteMask, pairs);
+            }
             ExpandPlane<6>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
             ExpandPlane<7>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         }
@@ -104,8 +125,9 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
                          1, Layout::packedSize, 0, 0, false, policy, 0, 0);
-    copy_gm_to_ubuf_align_v2(input + Layout::packedSize, params + weightTile * metaBytes,
-                             0, 1, metaBytes, 0, 0, false, 0, 0, 0);
+    const uint32_t paramOffset = weightTile * metaBytes + (groupK == 64 ? producer * Layout::paramBytes : 0);
+    copy_gm_to_ubuf_align_v2(input + Layout::packedSize, params + paramOffset,
+                             0, 1, Layout::paramBytes, 0, 0, false, 0, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 

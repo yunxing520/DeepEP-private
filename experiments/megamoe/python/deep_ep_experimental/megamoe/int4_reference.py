@@ -1,19 +1,21 @@
-"""Independent CPU Golden for the phase-one K256 logical checkpoint."""
+"""Independent CPU Golden for the LiquidQuant logical checkpoint."""
 
 from __future__ import annotations
 
 
-def liquid_quantize(folded, *, high_first=False):
+def liquid_quantize(folded, *, group_k=256, high_first=False):
     """Create test weights from an already smoothed FP32 or BF16 [E,N,K] tensor."""
     import torch
 
+    if group_k not in (64, 256):
+        raise ValueError("LiquidQuant requires groups of 64 or 256")
     if folded.ndim != 3 or folded.shape[-1] % 256 or not folded.is_floating_point():
         raise ValueError("Expected floating point [E,N,K] with K divisible by 256")
     if folded.device.type != "cpu" or not torch.isfinite(folded).all():
         raise ValueError("Expected finite CPU weights")
     w = folded.float()
     channel = w.abs().amax(-1).clamp_min(1e-12) / 119
-    w8 = torch.round(w / channel.unsqueeze(-1)).clamp(-119, 119).int().unflatten(-1, (-1, 256))
+    w8 = torch.round(w / channel.unsqueeze(-1)).clamp(-119, 119).int().unflatten(-1, (-1, group_k))
     lo, hi = torch.aminmax(w8, dim=-1)
     step = ((hi - lo + 7) // 15).clamp_min(1)
     code = torch.round((w8 - lo.unsqueeze(-1)).float() / step.unsqueeze(-1)).clamp(0, 15).byte().flatten(-2)
@@ -30,7 +32,7 @@ def restore(raw, expert, *, high_first=False):
     low = packed[expert].int() % 16
     high = packed[expert].int() // 16
     pair = (high, low) if high_first else (low, high)
-    code = torch.stack(pair, -1).reshape(low.size(0), -1, 256)
+    code = torch.stack(pair, -1).reshape(low.size(0), step.size(-1), -1)
     value = code * step[expert].int().unsqueeze(-1) + offset[expert].int().unsqueeze(-1) - 128
     if value.min() < -128 or value.max() > 127:
         raise ValueError("LiquidQuant result does not fit INT8")

@@ -394,10 +394,10 @@ class SymmBuffer:
                 if session_backend == "urma":
                     from .int4_urma import UrmaKernels, symmetric_bytes
 
-                    kernels = UrmaKernels(fused=schedule == "static")
+                    kernels = UrmaKernels(fused=schedule == "static", group_k=quant_spec[0].group_k)
                     capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts)
                 else:
-                    runtime = EagerRuntime(npu_api().current_stream(self._device), schedule)
+                    runtime = EagerRuntime(npu_api().current_stream(self._device), schedule, quant_spec[0].group_k)
             except Exception as failure:
                 error = str(failure)
             collective_check(group, "integer kernel preparation", error)

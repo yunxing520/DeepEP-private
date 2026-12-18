@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 
-def _compile(urma=False, *, fused=False, trace=False):
+def _compile(urma=False, *, fused=False, trace=False, group_k=256):
     import deep_ep
 
     relative = Path("kernels/mega_moe_urma/int8_int4/liquid.hpp")
@@ -22,6 +22,9 @@ def _compile(urma=False, *, fused=False, trace=False):
     if not compiler:
         raise RuntimeError("LiquidQuant requires bisheng in PATH")
     flags = ["--npu-arch=dav-3510", "-O2", "-ffp-contract=off", "-fPIC", "-shared"]
+    if group_k not in (64, 256):
+        raise ValueError("LiquidQuant requires groups of 64 or 256")
+    flags.append(f"-DDEEPEP_LIQUID_GROUP_K={group_k}")
     source_headers = [header]
     inputs = [header, header.with_name("liquid_trace.hpp")]
     if trace:
@@ -86,9 +89,9 @@ def _compile(urma=False, *, fused=False, trace=False):
 class LiquidKernels:
     """Launch on the caller's stream. Inputs have passed integer buffer preflight."""
 
-    def __init__(self, urma=False, *, fused=False, trace=False):
+    def __init__(self, urma=False, *, fused=False, trace=False, group_k=256):
         self.fused = fused
-        self.lib = _compile(urma, fused=fused, trace=trace)
+        self.lib = _compile(urma, fused=fused, trace=trace, group_k=group_k)
 
     def quantize(self, x, smooth=None, *, trace_args=()):
         import torch

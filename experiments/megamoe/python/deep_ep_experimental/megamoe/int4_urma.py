@@ -16,8 +16,8 @@ def symmetric_bytes(capacity, hidden, experts):
 
 
 class UrmaKernels(LiquidKernels):
-    def __init__(self, *, fused=False, trace=False):
-        super().__init__(urma=True, fused=fused, trace=trace)
+    def __init__(self, *, fused=False, trace=False, group_k=256):
+        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k)
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),

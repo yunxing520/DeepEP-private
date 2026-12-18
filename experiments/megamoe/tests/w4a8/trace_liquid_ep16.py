@@ -78,7 +78,7 @@ def measure(args, rank, buf, weights, x, ids, expected):
     for key, kernels in (("A", buf._runtime.kernels), ("B", buf._runtime.trace_kernels)):
         path = Path(kernels.lib._name)
         libraries[key] = dict(library=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    result = dict(case=args.case, bs=args.bs, capacity=512, world=16, topk=8, warmup=args.warmup,
+    result = dict(case=args.case, bs=args.bs, group_k=weights.w1.spec.group_k, capacity=512, world=16, topk=8, warmup=args.warmup,
                   rounds=args.rounds, clocks_per_us=1000, shape=list(timer.shape), checks=checks,
                   libraries=libraries, statistics_us=stats, overhead_percent=overhead, windows=windows)
     (args.output / "samples.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -109,7 +109,7 @@ def main():
         m1 = 0.5 + torch.arange(h).remainder(13).float() / 16
         m2 = 0.5 + torch.arange(i).remainder(17).float() / 16
         weights = prepare_int8_int4_weights(
-            w1, w2, spec1=IntWeightSpec.liquid256(0, "fc1"), spec2=IntWeightSpec.liquid256(0, "fc2"),
+            w1, w2, spec1=IntWeightSpec.liquid64(0, "fc1"), spec2=IntWeightSpec.liquid64(0, "fc2"),
             smooth1=m1.npu(), smooth2=m2.npu(),
         )
         buf = SymmBuffer(dist.group.WORLD, 16 * local, 512, 8, h, i, mma_type="int8xint4",

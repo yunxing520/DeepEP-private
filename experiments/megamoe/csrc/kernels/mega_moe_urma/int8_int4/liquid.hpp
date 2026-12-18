@@ -7,6 +7,9 @@
 namespace liquid256 {
 using namespace AscendC;
 
+constexpr int groupK = DEEPEP_LIQUID_GROUP_K;
+static_assert(groupK == 64 || groupK == 256);
+constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
 
@@ -18,7 +21,8 @@ __simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ cons
     const int tile = j / 32768;
     const int row = (j / 16) % 256;
     const int kPair = (j / 4096) % 8 * 16 + j % 16;
-    const int meta = (tile * 256 + row) * 2;
+    const int group = tile * groupsPerTile + kPair / (groupK / 2);
+    const int meta = (group * 256 + row) * 2;
     const uint32_t byte = packed[j];
     const uint32_t codes = (byte & 15) | ((byte & 240) << 4);
     const uint32_t value = codes * params[meta] + 257u * params[meta + 1];
