@@ -1,0 +1,45 @@
+{
+  "at": "2026-12-18T19:40:12.306907+08:00",
+  "state": "remote_auth_expired",
+  "last_confirmed_at": "2026-12-18T19:37:06.671597+08:00",
+  "observation": {
+    "at": "2026-12-18T11:37:06.671597+00:00",
+    "wrapper_alive": true,
+    "lease_tail": [
+      "SUITE_DEVICE_LOCK_ACQUIRED session=20261218T104345Z-3049631 pid=3049631"
+    ],
+    "device_snapshot_complete": true,
+    "idle": 4,
+    "healthy": 16,
+    "other_ranks": 12,
+    "live_device_snapshot": {
+      "returncode": 0,
+      "healthy": 16,
+      "idle": 0,
+      "external_diag_ranks": 16
+    },
+    "perf_arm_reports_rank0": 0,
+    "scalar_reports_rank0": 0
+  },
+  "source_commit": "6790a8b4a390f51bf741d86a0a1aaf0eeadbdcd6",
+  "authentication": {
+    "ssh": "Permission denied (gssapi-keyex,gssapi-with-mic)",
+    "klist": "Existing Kerberos credentials expired",
+    "automatic_renewal": "kinit -R failed: Matching credential (krbtgt/BYTEDANCE.COM@BYTEDANCE.COM) not found"
+  },
+  "performance_complete_last_confirmed": 0,
+  "performance_expected": 8,
+  "scalar_complete_last_confirmed": 0,
+  "scalar_expected": 4,
+  "remote_current_state": "未知；未主动终止或重启原等待进程",
+  "formal_acceptance": "未按范式验收",
+  "pending": [
+    "恢复ubx1登录后确认进程与剩余窗口",
+    "回收完整性能和打点数据",
+    "完整逐rank/replay证据复算",
+    "在线revision",
+    "客户StaticKernel解释",
+    "低BS整数P90偏差",
+    "物理跨rank时钟解释"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "bs": [1, 448],
+  "cases": ["case3", "case4"],
+  "loads": ["balanced", "p90"],
+  "scalar_cases": ["case3"],
+  "scalar_bs": [1, 448],
+  "performance_cases": 8,
+  "scalar_scenarios": 4,
+  "arms": "abba",
+  "replays": 1,
+  "calls_per_replay": 8,
+  "discard_first_calls_per_replay": 3,
+  "clock_lead_us": 1500000,
+  "clock_interval_us": 1500000,
+  "same_stream": true,
+  "superkernel": false,
+  "static_kernel": true,
+  "standard_sha256": "442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad",
+  "reference_repository": "https://gitcode.com/LiuZonggu/moe-comm-bench",
+  "reference_revision": "ea4d4f9288c92332fd3bfa6bd5a1e9799b432755",
+  "p90_targets": {"peak_mean": 1.475, "rank_hot_share": 0.318, "top20_share": 0.794}
+}

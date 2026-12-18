@@ -1,0 +1,42 @@
+{
+  "observed_date": "2026-12-18",
+  "host": "ubx1",
+  "host_launch_account": "tiger",
+  "host_loginuid": 1000,
+  "launcher_start": "2026-12-18T18:37:35+08:00",
+  "docker_exec_start": "2026-12-18T18:37:58+08:00",
+  "container": "agent_test",
+  "container_runtime_account": "root",
+  "launch_directory": "/data01/tiger/coding/agent_test/tmp/relayHS0stBlS",
+  "chain": [
+    {"pid": 1049108, "ppid": 1, "user": "tiger", "command": "bash hold.sh"},
+    {"pid": 1053072, "ppid": 1049108, "user": "tiger", "command": "docker exec agent_test bash execute.sh"},
+    {"pid": 1053096, "user": "root", "command": "bash execute.sh", "note": "Docker exec boundary changes the parent chain"},
+    {"pid": 1053240, "ppid": 1053096, "user": "root", "command": "python3 -B -u resume.py --suite gate2 --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 --cores 56 --warmup 10 --measured 100 --timeout 1800"},
+    {"pid": 2188550, "ppid": 1053240, "user": "root", "command": "ubx16_diag --name CL01 --rank 0 --device 0", "start": "2026-12-18T19:31:21+08:00"}
+  ],
+  "container_labels": {"org.opencontainers.image.version": "24.04"},
+  "scheduler": {
+    "suite": "gate2",
+    "planned_cases": 266,
+    "latest_logged_started_case": 158,
+    "completed_cases": "Not inferred from the last started-case log",
+    "case_dispatch": "resume.py enumerates r.cases(a); run16.spawn uses subprocess.Popen once per rank; execute waits for all ranks before returning",
+    "processes_per_segment": 16,
+    "warmup": 10,
+    "measured": 100,
+    "timeout_seconds_per_segment": 1800,
+    "between_case_idle_wait": "No deliberate idle interval in the observed case-dispatch loop",
+    "already_valid_results": "Skipped when summary.csv and empty checks.json exist and manifest case matches",
+    "retry": "At most 3 attempts, only for RuntimeError containing Cannot enumerate UB ports; sleeps 2 seconds between attempts",
+    "termination": "assert i == len(plan) == 266, compare results, then exit; no infinite suite restart in the observed scripts",
+    "source": ["resume.py:25-54", "driver/experiments/ubx16_bottleneck_diag/scripts/run16.py:102-156", "driver/experiments/ubx16_bottleneck_diag/scripts/run16.py:191-211"]
+  },
+  "attribution": "已定位宿主机启动账号和脚本；无法据此确定具体人员或Agent会话",
+  "limitations": [
+    "Launcher has been reparented to PID 1",
+    "Container labels do not identify a person or agent session",
+    "The shared tiger account is not sufficient to identify an individual"
+  ],
+  "actions": "只读查询；未暂停、终止或修改外部任务"
+}
