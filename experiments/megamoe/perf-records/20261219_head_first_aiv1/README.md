@@ -41,6 +41,7 @@ P50，单位 µs，均衡 / 不均衡 P90。基线取 `e889a6e` 在 ubx1 三次�
 | 延时 27 µs | case3 BS448 365.1 / 513.1（ubx2） | 与 24 µs 的差别在波动范围内，均衡负载略慢 |
 | 延时 36 µs | case3 BS448 376.0 / 510.8（ubx1） | 延时过长，后面的段到得太晚 |
 | RouteLarge 第一遍扫描一次读 4 个专家编号 | Route 窗口 13.6～15.1 µs，基线 12.9～13.8 µs | 没有可分辨的变化，已回退 |
+| BS1 的独立 GMM 内核把权重环从 4 个槽加深到 7 个（激活槽压到 4 KiB） | case3 BS1 108.1 / 111.7（ubx2），基线 107.0 / 110.4；用取余算槽号的版本慢到 109.7 | 槽数不是 BS1 的限制，没有收益，已回退。补丁在 `deep_ring.patch` |
 
 AIV1 参与展开（`LIQUID_HEAD_DUAL`）和发送端屏障（`LIQUID_HEAD_FIRST`）的完整代码在 `code_trials.patch` 里，默认关闭。
 
@@ -56,7 +57,8 @@ AIV1 参与展开（`LIQUID_HEAD_DUAL`）和发送端屏障（`LIQUID_HEAD_FIRST
 
 - `code_final.patch`：保留的改动，基于 `e889a6e`，涉及 `exchange.hpp`、`int4_urma.py`、`export_liquid_trace.py`。
 - `code_trials.patch`：全部试验开关（发送端屏障、AIV1 参与展开、Route 改动），默认关闭，仅作记录。
-- `data/`：每个版本的 `results.jsonl`（逐 rank、逐 replay 样本）和 `summary.csv`。`baseline_ubx2` 是 `e889a6e` 在 ubx2 的基线；`v1_barrier_ubx1`、`v2_middle_dual_ubx2`、`v3_middle_ubx1|ubx2`、`v4_middle_delay12_ubx1|ubx2`、`delay18_ubx2`、`delay21_ubx1`、`delay24_*`、`delay27_ubx2`、`delay30_ubx2`、`delay36_ubx1_partial` 对应第 3 节的各行；`final_*` 是保留的改动，其中 `final_ubx1_h14` 是带打点的运行。
+- `deep_ring.patch`：BS1 独立 GMM 内核 7 槽权重环的试验，没有收益。
+- `data/`：每个版本的 `results.jsonl`（逐 rank、逐 replay 样本）和 `summary.csv`。`baseline_ubx2` 是 `e889a6e` 在 ubx2 的基线；`v1_barrier_ubx1`、`v2_middle_dual_ubx2`、`v3_middle_ubx1|ubx2`、`v4_middle_delay12_ubx1|ubx2`、`delay18_ubx2`、`delay21_ubx1`、`delay24_*`、`delay27_ubx2`、`delay30_ubx2`、`delay36_ubx1_partial` 对应第 3 节的各行；`ring7_ubx2_modulo`、`ring7_ubx2_rolling` 是 7 槽权重环的两次运行；`final_*` 是保留的改动，其中 `final_ubx1_h14` 是带打点的运行。
 
 ## 6. 没有验证的地方
 

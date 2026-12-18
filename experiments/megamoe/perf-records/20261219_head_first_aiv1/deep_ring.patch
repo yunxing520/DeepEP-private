@@ -1,0 +1,146 @@
+--- liquid_gmm_head.hpp	2026-12-19 06:51:29
++++ liquid_gmm_ring7.hpp	2026-12-19 06:59:26
+@@ -22,7 +22,20 @@
+     static constexpr uint32_t inputBytes = packedSize + metaLoad;
+ };
+ constexpr uint32_t stages = 4;
++// The standalone kernel serves batches of at most ten tokens, so a tile
++// never has more than sixteen rows: its activation slots take 4 KiB each
++// and the weight ring is deeper than the one of the MIX kernel.
++constexpr uint32_t smallStages = 7;
++constexpr uint32_t smallActivationBytes = 4096;
++static_assert(smallStages * tileBytes + smallStages * smallActivationBytes <= 512 * 1024);
+ constexpr uint32_t emptyFlag = 4;
++// The next slot of a ring of the given depth.
++template <uint32_t depth>
++__aicore__ inline uint32_t NextSlot(uint32_t slot)
++{
++    return slot + 1 == depth ? 0 : slot + 1;
++}
++
+ // The first two activation parts are gathered before the MIX launch.
+ constexpr int parts = 8;
+ constexpr int headParts = 2;
+@@ -127,14 +140,13 @@
+     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
+ }
+ 
+-template <uint32_t banks, bool single>
+-__aicore__ inline void Produce(uint32_t sequence)
++template <uint32_t banks, bool single, uint32_t depth>
++__aicore__ inline void Produce(uint32_t sequence, uint32_t slot)
+ {
+     using Layout = WeightLayout<single>;
+     const uint32_t producer = single ? 0 : get_subblockid();
+     const uint32_t bank = sequence % banks;
+     static_assert(banks * (Layout::inputBytes + Layout::outputBytes) <= 248 * 1024);
+-    const uint32_t slot = sequence % stages;
+     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * Layout::inputBytes + bank * Layout::outputBytes);
+     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
+@@ -152,23 +164,30 @@
+ #endif
+ 
+ #ifdef __DAV_C310_CUBE__
+-__aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence)
++// The activation tile of a slot. The compact ring keeps sixteen rows per slot.
++template <uint32_t depth>
++__aicore__ inline __cbuf__ int8_t* ActivationSlot(uint32_t slot)
+ {
+-    const uint32_t slot = sequence % stages;
++    if constexpr (depth == stages) return reinterpret_cast<__cbuf__ int8_t*>((stages + slot) * tileBytes);
++    return reinterpret_cast<__cbuf__ int8_t*>(depth * tileBytes + slot * smallActivationBytes);
++}
++
++template <uint32_t depth>
++__aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t slot)
++{
+     const uint32_t mBlocks = (m + 15) / 16;
+-    auto* a = reinterpret_cast<__cbuf__ int8_t*>((stages + slot) * tileBytes);
++    auto* a = ActivationSlot<depth>(slot);
+     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+     asc_set_gm2l1_nz_para(1, 1, mBlocks * 16, 0);
+     asc_copy_gm2l1_nd2nz(a, x, k, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, m, tile, 0, false);
+     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
+ }
+ 
+-template <bool single>
+-__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group)
++template <bool single, uint32_t depth>
++__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t slot, uint32_t group)
+ {
+-    const uint32_t slot = sequence % stages;
+     const uint32_t mBlocks = (m + 15) / 16;
+-    auto* a = reinterpret_cast<__cbuf__ int8_t*>((stages + slot) * tileBytes);
++    auto* a = ActivationSlot<depth>(slot);
+     auto* b = reinterpret_cast<__cbuf__ int8_t*>(slot * tileBytes);
+     auto* acc = reinterpret_cast<__cc__ int32_t*>(0);
+     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
+@@ -255,6 +274,7 @@
+ {
+ #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+     constexpr bool single = pass != Pass::Standalone;
++    constexpr uint32_t depth = single ? stages : smallStages;
+ #ifdef DEEPEP_LIQUID_TRACE
+     // AIV1 handles the FC1 epilogue while AIV0 streams both sets of weights.
+     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
+@@ -269,7 +289,7 @@
+     // credits and bank indices across the boundary, including partial rings.
+     if constexpr (pass != Pass::Down) {
+ #ifdef __DAV_C310_CUBE__
+-        for (uint32_t slot = 0; slot < stages; ++slot) {
++        for (uint32_t slot = 0; slot < depth; ++slot) {
+             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+             asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
+             if constexpr (!single) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
+@@ -290,6 +310,9 @@
+     const uint32_t groups = k / tile;
+ #ifdef __DAV_C310_CUBE__
+     uint32_t part = 0;
++    uint32_t cubeSlot = 0;
++#else
++    uint32_t vectorSlot = 0;
+ #endif
+     uint32_t task = get_block_idx();
+     uint32_t begin = 0;
+@@ -329,7 +352,7 @@
+             const uint32_t col = task % columns;
+ #ifdef __DAV_C310_CUBE__
+             const uint32_t m = end - row < tile ? end - row : tile;
+-            LoadActivation(x + row * k, k, m, sequence);
++            LoadActivation<depth>(x + row * k, k, m, cubeSlot);
+ #else
+             const uint32_t startTile = (e * columns + col) * groups;
+             // On case4 retain weights reused across M tiles. For case3,
+@@ -342,10 +365,12 @@
+             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
+ #ifdef __DAV_C310_VEC__
+                 if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+-                Produce<banks, single>(sequence);
++                Produce<banks, single, depth>(sequence, vectorSlot);
++                vectorSlot = NextSlot<depth>(vectorSlot);
+ #else
+-                if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
+-                Consume<single>(k, m, sequence, g);
++                if (g + 1 < groups) LoadActivation<depth>(x + row * k + (g + 1) * tile, k, m, NextSlot<depth>(cubeSlot));
++                Consume<single, depth>(k, m, cubeSlot, g);
++                cubeSlot = NextSlot<depth>(cubeSlot);
+ #endif
+             }
+ #ifdef __DAV_C310_CUBE__
+@@ -390,13 +415,13 @@
+     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+     AscendC::SetMMColumnMajor();
+     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
+-    for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
++    for (uint32_t slot = 0; slot < depth; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+ #else
+     for (uint32_t bank = 0; bank < banks; ++bank) {
+         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+     }
+-    for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
++    for (uint32_t slot = 0; slot < depth; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
+ #endif
+ #endif
+ }
