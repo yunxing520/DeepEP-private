@@ -1,0 +1,296 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index 9195a69..831eac4 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -572,25 +572,79 @@ enum Move { Gather, Scatter, Unpack };
+ #if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
+ // The map is expert-major, with consecutive rows from the same source.
+ // Coalesce runs inside an eight-row stripe without crossing a source boundary.
++// The load of a run goes through UB bank by bank; up to three loads are in
++// flight, so the latency of one does not serialize the stripe.
++constexpr int gatherBanks = 4;
++struct GatherPipe {
++    static constexpr int rowsPerStripe = 8;
++    static constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
++    static_assert(gatherBanks * bankBytes <= 248 * 1024);
++    GlobalTensor<uint32_t> codesOut;
++    GlobalTensor<float> scalesOut;
++    int row[gatherBanks];
++    int count[gatherBanks];
++    int width;
++
++    __aicore__ inline void Init(__gm__ uint32_t* dstQ, __gm__ float* dstS, int w)
++    {
++        codesOut.SetGlobalBuffer(dstQ);
++        scalesOut.SetGlobalBuffer(dstS);
++        width = w;
++        for (int bank = 0; bank < gatherBanks; ++bank) SetFlag<HardEvent::MTE3_MTE2>(bank);
++    }
++
++    __aicore__ inline LocalTensor<uint32_t> Codes(int bank)
++    {
++        return LocalTensor<uint32_t>(TPosition::VECCALC, bank * bankBytes, rowsPerStripe * (width / 4));
++    }
++
++    __aicore__ inline LocalTensor<float> Scales(int bank)
++    {
++        return LocalTensor<float>(TPosition::VECCALC, bank * bankBytes + rowsPerStripe * width, rowsPerStripe);
++    }
++
++    __aicore__ inline void Load(int issued, int at, int length, int from, bool local,
++                               __gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* localQ,
++                               __gm__ float* localS)
++    {
++        const int bank = issued % gatherBanks;
++        GlobalTensor<uint32_t> codesIn;
++        GlobalTensor<float> scalesIn;
++        codesIn.SetGlobalBuffer(local ? localQ : wireQ);
++        scalesIn.SetGlobalBuffer(local ? localS : wireS);
++        row[bank] = at;
++        count[bank] = length;
++        WaitFlag<HardEvent::MTE3_MTE2>(bank);
++        const DataCopyExtParams scaleCopy{1U, static_cast<uint32_t>(length * sizeof(float)), 0U, 0U, 0U};
++        DataCopy(Codes(bank), codesIn[from * (width / 4)], length * (width / 4));
++        DataCopyPad(Scales(bank), scalesIn[from], scaleCopy, {false, 0U, 0U, 0.0f});
++        SetFlag<HardEvent::MTE2_MTE3>(bank);
++    }
++
++    __aicore__ inline void Store(int issued)
++    {
++        const int bank = issued % gatherBanks;
++        const DataCopyExtParams scaleCopy{1U, static_cast<uint32_t>(count[bank] * sizeof(float)), 0U, 0U, 0U};
++        WaitFlag<HardEvent::MTE2_MTE3>(bank);
++        DataCopy(codesOut[row[bank] * (width / 4)], Codes(bank), count[bank] * (width / 4));
++        DataCopyPad(scalesOut[row[bank]], Scales(bank), scaleCopy);
++        SetFlag<HardEvent::MTE3_MTE2>(bank);
++    }
++};
++
+ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
+     __gm__ uint32_t* localQ, __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS,
+     __gm__ int32_t* ends, __gm__ int32_t* index, Wire w, int firstRow, int rows, int worker, int workers)
+ {
+-    constexpr int rowsPerStripe = 8;
+-    constexpr int banks = 4;
+-    constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
+-    static_assert(banks * bankBytes <= 248 * 1024);
+     InitSocState();
+     const int localBegin = w.rank * w.slots;
+     const int first = w.rank ? ends[w.rank * w.local - 1] : 0;
+-    GlobalTensor<uint32_t> codesOut;
+-    GlobalTensor<float> scalesOut;
+-    codesOut.SetGlobalBuffer(dstQ);
+-    scalesOut.SetGlobalBuffer(dstS);
+-    for (int bank = 0; bank < banks; ++bank) SetFlag<HardEvent::MTE3_MTE2>(bank);
+-    int bank = 0;
+-    for (int start = firstRow + worker * rowsPerStripe; start < rows; start += workers * rowsPerStripe) {
+-        const int stop = start + rowsPerStripe < rows ? start + rowsPerStripe : rows;
++    GatherPipe pipe;
++    pipe.Init(dstQ, dstS, w.width);
++    int issued = 0;
++    for (int start = firstRow + worker * GatherPipe::rowsPerStripe; start < rows;
++         start += workers * GatherPipe::rowsPerStripe) {
++        const int stop = start + GatherPipe::rowsPerStripe < rows ? start + GatherPipe::rowsPerStripe : rows;
+         for (int row = start; row < stop;) {
+             const int mapped = index[row];
+             const bool local = mapped >= localBegin && mapped < localBegin + w.slots;
+@@ -598,27 +652,17 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
+             const int available = w.slots - mapped % w.slots;
+             int count = 1;
+             while (row + count < stop && count < available && index[row + count] == mapped + count) ++count;
+-            GlobalTensor<uint32_t> codesIn;
+-            GlobalTensor<float> scalesIn;
+-            codesIn.SetGlobalBuffer(local ? localQ : wireQ);
+-            scalesIn.SetGlobalBuffer(local ? localS : wireS);
+-            const int words = w.width / 4;
+-            LocalTensor<uint32_t> codes(TPosition::VECCALC, bank * bankBytes, rowsPerStripe * words);
+-            LocalTensor<float> scales(TPosition::VECCALC, bank * bankBytes + rowsPerStripe * w.width, rowsPerStripe);
+-            const DataCopyExtParams scaleCopy{1U, static_cast<uint32_t>(count * sizeof(float)), 0U, 0U, 0U};
+-            WaitFlag<HardEvent::MTE3_MTE2>(bank);
+-            DataCopy(codes, codesIn[from * words], count * words);
+-            DataCopyPad(scales, scalesIn[from], scaleCopy, {false, 0U, 0U, 0.0f});
+-            SetFlag<HardEvent::MTE2_MTE3>(bank);
+-            WaitFlag<HardEvent::MTE2_MTE3>(bank);
+-            DataCopy(codesOut[row * words], codes, count * words);
+-            DataCopyPad(scalesOut[row], scales, scaleCopy);
+-            SetFlag<HardEvent::MTE3_MTE2>(bank);
+-            bank = (bank + 1) % banks;
++            pipe.Load(issued, row, count, from, local, wireQ, wireS, localQ, localS);
++            ++issued;
+             row += count;
++            if (issued > 2) {
++                // Three loads in flight at most: write out the oldest.
++                pipe.Store(issued - 3);
++            }
+         }
+     }
+-    for (int i = 0; i < banks; ++i) WaitFlag<HardEvent::MTE3_MTE2>(i);
++    for (int done = issued > 2 ? issued - 2 : 0; done < issued; ++done) pipe.Store(done);
++    for (int bank = 0; bank < gatherBanks; ++bank) WaitFlag<HardEvent::MTE3_MTE2>(bank);
+ }
+ #endif
+ 
+@@ -939,12 +983,21 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
+ #ifdef __DAV_C310_VEC__
+ // Keep the partial sum in FP32 registers. Signed shifts extend each packed
+ // byte before conversion. BF16 rounding precedes weighting for every slot.
++// The scale and weight of a slot are the same for the whole row, so they are
++// loaded once per row instead of once per vector.
+ template <bool masked>
+ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width)
+ {
+     using namespace AscendC::Reg;
+     auto mask = CreateMask<float, MaskPattern::ALL>();
+     auto* meta = reinterpret_cast<__ubuf__ float*>(codes + 8 * width);
++    RegTensor<float> scale[8], weight[8];
++#pragma unroll
++    for (int s = 0; s < 8; ++s) {
++        if (masked && !(active & (1 << s))) continue;
++        LoadAlign<float, LoadDist::DIST_BRC_B32>(scale[s], meta + s * 8);
++        LoadAlign<float, LoadDist::DIST_BRC_B32>(weight[s], meta + 64 + s);
++    }
+     for (uint16_t v = 0; v < width / 64; ++v) {
+         RegTensor<float> sum;
+         Duplicate(sum, 0.0f);
+@@ -952,17 +1005,16 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t*
+         for (int s = 0; s < 8; ++s) {
+             if (masked && !(active & (1 << s))) continue;
+             RegTensor<int32_t> code;
+-            RegTensor<float> value, scale, weight;
++            RegTensor<float> value;
+             LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(code),
+                                                          codes + s * width + v * 64);
+-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, meta + s * 8);
+-            LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, meta + 64 + s);
++            // The unpacking load zero-extends; the shifts restore the sign.
+             ShiftLefts(code, code, static_cast<int16_t>(24), mask);
+             ShiftRights(code, code, static_cast<int16_t>(24), mask);
+             Cast<float, int32_t, row_quant::toFloat>(value, code, mask);
+-            Mul(value, value, scale, mask);
++            Mul(value, value, scale[s], mask);
+             row_quant::RoundBF16(value, mask);
+-            Mul(value, value, weight, mask);
++            Mul(value, value, weight[s], mask);
+             Add(sum, sum, value, mask);
+         }
+         RegTensor<bfloat16_t> rounded;
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+index 92e5c17..6beea37 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+@@ -401,10 +401,15 @@ __aicore__ inline void RunGmm(
+ #endif
+ }
+ 
++// Small batches pass an epilogue: once every Cube has fixed its output,
++// the 56 AIVs quantize the projection in the same launch, which saves a
++// kernel boundary of about 4 us per projection.
+ template <uint32_t banks>
+-__global__ __aicore__ void LiquidGmm(
++__schedmode__(1) __global__ __aicore__ void LiquidGmm(
+     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+-    __gm__ int32_t* dot, uint32_t experts, uint32_t n, uint32_t k LIQUID_TRACE_PARAM)
++    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
++    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
++    uint32_t experts, uint32_t n, uint32_t k LIQUID_TRACE_PARAM)
+ {
+     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+ #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+@@ -412,16 +417,39 @@ __global__ __aicore__ void LiquidGmm(
+ #endif
+     uint32_t sequence = 0;
+     RunGmm<banks, Pass::Standalone>(x, packed, params, ends, dot, experts, n, k, nullptr, sequence LIQUID_TRACE_ARG);
++    if (codes == nullptr) return;
++    // The epilogue needs every FIX of every Cube.
++    AscendC::SyncAll<false>();
++#ifdef __DAV_C310_VEC__
++    const int rows = ends[experts - 1];
++    const int worker = get_block_idx() * 2 + get_subblockid();
++    if (smooth != nullptr) {
++        LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
++        // FC1 writes 2I columns into an N-wide row.
++        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes, scales,
++                                           nullptr, 0, rows, n / 2, worker, get_block_num() * 2, n);
++    } else {
++        LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, worker);
++        row_quant::ProjectRows<Return>(dot, channels, rowScales, expertIds, nullptr, codes, scales,
++                                        destinations, 0, rows, n, worker, get_block_num() * 2, 0);
++    }
++#endif
+ }
+ 
+ }  // namespace liquid256::gmm
+ 
+ extern "C" void liquid_gmm(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
+-                           int64_t* ends, int32_t* dot, int experts, int n, int k LIQUID_TRACE_HOST_PARAM)
++                           int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds,
++                           float* smooth, int8_t* codes, float* scales, int32_t* destinations,
++                           int experts, int n, int k LIQUID_TRACE_HOST_PARAM)
+ {
+     if (experts == 40) {
+-        liquid256::gmm::LiquidGmm<4><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
++        liquid256::gmm::LiquidGmm<4><<<28, nullptr, stream>>>(
++            x, packed, params, ends, dot, channels, rowScales, expertIds, smooth, codes, scales, destinations,
++            experts, n, k LIQUID_TRACE_ARG);
+     } else {
+-        liquid256::gmm::LiquidGmm<2><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
++        liquid256::gmm::LiquidGmm<2><<<28, nullptr, stream>>>(
++            x, packed, params, ends, dot, channels, rowScales, expertIds, smooth, codes, scales, destinations,
++            experts, n, k LIQUID_TRACE_ARG);
+     }
+ }
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 877018d..24602c2 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -71,7 +71,7 @@ def _compile(urma=False, *, fused=False, trace=False):
+     lib.liquid_epilogue.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int] * 3
+     lib.liquid_epilogue.restype = None
+     if fused:
+-        lib.liquid_gmm.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3
++        lib.liquid_gmm.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_int] * 3
+         lib.liquid_gmm.restype = None
+         lib.liquid_static_quant.argtypes = lib.liquid_quant.argtypes
+         lib.liquid_static_quant.restype = None
+@@ -123,7 +123,7 @@ class LiquidKernels:
+         )
+         return result
+ 
+-    def matmul(self, q, weight, ends, *, small=False, trace_args=()):
++    def matmul(self, q, weight, ends, *, small=False, epilogue=None, trace_args=()):
+         import torch
+ 
+         if self.fused:
+@@ -131,7 +131,8 @@ class LiquidKernels:
+             dot = torch.empty((q.size(0), nb * 256), device=q.device, dtype=torch.int32)
+             self.lib.liquid_gmm(
+                 torch.npu.current_stream(q.device).npu_stream, q.data_ptr(), weight.tiles.data_ptr(),
+-                weight.params.data_ptr(), ends.data_ptr(), dot.data_ptr(), experts, nb * 256, groups * 256,
++                weight.params.data_ptr(), ends.data_ptr(), dot.data_ptr(),
++                *(epilogue if epilogue is not None else (None,) * 7), experts, nb * 256, groups * 256,
+                 *trace_args,
+             )
+             return dot
+@@ -147,8 +148,20 @@ class LiquidKernels:
+     def project(self, q, scale, weight, ends, row_experts, smooth=None, *, small=False, destinations=None, trace_args=()):
+         import torch
+ 
+-        dot = self.matmul(q, weight, ends, small=small, trace_args=trace_args)
+-        width = dot.size(1) // 2 if weight.gate_up else dot.size(1)
++        width = weight.tiles.shape[1] * 256 // 2 if weight.gate_up else weight.tiles.shape[1] * 256
++        epilogue = None
++        if self.fused and small:
++            # Small batches quantize inside the GMM launch instead of a second kernel.
++            codes = torch.empty((q.size(0), width), device=q.device, dtype=torch.int8)
++            scales = torch.empty_like(scale)
++            epilogue = (
++                weight.scales.data_ptr(), scale.data_ptr(), row_experts.data_ptr(),
++                None if smooth is None else smooth.data_ptr(), codes.data_ptr(), scales.data_ptr(),
++                None if destinations is None else destinations.data_ptr(),
++            )
++        dot = self.matmul(q, weight, ends, small=small, epilogue=epilogue, trace_args=trace_args)
++        if epilogue is not None:
++            return codes, scales
+         codes = torch.empty((q.size(0), width), device=q.device, dtype=torch.int8)
+         scales = torch.empty_like(scale)
+         args = (

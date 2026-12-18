@@ -45,21 +45,24 @@ extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int ra
 // One AIV owns both directions of a peer edge. The first 2 KiB hold
 // incoming epochs, the next 2 KiB hold local counters, one cache line per
 // peer. They outlive all graphs and batch sizes sharing this workspace.
-__aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
-                                     AscendC::LocalTensor<uint64_t> signal)
+// The epoch goes out on the payload's ordered queue, so the peer sees it
+// after every PUT of this kernel and no Quiet has to precede it.
+__aicore__ inline void PeerHandshakeQp(__gm__ uint8_t* base, int rank, int peer)
 {
     constexpr uint32_t stride = MegaMoeUrma::kSignalSlotBytes;
-    static_assert(2 * 16 * stride <= 4096);
     auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * stride);
     const uint64_t sequence = AscendC::ReadGmBypassDCache(epoch) + 1;
     AscendC::WriteGmBypassDCache(epoch, sequence);
-    MegaMoeUrma::PublishDone(base, rank * stride, peer, sequence, signal, 0);
+    asc_sync_data_barrier(DSB_DDR);
+    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
+        base + rank * stride, reinterpret_cast<__gm__ uint8_t*>(epoch), nullptr, sizeof(uint64_t), peer,
+        MegaMoeUrma::kCommunicationQp, 0U);
     MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);
 }
 
 // The previous Return handshake already retired every reader of this peer's
 // dispatch rows and prefix. Its Combine reads only the fixed return region.
-// Short batches use the first 32 bytes for MTE. Large batches use one
+// Short batches use the first word of each slot on QP0. Large batches use one
 // immutable local sequence and three independent incoming QP0 signals.
 constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
 constexpr int headSignal = 64;
@@ -164,12 +167,8 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
 #endif
     LIQUID_TRACE_SCOPE(returning ? TraceStage::Return : TraceStage::Dispatch, get_block_idx());
 #ifdef DEEPEP_LIQUID_STATIC
-    AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
-    pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes);
-    auto signal = storage.Get<uint64_t>();
-    // The short path uses the MTE handshake for all three phases.
-    if (!returning) PeerHandshake(base, w.rank, peer, signal);
+    // The short path publishes its epochs on QP0 for all three phases.
+    if (!returning) PeerHandshakeQp(base, w.rank, peer);
     LIQUID_TRACE_MARK(2);
 #endif
     if (returning) {
@@ -201,12 +200,14 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
         MegaMoeUrma::Put(base, offset + capacity * w.width + (dst + i) * 4, scales + (src + i) * 4, n * 4, peer);
     }
     LIQUID_TRACE_MARK(3);
-    if (!returning || count) MegaMoeUrma::Quiet(peer);
+    // The epoch goes out on the same ordered queue behind the payload, and
+    // no later kernel of a short batch rewrites the source buffers, so the
+    // queue is not drained here.
     LIQUID_TRACE_MARK(4);
 #ifdef DEEPEP_LIQUID_STATIC
     // Publish only after the payload is visible. Even empty edges advance
     // all three epochs. Kernel completion joins the 15 incoming edges.
-    PeerHandshake(base, w.rank, peer, signal);
+    PeerHandshakeQp(base, w.rank, peer);
 #endif
 #endif
 }
