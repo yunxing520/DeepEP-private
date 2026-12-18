@@ -1,4 +1,5 @@
-"""Lossless Group256 checkpoint conversion for integer MegaMoE."""
+"""Lossless checkpoint conversion for integer MegaMoE: 256x256 tiles, Group256 scales for the
+integer encodings and one LiquidQuant step and offset per 64 weights along K."""
 
 from __future__ import annotations
 
@@ -14,7 +15,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class IntWeightSpec:
-    """Explicit checkpoint format. liquid256 uses folded K-packed weights and shared activation multipliers."""
+    """Explicit checkpoint format. liquid256 uses folded K-packed weights in 256x256 tiles, one
+    UINT8 step and offset per 64 weights along K, and shared activation multipliers."""
 
     encoding: str = "signed_group"
     group_k: int = 256
@@ -27,11 +29,15 @@ class IntWeightSpec:
     @classmethod
     def liquid256(cls, layer_id: int, smooth_id: str, *, nibble_order="low_first"):
         """Bind a projection to the layer and Smooth identity from its checkpoint."""
-        return cls("liquid256", nibble_order=nibble_order, layer_id=layer_id, smooth_id=smooth_id, folded=True)
+        return cls(
+            "liquid256", group_k=64, nibble_order=nibble_order, layer_id=layer_id, smooth_id=smooth_id, folded=True
+        )
 
     def __post_init__(self):
         if self.encoding not in ("signed_group", "unsigned_group", "liquid256"):
             raise ValueError(f"Unsupported INT4 encoding {self.encoding!r}")
+        if type(self.group_k) is not int:
+            raise ValueError(f"group_k must be an integer, got {self.group_k!r}")
         if self.encoding == "liquid256":
             if type(self.layer_id) is not int or self.layer_id < 0:
                 raise ValueError("LiquidQuant requires a nonnegative layer_id")
@@ -39,10 +45,13 @@ class IntWeightSpec:
                 raise ValueError("LiquidQuant requires folded weights with a smooth_id")
             if self.zero_mode != "none":
                 raise ValueError("LiquidQuant uses step and offset instead of zero points")
-        elif self.folded or self.smooth_id:
-            raise ValueError("Smooth metadata requires liquid256")
-        if type(self.group_k) is not int or self.group_k != 256:
-            raise ValueError(f"group_k must be 256, got {self.group_k}")
+            if self.group_k != 64:
+                raise ValueError(f"LiquidQuant takes group_k 64, got {self.group_k}")
+        else:
+            if self.folded or self.smooth_id:
+                raise ValueError("Smooth metadata requires liquid256")
+            if self.group_k != 256:
+                raise ValueError(f"group_k must be 256, got {self.group_k}")
         if self.nibble_order not in ("low_first", "high_first"):
             raise ValueError(f"Unsupported nibble_order {self.nibble_order!r}")
         if self.zero_mode not in ("none", "integer"):
@@ -73,12 +82,13 @@ class Int4Projection:
             packed = _swap_nibbles(packed)
         values = [packed]
         if self.params is not None:
+            # [E, N256, K256, 4, 256]: four K64 groups per tile, each with 256 rows.
             values.append(self.scales.reshape(experts, nb * 256))
-            metadata = self.params.unbind(-1)
+            for tensor in self.params.unbind(-1):
+                values.append(tensor.permute(0, 1, 4, 2, 3).reshape(experts, nb * 256, groups * 4))
         else:
-            metadata = self.tensors()[1:]
-        for tensor in metadata:
-            values.append(tensor.transpose(2, 3).reshape(experts, nb * 256, groups))
+            for tensor in self.tensors()[1:]:
+                values.append(tensor.transpose(2, 3).reshape(experts, nb * 256, groups))
         if self.gate_up:
             values = [_deinterleave_gate_up_128(value) for value in values]
         return tuple(value.contiguous() for value in values)
@@ -106,7 +116,8 @@ def _validate_liquid(packed, step, offset, name):
     if not valid.all().item():
         raise ValueError(f"{name} requires LiquidQuant step in [1,16] and offset in [9,247]")
     # A legal group need not use code 15. Only the highest *present* code matters.
-    pairs = packed.view(-1, 128)
+    # 32 bytes are the 64 weights of one K64 group.
+    pairs = packed.view(-1, 32)
     checks = []
     for start in range(0, pairs.size(0), 65536):
         block = pairs[start : start + 65536]
@@ -145,8 +156,9 @@ def _pack(raw, spec, *, gate_up, smooth):
         raise ValueError(f"{name} scales must be finite and positive")
     if liquid:
         step, offset = raw[2:]
-        if any(t.dtype != torch.uint8 or t.shape != meta_shape for t in (step, offset)):
-            raise ValueError(f"{name} requires UINT8 step and offset {meta_shape}")
+        liquid_shape = (experts, n, half_k * 2 // spec.group_k)
+        if any(t.dtype != torch.uint8 or t.shape != liquid_shape for t in (step, offset)):
+            raise ValueError(f"{name} requires UINT8 step and offset {liquid_shape}")
         _validate_liquid(packed, step, offset, name)
         if not isinstance(smooth, torch.Tensor) or smooth.shape != (half_k * 2,) or smooth.dtype != torch.float32:
             raise ValueError(f"{name} requires a shared FP32 Smooth multiplier [{half_k * 2}]")
@@ -173,13 +185,18 @@ def _pack(raw, spec, *, gate_up, smooth):
     def metadata(tensor):
         return physical(tensor).reshape(experts, n // 256, 256, groups).transpose(2, 3).contiguous()
 
+    def liquid_metadata(tensor):
+        # [E, N, K/64] -> [E, N256, K256, 4, 256]: a tile holds its four K64 groups in a row.
+        sub = 256 // spec.group_k
+        return physical(tensor).reshape(experts, n // 256, 256, groups, sub).permute(0, 1, 3, 4, 2).contiguous()
+
     if spec.nibble_order == "high_first":
         packed = _swap_nibbles(packed)
     # [E,N256,N16,ni,K256,K32,byte] -> [E,N256,K256,K32,N16,ni,byte].
     tiles = physical(packed).reshape(experts, n // 256, 16, 16, groups, 8, 16)
     tiles = tiles.permute(0, 1, 4, 5, 2, 3, 6).contiguous()
     if liquid:
-        params = torch.stack((metadata(step), metadata(offset)), dim=-1)
+        params = torch.stack((liquid_metadata(step), liquid_metadata(offset)), dim=-1)
         channel = physical(scales).reshape(experts, n // 256, 256).contiguous()
         return Int4Projection(tiles, channel, None, spec, gate_up, params, smooth, digest)
     return Int4Projection(tiles, metadata(scales), metadata(zeros) if expected == 3 else None, spec, gate_up)
@@ -189,7 +206,8 @@ def prepare_int8_int4_weights(
     w1, w2, *, spec1: IntWeightSpec, spec2: IntWeightSpec, smooth1=None, smooth2=None
 ) -> Int4Weights:
     """Pack planar [gate | up] and down. liquid256 takes (q4, channel_scale, step, offset)
-    for each already-folded projection and FP32 activation multipliers [H] and [I].
+    for each already-folded projection and FP32 activation multipliers [H] and [I]. Step and
+    offset are UINT8 [E,N,K/64]: one pair per 64 weights along K.
     """
     if not isinstance(spec1, IntWeightSpec) or not isinstance(spec2, IntWeightSpec):
         raise TypeError("Both projections require explicit IntWeightSpec values")

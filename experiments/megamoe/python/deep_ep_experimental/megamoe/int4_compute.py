@@ -1,4 +1,4 @@
-"""Eager Group256 integer execution for bring-up on CPU and Ascend."""
+"""Eager integer execution for bring-up on CPU and Ascend: Group256 scales, or LiquidQuant K64 groups."""
 
 from __future__ import annotations
 
@@ -31,10 +31,12 @@ def _decode_groups(weight: Int4Projection, expert):
     pairs = tiles.permute(1, 0, 3, 4, 2, 5).reshape(groups, nb * 256, 128)
     codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
     if weight.params is not None:
-        params = weight.params[expert].transpose(0, 1).reshape(groups, nb * 256, 1, 2)
+        # [N256, K256, 4, 256, 2] -> [K256, columns, 4, 1, 2]: the four K64 groups of each tile.
+        params = weight.params[expert].permute(1, 0, 3, 2, 4).reshape(groups, nb * 256, 4, 1, 2)
         step, offset = params.unbind(-1)
         # Preparation checked every code against the byte carry bound.
-        return ((codes * step + offset) ^ 128).view(torch.int8)
+        values = codes.reshape(groups, nb * 256, 4, 64) * step + offset
+        return (values.reshape(groups, nb * 256, 256) ^ 128).view(torch.int8)
     if weight.spec.encoding == "signed_group":
         codes = (codes ^ 8).to(torch.int8) - 8
     else:

@@ -194,7 +194,9 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
                     raise ValueError("INT4 projection layout or zero mode mismatch")
                 if liquid:
                     _tensor(layer.scales, "channel_scale", buf._device, (torch.float32,), (*shape[:2], 256))
-                    _tensor(layer.params, "step/offset", buf._device, (torch.uint8,), (*shape, 256, 2))
+                    # Per K256 tile: [K64 group][row], one (step, offset) pair per row.
+                    _tensor(layer.params, "step/offset", buf._device,
+                            (torch.uint8,), (*shape, 256 // layer.spec.group_k, 256, 2))
                     _tensor(layer.smooth, "smooth", buf._device, (torch.float32,), (k,))
                     if not layer.smooth_hash:
                         raise ValueError("Expected a prepared Smooth identity")

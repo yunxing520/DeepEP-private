@@ -9,12 +9,17 @@ constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
-constexpr uint32_t metaBytes = tile * 2;
+// One (step, offset) pair per row and per K64 group. A tile holds its four groups as
+// [group][row]; group g covers the K32 planes 2g and 2g + 1.
+constexpr uint32_t groupsPerTile = 4;
+constexpr uint32_t metaBytes = tile * 2 * groupsPerTile;
 template <bool single>
 struct WeightLayout {
     static constexpr uint32_t outputBytes = single ? tileBytes : halfBytes;
     static constexpr uint32_t packedSize = outputBytes / 2;
-    static constexpr uint32_t inputBytes = packedSize + metaBytes;
+    // A producer loads only the two groups of the planes it expands.
+    static constexpr uint32_t metaLoad = metaBytes / (single ? 1 : 2);
+    static constexpr uint32_t inputBytes = packedSize + metaLoad;
 };
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
@@ -56,6 +61,27 @@ __simd_callee__ inline void ExpandPlane(
         reinterpret_cast<RegTensor<uint8_t>&>(value), dst, bytes);
 }
 
+// Group g holds the K32 planes 2g and 2g + 1, and its 256 pairs form one row of the tile
+// metadata: [group][row]. On the device an address register takes its index from the vector
+// loop that encloses the load, the one over the row blocks here, so every group keeps a load
+// site of its own and only the base differs.
+template <int group>
+__simd_callee__ inline void ExpandGroup(
+    __ubuf__ uint8_t* input, __ubuf__ uint8_t* output, __ubuf__ uint16_t* params, uint16_t i,
+    AddrReg& src, AddrReg& dst, RegTensor<int8_t>& shifts, RegTensor<uint8_t>& nibbles,
+    RegTensor<uint16_t>& byteMask, RegTensor<uint16_t>& signBits, MaskReg& bytes, MaskReg& pairs)
+{
+    RegTensor<uint16_t> meta, step, offset;
+    auto metadata = CreateAddrReg<uint16_t>(i, 8);
+    // Eight (step, offset) pairs, each broadcast to 16 packed K pairs.
+    LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta, params + group * tile, metadata);
+    And(step, meta, byteMask, pairs);
+    ShiftRights(offset, meta, static_cast<int16_t>(8), pairs);
+    Muls(offset, offset, static_cast<uint16_t>(257), pairs);
+    ExpandPlane<2 * group>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+    ExpandPlane<2 * group + 1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+}
+
 template <bool single>
 __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
@@ -64,7 +90,7 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* 
     auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + WeightLayout<single>::packedSize);
     RegTensor<uint8_t> low, high, nibbles;
     RegTensor<int8_t> shifts;
-    RegTensor<uint16_t> meta, step, offset, byteMask, signBits;
+    RegTensor<uint16_t> byteMask, signBits;
     Duplicate<uint8_t, MaskMergeMode::ZEROING>(low, 0, bytes);
     Duplicate<uint8_t, MaskMergeMode::ZEROING>(high, 4, bytes);
     Select(reinterpret_cast<RegTensor<uint8_t>&>(shifts), low, high, pairs);
@@ -72,23 +98,13 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* 
     Duplicate<uint16_t, MaskMergeMode::ZEROING>(byteMask, 255, pairs);
     Duplicate<uint16_t, MaskMergeMode::ZEROING>(signBits, 0x8080, pairs);
     for (uint16_t i = 0; i < tile / 8; ++i) {
-        auto metadata = CreateAddrReg<uint16_t>(i, 8);
         auto src = CreateAddrReg<uint8_t>(i, 128);
         auto dst = CreateAddrReg<uint8_t>(i, 256);
-        // Eight (step, offset) pairs, each broadcast to 16 packed K pairs.
-        LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta, params, metadata);
-        And(step, meta, byteMask, pairs);
-        ShiftRights(offset, meta, static_cast<int16_t>(8), pairs);
-        Muls(offset, offset, static_cast<uint16_t>(257), pairs);
-        ExpandPlane<0>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-        ExpandPlane<1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-        ExpandPlane<2>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-        ExpandPlane<3>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+        ExpandGroup<0>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
+        ExpandGroup<1>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
         if constexpr (single) {
-            ExpandPlane<4>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-            ExpandPlane<5>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-            ExpandPlane<6>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-            ExpandPlane<7>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+            ExpandGroup<2>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
+            ExpandGroup<3>(input, output, params, i, src, dst, shifts, nibbles, byteMask, signBits, bytes, pairs);
         }
     }
 }
@@ -104,8 +120,10 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
                          1, Layout::packedSize, 0, 0, false, policy, 0, 0);
-    copy_gm_to_ubuf_align_v2(input + Layout::packedSize, params + weightTile * metaBytes,
-                             0, 1, metaBytes, 0, 0, false, 0, 0, 0);
+    // A producer loads the two groups of the planes it expands; they are adjacent in the tile.
+    copy_gm_to_ubuf_align_v2(input + Layout::packedSize,
+                             params + weightTile * metaBytes + producer * Layout::metaLoad,
+                             0, 1, Layout::metaLoad, 0, 0, false, 0, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 

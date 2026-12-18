@@ -28,9 +28,10 @@ def projection(n, k, local, rank, seed):
     # Repeat eight distinct rows to keep the independent CPU integer products small.
     rng = torch.Generator().manual_seed(seed)
     packed = torch.randint(0, 256, (8, k // 2), generator=rng, dtype=torch.uint8)
-    step = torch.randint(2, 14, (8, k // 256), generator=rng, dtype=torch.uint8)
+    # One (step, offset) pair per 64 weights along K.
+    step = torch.randint(2, 14, (8, k // 64), generator=rng, dtype=torch.uint8)
     offset = (128 - 7 * step).byte()
-    codes = torch.stack([packed % 16, packed // 16], dim=-1).int().view(8, -1, 256)
+    codes = torch.stack([packed % 16, packed // 16], dim=-1).int().view(8, -1, 64)
     restored = codes * step.int().unsqueeze(2) + offset.int().unsqueeze(2) - 128
     scales = torch.randint(64, 129, (16 * local, 8), generator=rng).float() / 262144
     raw = []

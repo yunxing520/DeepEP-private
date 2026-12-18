@@ -17,8 +17,10 @@ __simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ cons
 {
     const int tile = j / 32768;
     const int row = (j / 16) % 256;
-    const int kPair = (j / 4096) % 8 * 16 + j % 16;
-    const int meta = (tile * 256 + row) * 2;
+    const int plane = (j / 4096) % 8;
+    const int kPair = plane * 16 + j % 16;
+    // A tile holds its four K64 groups in a row; planes 2g and 2g + 1 share group g.
+    const int meta = ((tile * 4 + plane / 2) * 256 + row) * 2;
     const uint32_t byte = packed[j];
     const uint32_t codes = (byte & 15) | ((byte & 240) << 4);
     const uint32_t value = codes * params[meta] + 257u * params[meta + 1];
