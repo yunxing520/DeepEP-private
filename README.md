@@ -1,3 +1,5 @@
+> **本分支已停止演进（2026-12-18）。** 后续的 MegaMoE（INT8×INT4 Liquid，EP16）性能优化在分支 `perf/megamoe-gpt63` 上进行，该分支基于 DeepEP-gpt6.3 的代码（`feat/megamoe-liquid-w4a8-gpt63`，提交 `07dfc29`）。本分支只作历史参考；它的性能记录已带到新分支的 `experiments/megamoe/perf-records/`。
+
 <!--
 Copyright (c) 2026, Lu Lu
 Modified by Joyce_An 2026
