@@ -1,0 +1,21 @@
+{
+  "state": "idle_wait_expired",
+  "session": "20261218T104345Z-3049631",
+  "wrapper_pid": 3049631,
+  "lease_log_last_modified": "2026-12-18T19:58:33.189044+08:00",
+  "last_message": "EP16 not idle or healthy",
+  "deadline": "2026-12-18T20:00:00+08:00",
+  "ssh_recovery_confirmed_at": "2026-12-18T20:07:17.062216+08:00",
+  "wrapper_alive_at_recovery": false,
+  "suite_status_exists": false,
+  "torchrun_started": false,
+  "performance_complete": 0,
+  "performance_expected": 8,
+  "scalar_complete": 0,
+  "scalar_expected": 4,
+  "latest_device_snapshot": {"healthy": 16, "idle": 1, "external_diag_ranks": 15},
+  "exit_code_observed": null,
+  "script_exit_code_for_this_message": 75,
+  "formal_acceptance": "未按范式验收",
+  "next_requirement": "新测试窗口；不得以旧口径或此前中断数据补全本轮"
+}

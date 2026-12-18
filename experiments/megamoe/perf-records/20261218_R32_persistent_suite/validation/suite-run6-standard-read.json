@@ -1,0 +1,17 @@
+{
+  "read_at": "2026-12-18T18:42:26.750610+08:00",
+  "returncode": 1,
+  "snapshot_sha256": "442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad",
+  "online_revision": null,
+  "online_ok": false,
+  "error": {
+    "type": "api",
+    "subtype": "unknown",
+    "code": 3380004,
+    "message": "No permission to operate on this document: the current user lacks view or edit access. Confirm the current user has edit permission on the target document; if not, contact the document owner for authorization",
+    "log_id": "20261218184226AA26E042C1C1DD35519A",
+    "troubleshooter": "排查建议查看(Troubleshooting suggestions): https://open.feishu.cn/search?from=openapi&log_id=20261218184226AA26E042C1C1DD35519A&code=3380004&method_id=7624117956138650561"
+  },
+  "scope": "case3/case4 BS1/448 balanced/P90 8 performance; case3 BS1/448 balanced/P90 4 scalar",
+  "acceptance": "按上传快照测量；在线revision未知时正式验收待确认"
+}

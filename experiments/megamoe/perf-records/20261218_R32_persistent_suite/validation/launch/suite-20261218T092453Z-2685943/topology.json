@@ -1,0 +1,14 @@
+{
+  "source_sha256": "07cd5d92925f6fab2c1132fb1aa41a9c2367542f74973589526605a86d685212",
+  "effective_sha256": "05ad9d357b68c56bd16fcb99c60b887f69bf4a5275f8877d9789c830f87603d6",
+  "removed_cpu_affinity": [
+    {
+      "cpu": "0",
+      "removed_bytes": 71
+    },
+    {
+      "cpu": "1",
+      "removed_bytes": 71
+    }
+  ]
+}

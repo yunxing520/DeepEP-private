@@ -1,0 +1,130 @@
+SUITE_GROUP_BEGIN {"case": "case3", "kind": "performance", "bs": [1, 448], "loads": ["balanced", "p90"]}
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+/data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py:113: UserWarning: Cannot create tensor with interal format while allow_internel_format=False, tensor will be created with base format. (Triggered internally at torch_npu/csrc/aten/common/TensorFactories.cpp:437.)
+  maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+[2026-12-18 10:36:21] [WARNING] [2954462] profiler.py: Profiler won't be using warmup, this can skew profiler results
+[2026-12-18 10:36:34] [INFO] [3023086] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_00/1-balanced-arm0-profiler/rank00_2954462_20261218103621290_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023090] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_07/1-balanced-arm0-profiler/rank07_2954469_20261218103621289_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023094] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_12/1-balanced-arm0-profiler/rank12_2954474_20261218103621289_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023104] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_15/1-balanced-arm0-profiler/rank15_2954477_20261218103621289_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023108] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_14/1-balanced-arm0-profiler/rank14_2954476_20261218103621293_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023114] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_02/1-balanced-arm0-profiler/rank02_2954464_20261218103621288_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023113] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_04/1-balanced-arm0-profiler/rank04_2954466_20261218103621289_ascend_pt
+||||[2026-12-18 10:36:34] [INFO] [3023137] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_05/1-balanced-arm0-profiler/rank05_2954467_20261218103621289_ascend_pt
+|[2026-12-18 10:36:34] [INFO] [3023157] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_09/1-balanced-arm0-profiler/rank09_2954471_20261218103621290_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023163] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_13/1-balanced-arm0-profiler/rank13_2954475_20261218103621290_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023171] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_11/1-balanced-arm0-profiler/rank11_2954473_20261218103621289_ascend_pt
+||[2026-12-18 10:36:34] [INFO] [3023188] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_03/1-balanced-arm0-profiler/rank03_2954465_20261218103621289_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023198] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_08/1-balanced-arm0-profiler/rank08_2954470_20261218103621290_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023199] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_06/1-balanced-arm0-profiler/rank06_2954468_20261218103621292_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023204] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_01/1-balanced-arm0-profiler/rank01_2954463_20261218103621290_ascend_pt
+[2026-12-18 10:36:34] [INFO] [3023203] profiler.py: Start parsing profiling data in sync mode at: /data03/rrh/code/improve/DeepEP-gpt/analysis/r32-20261218/output/suite-run5/performance/case3/rank_10/1-balanced-arm0-profiler/rank10_2954472_20261218103621291_ascend_pt
+|||||||||////////////////--------[2026-12-18 10:36:36] [INFO] [3023148] profiler.py: CANN profiling data parsed in a total time of 0:00:02.029798
+[2026-12-18 10:36:36] [INFO] [3023141] profiler.py: CANN profiling data parsed in a total time of 0:00:02.033902
+--[2026-12-18 10:36:36] [INFO] [3023153] profiler.py: CANN profiling data parsed in a total time of 0:00:02.031568
+--[2026-12-18 10:36:36] [INFO] [3023252] profiler.py: CANN profiling data parsed in a total time of 0:00:02.011504
+----[2026-12-18 10:36:36] [INFO] [3023213] profiler.py: CANN profiling data parsed in a total time of 0:00:02.031863
+[2026-12-18 10:36:36] [INFO] [3023239] profiler.py: CANN profiling data parsed in a total time of 0:00:02.032518
+[2026-12-18 10:36:36] [INFO] [3023248] profiler.py: CANN profiling data parsed in a total time of 0:00:02.031481
+[2026-12-18 10:36:36] [INFO] [3023319] profiler.py: CANN profiling data parsed in a total time of 0:00:02.012973
+[2026-12-18 10:36:36] [INFO] [3023322] profiler.py: CANN profiling data parsed in a total time of 0:00:02.012604
+[2026-12-18 10:36:36] [INFO] [3023348] profiler.py: CANN profiling data parsed in a total time of 0:00:02.012871
+[2026-12-18 10:36:36] [INFO] [3023302] profiler.py: CANN profiling data parsed in a total time of 0:00:02.031960
+[2026-12-18 10:36:36] [INFO] [3023313] profiler.py: CANN profiling data parsed in a total time of 0:00:02.032198
+[2026-12-18 10:36:36] [INFO] [3023327] profiler.py: CANN profiling data parsed in a total time of 0:00:02.031408
+[2026-12-18 10:36:36] [INFO] [3023340] profiler.py: CANN profiling data parsed in a total time of 0:00:02.032491
+[2026-12-18 10:36:36] [INFO] [3023333] profiler.py: CANN profiling data parsed in a total time of 0:00:02.035339
+[2026-12-18 10:36:36] [INFO] [3023359] profiler.py: CANN profiling data parsed in a total time of 0:00:02.033483
+[2026-12-18 10:36:36] [INFO] [3023086] profiler.py: All profiling data parsed in a total time of 0:00:02.860350
+[2026-12-18 10:36:36] [INFO] [3023094] profiler.py: All profiling data parsed in a total time of 0:00:02.858773
+[2026-12-18 10:36:36] [INFO] [3023090] profiler.py: All profiling data parsed in a total time of 0:00:02.881601
+[2026-12-18 10:36:36] [INFO] [3023108] profiler.py: All profiling data parsed in a total time of 0:00:02.881115
+[2026-12-18 10:36:36] [INFO] [3023114] profiler.py: All profiling data parsed in a total time of 0:00:02.880241
+[2026-12-18 10:36:36] [INFO] [3023137] profiler.py: All profiling data parsed in a total time of 0:00:02.865718
+[2026-12-18 10:36:36] [INFO] [3023104] profiler.py: All profiling data parsed in a total time of 0:00:02.899275
+[2026-12-18 10:36:36] [INFO] [3023157] profiler.py: All profiling data parsed in a total time of 0:00:02.877012
+[2026-12-18 10:36:36] [INFO] [3023198] profiler.py: All profiling data parsed in a total time of 0:00:02.870783
+[2026-12-18 10:36:36] [INFO] [3023113] profiler.py: All profiling data parsed in a total time of 0:00:02.917306
+[2026-12-18 10:36:36] [INFO] [3023204] profiler.py: All profiling data parsed in a total time of 0:00:02.881101
+[2026-12-18 10:36:36] [INFO] [3023163] profiler.py: All profiling data parsed in a total time of 0:00:02.898356
+[2026-12-18 10:36:36] [INFO] [3023188] profiler.py: All profiling data parsed in a total time of 0:00:02.892964
+[2026-12-18 10:36:36] [INFO] [3023199] profiler.py: All profiling data parsed in a total time of 0:00:02.886279
+[2026-12-18 10:36:36] [INFO] [3023171] profiler.py: All profiling data parsed in a total time of 0:00:02.897826
+[2026-12-18 10:36:36] [INFO] [3023203] profiler.py: All profiling data parsed in a total time of 0:00:02.914236
+{"bs": 1, "load": "balanced", "arm": 0, "candidate": false, "fragment": true, "fragment_batch": 4, "fragment_phase_split": true, "fragment_ready_cache": true, "baseline_phase_split": true, "baseline_ready_cache": true, "fragment_phase0_cores": 17, "fragment_route_adaptive": true, "fragment_route_shortcut": true, "fragment_active_reset": true, "fragment_bounded_reset": false, "fragment_activation_prefetch": false, "baseline_active_reset": true, "baseline_bounded_reset": false, "baseline_route_shortcut": true, "phase_cores_options": [[28, 28], [17, 11]], "phase_cores": [17, 11], "baseline_phase_cores": [17, 11], "baseline_fragment": true, "selected_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.so", "profile": {"rank_rows": [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8], "expert_rows": [0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0], "rank_hot_share": [0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125], "peak_mean": 1.0, "top20_slots": 77, "top20_share": 0.6015625, "total_active_rows": 128}, "clock_calibration": "replay", "replays": 1, "calls_per_replay": 8, "discard_first_calls_per_replay": 3, "clock_interval_us": 1500000, "discard_granularity": "call within each replay", "combine_mode": "baseline", "combine_prefetch": 2, "dispatch_overlap": false, "dispatch_gather_rows": 1, "dispatch_half_producer": false, "dispatch_half_quantum": 1, "diagnostic_only": true, "static_shape": [3840, 1280, 24, 1], "baseline_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.so", "candidate_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.so", "graph_correct": true, "summary": {"discarded_indices": [0, 1, 2], "rank_max_us": [182.949, 176.779, 177.675, 182.754, 182.784, 50840.615, 193.323, 191.892], "retained_count": 5, "p50_us": 191.892, "p95_us": 40711.156599999995}, "operator_span_summary": {"discarded_indices": [0, 1, 2], "rank_max_us": [182.377, 176.209, 176.997, 182.197, 182.05, 49744.614, 192.294, 191.327], "retained_count": 5, "p50_us": 191.327, "p95_us": 39834.15}, "preparation": ["L2 full read", "D2D independent copy", "CMO unrelated buffer", "CMO activation only", "16384 NOPs", "A5 deadline", "MegaMoE", "completion endpoint"], "acceptance": "待验收：真实算子span与StaticKernel二进制证据需单独核验"}
+[2026-12-18 10:36:37] [WARNING] [2954462] profiler.py: Profiler won't be using warmup, this can skew profiler results
+W1218 10:36:40.762000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/agent/server/api.py:753] Received 15 death signal, shutting down workers
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954462 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954463 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954464 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954465 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954466 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954467 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954468 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954469 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954470 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954471 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954472 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954473 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954474 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954475 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954476 closing signal SIGTERM
+W1218 10:36:40.763000 2954439 usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py:1014] Sending process 2954477 closing signal SIGTERM
+Traceback (most recent call last):
+  File "/usr/local/bin/torchrun", line 8, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/errors/__init__.py", line 367, in wrapper
+    return f(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/run.py", line 1016, in main
+    run(args)
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/run.py", line 1007, in run
+    elastic_launch(
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/launcher/api.py", line 191, in __call__
+    return launch_agent(self._config, self._entrypoint, list(args))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/launcher/api.py", line 362, in launch_agent
+    result = agent.run()
+             ^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/metrics/api.py", line 134, in wrapper
+    result = f(*args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/agent/server/api.py", line 745, in run
+    result = self._invoke_run(role)
+             ^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/agent/server/api.py", line 923, in _invoke_run
+    time.sleep(monitor_interval)
+  File "/usr/local/lib/python3.12/dist-packages/torch/distributed/elastic/multiprocessing/api.py", line 86, in _terminate_process_handler
+    raise SignalException(f"Process {os.getpid()} got signal: {sigval}", sigval=sigval)
+torch.distributed.elastic.multiprocessing.api.SignalException: Process 2954439 got signal: 15
+[ERROR] 2026-12-18-10:36:40 (PID:2954439, Device:-1, RankID:-1) ERR99999 UNKNOWN applicaiton exception

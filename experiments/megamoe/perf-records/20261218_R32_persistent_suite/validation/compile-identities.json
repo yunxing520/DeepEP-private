@@ -1,0 +1,988 @@
+[
+  {
+    "on": false,
+    "shape": null,
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-b4f4b6d7be5ad095fe5f6ce3fda0a82c5a01baad641e4433c25a7420212fe15f.so",
+    "sha256": "7e93c19397bae95541e4189d7fa354a88368eb42b2c57fe4a5f9841a6ac389a9",
+    "manifest": {
+      "shape": null,
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1"
+      ],
+      "headers": {
+        "liquid_fragment.hpp": "f568d6fb708110e8d2fc275a203b6e25df825cb6f672d6f2da68c68bd79225ed"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      1
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4e221e185d415618df80a617754d5b7299a6d17b680165708b25662d54bd627e.so",
+    "sha256": "52f01437797543bd614c645f2736fefc9f7a159cd38cf6493b58c6e5061686d2",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        1
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "073cab7ceb477c2d2f7d0ca3f9d2483f2c9a0683bf55fed14a054bb88144b37c",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "f0e20c89d7d09c6254ec9a61fc6d9a69955d0ce3c6c9611731475342684c0466",
+        "liquid_fragment.hpp": "d6c1d5eb5b2b0d65bbecab117a7edefd6365d270e00ff754a6007581affaeb85"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      2
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-5b4e9966bf3626f39d183be5a8f390eb940355396757ba1d103fcaea63970a3d.so",
+    "sha256": "72a2613acae0584733d76f51f759b53262162cff2756b170f62eb360b0b5544d",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        2
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "5b875ad68ada861aeb35c1b626dc1db78f46dff1667a7582d21974c754c790f9",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "ee43939d2d03fbaac748d4a715bd8f359f1f02fa57c8521a80c11d6e5bb55b0a",
+        "liquid_fragment.hpp": "d6c1d5eb5b2b0d65bbecab117a7edefd6365d270e00ff754a6007581affaeb85"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      4
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-4701f4c78bd63271a8a4ac689545538d715656452b3b6f3832d8d2878fa9d4f6.so",
+    "sha256": "63ff44d54f2b7c69ebe08a65874e5faeab56c647b957d4332d4f3ef0a8c8c500",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        4
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "70e225d7b9599ad8cef573c892b51271d3861fcbaf181f50c088988013259cdb",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "c3c3c0eb3ba2f162ed4ac96c9109f99f14f95adf6d71409e121fbe5df809434f",
+        "liquid_fragment.hpp": "844c9e6906579c215c60dd47c5a69ac00ac5b0bb92f10107385ea5646f05880a"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      8
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-82c3a47ffdbab2b7ad2de18f77748f033197e1ac2f471b0096e098b7d7dacef0.so",
+    "sha256": "90240927e02268cc06f941c32fde30903b903ef3cea4fd725dfd979e2d22fd1e",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        8
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "3c3e7b78ef2fd7309acb089198765c5ddd386888af1ecd096ac0a3f27e904bba",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "280a61b5d454ceb7fd090fa238e15854fadc3b22f8380f6d9c9c95544dd27a35",
+        "liquid_fragment.hpp": "4c8842bb8bb3e8c903063809bc4ad7e4f926c12bcc29c1391a31ef8525ddd58d"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      10
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-a4aceec22c21e2de8be6dd7ec23d505cb0c53b2470149722df0b7818184a3444.so",
+    "sha256": "8c30cb8f10834f733acfa0a99ef6b5712c9254fa12eef3127e444c2510a8228b",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        10
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "c6252ae47173512c22b5429139e5ddd78612740239f3a259fd716a6f061999d0",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "a9fffa016d21d786639b864b94203cdf0305c729a0d11fd6eae06fc080b3d0f0",
+        "liquid_fragment.hpp": "07d21654aad45ac8c087d34750c8ad262204fb666de8779ab592d1a39d07e28d"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      448
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-3fa040c781f84182f7dd4c73fc0af7b82bbd9fb597c8544b116cab9ecf2245a8.so",
+    "sha256": "55f95054533aa64abf316ff95eefe51db1879ea08ab7c7794930e47c3909fef8",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        448
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "610343d24096eed43411c79cd694bfc2fe63efe9c514ca3af549e5131046659c",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "559b605058bc88ea62752b99e9299f6f214c2083de1a98f4321686ea560b0d39",
+        "liquid_fragment.hpp": "3689510adaf0989952e040218bff062741da9c7da076b12d1a54cb71898925ed"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      512
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-fae548426af6ef64233ea3ca9149136e0145d0f0840ec28247b2ea9eee777187.so",
+    "sha256": "7adca5edc605324f0eae3879614329d0e9ecbcff88f0509f8f74a508da1db0f0",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        512
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "9bee65e40c01749862da406a634f67d5628539b8fada32a88b1fc1ee2a6b630b",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "2b55c336d5573da80491120398b2ff1418406f54dea3b1f5be7fa4bd2177743a",
+        "liquid_fragment.hpp": "81ae7eba5beb5c59caf31d8911f8ebe99f46afe0162c09fd225eaad7a892f0be"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      1
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-eb4a7ceefc07eae5d6b56ce408166e7e1547cabeeda0ec48f1d6850b07bbadc1.so",
+    "sha256": "5493e20840611e615da0d4aa49bb1175ae76f614f1485b2c5ebf594c5d34dde2",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        1
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "ae4cc465f3028e4a941020543bbdcb782354dab0af604f2fe6d17086b913854e",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "f3df17b16472d0d704585411331acc4b332759e80412d7296e3192d0aa636096",
+        "liquid_fragment.hpp": "f305839d90956a1c2d283e2884208dff3c7e02f939b3a619233c05a00c31ef14"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      2
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-5503d4bb635a3cefb93f6f61f2cf6b171727745951004d284c258dc6e7b11bee.so",
+    "sha256": "0f0fe6dd7d34d476664e815f61f0b2567b3444ab641e920a7f0ee8a7085d1e38",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        2
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "92fc64cf1b3777fc2a07dfdbc070b8efc084258154706f2c0f4b3b44831e64df",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "928f06ac56b512f20fea1b30ebb054863c9325be25ecae44b722453ed98fd1e5",
+        "liquid_fragment.hpp": "f305839d90956a1c2d283e2884208dff3c7e02f939b3a619233c05a00c31ef14"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      4
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-a6fdc3861be44eae827000122a73e91baa222d7f57b603c5e967cecdf9dd785c.so",
+    "sha256": "39b0eb8901fc4226489160c83faf179d858ea3185372dfe51412b5678dca8a9e",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        4
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "5588abb8dc849905b6e7dbf294b1f442cc1bb8db66c86003fc8e7f4b9cbd0fd7",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "701fd889e84af07320bf79026768b4cbb0a8fcea7e19b93b62bd4bea8c14c744",
+        "liquid_fragment.hpp": "6eb20ed6350e36ad1d1446ecc746f4c7a2a1d81b3e6ec24861fa1628aada6b20"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      8
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-f9889f374ca6ab635186800c466fe39db1e978602bf2df892e53cd342cb76e88.so",
+    "sha256": "2084d23e975da25c279a5402abc09c9ec3bb88301352f89dba2f32605360f748",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        8
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "75850d8778ccec8f6b3f3ce117a5573cfcf1245fb715ed1696d003632094afef",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "945c80b5989109ca32c11cb2985dbbda06a0ee7138d47a78a42762681af2703a",
+        "liquid_fragment.hpp": "81f6fc63fee753ad0852e5f4f25c96c22afe9936499b1229d5a9a4572471bf51"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      10
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-57195de33f54ab54538a6cc152c800c603d1f1f090d853b3f48139f0578488e9.so",
+    "sha256": "4bd8fec00f63a5a076d38f59dbeb25cfc29ac565678d9e0866abd26ed738a13b",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        10
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "a46948329aac7f48ae442a906df48489e80c9186dbb14755ee81234935a20faa",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "044e8ab09e36248655341a083ebcc42abf9eff59ac7b04903ca81f828f57d7de",
+        "liquid_fragment.hpp": "2cc80ebdef71b2e9f6ae807dc5570617e9af247c69eed2828701cf7ba2096040"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      448
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-46e1d7d3e5106d78c537d42c1aeb4cdcecd4392b4ba96fefd5e2329c949529c0.so",
+    "sha256": "d851e8ae383d5093b5cea4c4cdcbe34c1ae885f644190f25422aa4fde823a2f0",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        448
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "20738b3a2907a384dd1dd96ae984e72a8294d399d302fd7cb267df031005db54",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "4dd389e4acadec92c50e5c95d3a9cfcda6f5e2e93db8d1cae594c922d3cd6114",
+        "liquid_fragment.hpp": "9abb791948e8f6bcda58e9997cd82f712879aa811b486061ca394f82bfe71d24"
+      }
+    }
+  },
+  {
+    "on": false,
+    "shape": [
+      4096,
+      1536,
+      40,
+      512
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/output/build/int4/liquid-95cf3d702cfc7f727a65f07f1a37f6cbe9b4bfd994e5d71258ae31934143f27f.so",
+    "sha256": "06227bec6050976ff6c67222770e827f93ef7e9f8c916705d39bcffdfa15615d",
+    "manifest": {
+      "shape": [
+        4096,
+        1536,
+        40,
+        512
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r29-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "1a1bb3cd690dfac98dabba42958239d896950664833201e64f594f08f25a5069",
+        "liquid_gmm.hpp": "8a59237f9c2c2244b9bc331b56c69343f86988a974696f45a4ebfad6fc6ebac1",
+        "exchange.hpp": "70a88c740b74ee39520b00f65fab2dbde90bb6cc12409136892bcdc049b725bc",
+        "liquid_fragment.hpp": "17d18f958df7bd9e8aa4e4273f08b7f56718c99f12478ead351c446ed448b575"
+      }
+    }
+  },
+  {
+    "diagnostic": false,
+    "shape": null,
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/int4/liquid-a12e0610224c97098f8da10814431c37f3e302f21a39156e404de525ecbac6b3.so",
+    "sha256": "7e93c19397bae95541e4189d7fa354a88368eb42b2c57fe4a5f9841a6ac389a9",
+    "manifest": {
+      "shape": null,
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1"
+      ],
+      "headers": {
+        "liquid_fragment.hpp": "f568d6fb708110e8d2fc275a203b6e25df825cb6f672d6f2da68c68bd79225ed"
+      }
+    }
+  },
+  {
+    "diagnostic": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      1
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/int4/liquid-8c90778d5a3228e6024e392be750f7e3c0dd00503e1185f4bacf0f6cb53644af.so",
+    "sha256": "52f01437797543bd614c645f2736fefc9f7a159cd38cf6493b58c6e5061686d2",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        1
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "073cab7ceb477c2d2f7d0ca3f9d2483f2c9a0683bf55fed14a054bb88144b37c",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "f0e20c89d7d09c6254ec9a61fc6d9a69955d0ce3c6c9611731475342684c0466",
+        "liquid_fragment.hpp": "d6c1d5eb5b2b0d65bbecab117a7edefd6365d270e00ff754a6007581affaeb85"
+      }
+    }
+  },
+  {
+    "diagnostic": true,
+    "shape": [
+      3840,
+      1280,
+      24,
+      1
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/timing/timing-dc66602a5c97723c1659529d264248672e589c976bdb2e9704818c5da2e3ce9c.so",
+    "sha256": "d6b20c80e4027b42b04f27cb4d1ebc15975fd01051d7f756dcaaff47dae652bb",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        1
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "normal_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/int4/liquid-8c90778d5a3228e6024e392be750f7e3c0dd00503e1185f4bacf0f6cb53644af.so",
+      "normal_sha256": "52f01437797543bd614c645f2736fefc9f7a159cd38cf6493b58c6e5061686d2",
+      "diagnostic_only": true,
+      "semantics": "Scalar observation envelopes; submission is not engine busy time",
+      "headers": {
+        "liquid_fragment.hpp": "d6c1d5eb5b2b0d65bbecab117a7edefd6365d270e00ff754a6007581affaeb85",
+        "liquid.hpp": "073cab7ceb477c2d2f7d0ca3f9d2483f2c9a0683bf55fed14a054bb88144b37c",
+        "liquid_fragment_timer.hpp": "ec6a84494fcf1847a20bc51a90db898d666a0f136b0289a8e563b304bcdc8cd2",
+        "liquid.asc": "f254c56947e08164bb2b13a486fa55003c34f52c7b3b274fd4b13d4e7ef9bf14",
+        "exchange.hpp": "f0e20c89d7d09c6254ec9a61fc6d9a69955d0ce3c6c9611731475342684c0466",
+        "liquid_fragment_timing.hpp": "baddf88c4a2376b956ce96ef70029ce2c0f6f524862f93f4bf95a2a3bc2319d4",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe"
+      }
+    }
+  },
+  {
+    "diagnostic": false,
+    "shape": [
+      3840,
+      1280,
+      24,
+      448
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/int4/liquid-1fec2186621f10ebef90d7e2637be7b1aa7c5e2cdc9c7c289cc1c51ab033d9cf.so",
+    "sha256": "55f95054533aa64abf316ff95eefe51db1879ea08ab7c7794930e47c3909fef8",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        448
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "headers": {
+        "liquid.hpp": "610343d24096eed43411c79cd694bfc2fe63efe9c514ca3af549e5131046659c",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe",
+        "exchange.hpp": "559b605058bc88ea62752b99e9299f6f214c2083de1a98f4321686ea560b0d39",
+        "liquid_fragment.hpp": "3689510adaf0989952e040218bff062741da9c7da076b12d1a54cb71898925ed"
+      }
+    }
+  },
+  {
+    "diagnostic": true,
+    "shape": [
+      3840,
+      1280,
+      24,
+      448
+    ],
+    "path": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/timing/timing-d9ad92ca50b3d298b4c7125cd0ee52cb0efb6d1bfb32c71a2e209841a58ee851.so",
+    "sha256": "5f38a1ea483a6fe40fcab7bcadd16f059ba034375bcf9885236e50314cd9b7d7",
+    "manifest": {
+      "shape": [
+        3840,
+        1280,
+        24,
+        448
+      ],
+      "compiler": "/usr/local/Ascend/cann-9.2.T101/bin/bisheng",
+      "flags": [
+        "--npu-arch=dav-3510",
+        "-O2",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-DDEEPEP_LIQUID_STATIC=1",
+        "-I/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/runtime-source/experiments/megamoe/csrc",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/include",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device",
+        "-I/data03/rrh/code/megamoe-opt/20261215-ep16/cv-grid/python/deep_ep/_kernel_src/shmem/src/device_simt",
+        "-std=c++17",
+        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1",
+        "-DDEEPEP_MEGAMOE_URMA=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_PHASE0_CORES=17",
+        "-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1",
+        "-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1",
+        "-DDEEPEP_LIQUID_FIXED_SHAPE=1"
+      ],
+      "normal_library": "/data03/rrh/code/improve/DeepEP-gpt/analysis/r30-20261218/output/build/int4/liquid-1fec2186621f10ebef90d7e2637be7b1aa7c5e2cdc9c7c289cc1c51ab033d9cf.so",
+      "normal_sha256": "55f95054533aa64abf316ff95eefe51db1879ea08ab7c7794930e47c3909fef8",
+      "diagnostic_only": true,
+      "semantics": "Scalar observation envelopes; submission is not engine busy time",
+      "headers": {
+        "liquid_fragment.hpp": "3689510adaf0989952e040218bff062741da9c7da076b12d1a54cb71898925ed",
+        "liquid.hpp": "610343d24096eed43411c79cd694bfc2fe63efe9c514ca3af549e5131046659c",
+        "liquid_fragment_timer.hpp": "ec6a84494fcf1847a20bc51a90db898d666a0f136b0289a8e563b304bcdc8cd2",
+        "liquid.asc": "f254c56947e08164bb2b13a486fa55003c34f52c7b3b274fd4b13d4e7ef9bf14",
+        "exchange.hpp": "559b605058bc88ea62752b99e9299f6f214c2083de1a98f4321686ea560b0d39",
+        "liquid_fragment_timing.hpp": "38993d71d6d9e1a129f35ccc02ca0ca7e6f3eb20c584958d550850f49fe3a871",
+        "liquid_gmm.hpp": "28a59c55fd8a2724f9fc3771eac57cdcd4084df258ac5cedea7b3f601aeb0dfe"
+      }
+    }
+  }
+]

@@ -1,0 +1,25 @@
+{
+  "kind": "Suite never initialized",
+  "source": "run/suite-status.json",
+  "error": "No suite-status.json in terminal collection",
+  "observation": {
+    "at": "2026-12-18T12:07:17.062216+00:00",
+    "wrapper_alive": false,
+    "lease_tail": [
+      "SUITE_DEVICE_LOCK_ACQUIRED session=20261218T104345Z-3049631 pid=3049631",
+      "EP16 not idle or healthy"
+    ],
+    "device_snapshot_complete": true,
+    "idle": 0,
+    "healthy": 16,
+    "other_ranks": 16,
+    "live_device_snapshot": {
+      "returncode": 0,
+      "healthy": 16,
+      "idle": 1,
+      "external_diag_ranks": 15
+    },
+    "perf_arm_reports_rank0": 0,
+    "scalar_reports_rank0": 0
+  }
+}
