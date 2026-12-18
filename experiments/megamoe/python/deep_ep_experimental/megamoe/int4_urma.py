@@ -27,6 +27,8 @@ class UrmaKernels(LiquidKernels):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
+            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_int] * 3
+            self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
             self.lib.liquid_pack_dispatch.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3
@@ -41,7 +43,7 @@ class UrmaKernels(LiquidKernels):
             for function in (
                 self.lib.liquid_route, self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
                 self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
-                self.lib.liquid_combine,
+                self.lib.liquid_gmm_activation, self.lib.liquid_combine,
             ):
                 function.argtypes = [*function.argtypes, ctypes.c_void_p]
 
@@ -153,9 +155,18 @@ class UrmaPlan:
         if kernels.fused and not self.small:
             # GMM1 and its epilogue are the last readers of the gathered
             # rows. Reuse both buffers for the eight disjoint return cuts.
-            qa, sa = kernels.project(
-                rx_q, rx_s, weights.w1, groups, row_experts, weights.w2.smooth, trace_args=trace_args,
+            intermediate = buf.intermediate_hidden
+            qa = rx_q.new_empty((rows, intermediate))
+            sa = torch.empty_like(rx_s)
+            first_dot = index.new_empty((rows, 2 * intermediate))
+            completion = index.new_empty((8, 32))
+            lib.liquid_gmm_activation(
+                torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
+                weights.w1.params.data_ptr(), groups.data_ptr(), first_dot.data_ptr(), weights.w1.scales.data_ptr(),
+                rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
+                completion.data_ptr(), local, 2 * intermediate, width, *trace_args,
             )
+            del first_dot, completion
             dot = kernels.matmul(qa, weights.w2, groups, trace_args=trace_args)
             tx = rx_q, rx_s
             lib.liquid_return(

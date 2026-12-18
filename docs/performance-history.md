@@ -2,6 +2,28 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-18 · EP16 现有 GMM1 与 SwiGLU 融合快照（R5）
+
+从 `94079b6` 保存工作区原有三份源文件，`git diff` 的 SHA-256 为 `7a8f09555eb545be1f63b7e80d462e011c32733ccd3a8ed20278242a43ca0ac2`。`liquid_gmm.hpp` 的每个 MIX 组由 AIV0 解包完整 K256，AIC 做矩阵乘，AIV1 等 8 段 FIX 就绪后分段计算 SwiGLU 和量化。`liquid.hpp` 支持指定投影的 worker 范围，`int4_urma.py` 连接静态大批量入口。保留此提交作为独立回退点。
+
+临时抽测使用 [DC/Mega 范式](../AGENTS.md)，文件 SHA-256 `04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67`。Ascend 950PR × 16，CANN 9.2.T101，驱动 25.9.0，Python 3.11，torch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。BF16 输入，Liquid W4A8，TopK 8，容量 512，case3 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。`urma_static` 全前向 ACLGraph，StaticKernel 开，SuperKernel 关。循环外分配，单流 128 MiB L2 分核读、D2D 和 CMO，回载输入，64 KiB NOP，A5 校时后设备等待，事件计时。每点 23 次，丢弃前 3 次，每轮取 16 卡最大值。表中为 p50 / p95（µs），延迟变化为候选 p50 / 基线 p50 − 1。
+
+工作区 `../improve/DeepEP-gpt6.3/performance/ep16-overlap-GzFPQRba`（下称 `$LAB`）的 `bench.py` 固定地址切换均衡与合成 P99 路由，输入种子 `20261207 + rank + BS`，P99 种子 `20261207 + BS`。BS448 均衡每卡 3584 行，P99 峰均比 1.7001，热点占比 51.40%，前 20% 专家占比分别为 87.72% / 88.43%。从各自 `experiments/megamoe` 运行，基线目录为 `$LAB/baseline`。原始文件为 `$LAB/dec18{base,r5}.jsonl`。
+
+```bash
+bash "$LAB/shared.sh" run dec18base "$LAB/bench.py" dec18base --cases case3 case4 --bs 1 448 512 --iters 20 --lead 200000
+bash "$LAB/shared.sh" run dec18r5 "$LAB/bench.py" dec18r5 --bs 448 --iters 20 --lead 200000
+```
+
+| BS448 | 基线 | R5 | 延迟变化 |
+| --- | ---: | ---: | ---: |
+| case3 balanced | 468.11 / 486.30 | 433.25 / 741.33 | -7.45% |
+| case3 p99 | 717.01 / 719.81 | 731.73 / 2065.10 | +2.05% |
+| case4 balanced | 662.45 / 835.88 | 620.17 / 633.30 | -6.38% |
+| case4 p99 | 951.53 / 956.49 | 909.07 / 912.78 | -4.46% |
+
+四点末轮全部 rank 与 CPU Golden 逐元素相等，放行偏差最大 0.007 µs。case3 P99 回退，其中一次耗时 27342.24 µs，保留全部有效样本。`$LAB/testR5case3.log` 另有 case3 BS1、10、448、449、480、511、512 的变路由图验证。未做全看板。CostModel `R0.txt` 和 `R5.txt` 的 `missing_profile_ops` 为空，R5 的跨核轮询模型预测 1131.31 µs，超过整个均衡前向的实测中位数，不能据此估算融合收益。
+
 ## 2026-12-17 · MegaMoE Liquid W4A8 EP16
 
 保留 15:07 快照中的分组路由、GMM 预取、四级流水和合并回传。代码基线为 `73c043f`，本次提交的 `experiments/megamoe` 目录对应 Git 树 `022c1164e45da6af7bbbe33b67fce3ff8acf5add`。

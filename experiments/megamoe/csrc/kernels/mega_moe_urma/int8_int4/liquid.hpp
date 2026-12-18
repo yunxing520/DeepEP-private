@@ -308,11 +308,12 @@ template <int stage>
 __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
-    __gm__ int32_t* destinations, int begin, int end, int width)
+    __gm__ int32_t* destinations, int begin, int end, int width,
+    int worker = GetBlockIdx(), int workers = GetBlockNum())
 {
     const int rows = end - begin;
-    const int first = begin + rows * GetBlockIdx() / GetBlockNum();
-    const int limit = begin + rows * (GetBlockIdx() + 1) / GetBlockNum();
+    const int first = begin + rows * worker / workers;
+    const int limit = begin + rows * (worker + 1) / workers;
     if (first == limit) return;
     const int inputWidth = stage == Activation ? width * 2 : width;
     TPipe pipe;

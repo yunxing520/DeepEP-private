@@ -10,12 +10,17 @@ constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
 constexpr uint32_t metaBytes = tile * 2;
-constexpr uint32_t inputBytes = packedBytes + metaBytes;
+template <bool single>
+struct WeightLayout {
+    static constexpr uint32_t outputBytes = single ? tileBytes : halfBytes;
+    static constexpr uint32_t packedSize = outputBytes / 2;
+    static constexpr uint32_t inputBytes = packedSize + metaBytes;
+};
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
 constexpr uint32_t maxBanks = 4;
 static_assert(2 * stages * tileBytes <= 512 * 1024);
-static_assert(maxBanks * (inputBytes + halfBytes) <= 248 * 1024);
+
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
 
 // Each AIV owns four contiguous K32 planes of [K32, N256, 32].
@@ -47,11 +52,12 @@ __simd_callee__ inline void ExpandPlane(
         reinterpret_cast<RegTensor<uint8_t>&>(value), dst, bytes);
 }
 
-__simd_vf__ inline void ExpandK128(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
+template <bool single>
+__simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
     auto bytes = CreateMask<uint8_t, MaskPattern::ALL>();
     auto pairs = CreateMask<uint16_t, MaskPattern::ALL>();
-    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + packedBytes);
+    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + WeightLayout<single>::packedSize);
     RegTensor<uint8_t> low, high, nibbles;
     RegTensor<int8_t> shifts;
     RegTensor<uint16_t> meta, step, offset, byteMask, signBits;
@@ -74,41 +80,50 @@ __simd_vf__ inline void ExpandK128(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
         ExpandPlane<1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<2>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<3>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+        if constexpr (single) {
+            ExpandPlane<4>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+            ExpandPlane<5>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+            ExpandPlane<6>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+            ExpandPlane<7>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
+        }
     }
 }
 
-template <uint32_t banks>
+template <uint32_t banks, bool single>
 __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
                                   uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
 {
-    const uint32_t producer = get_subblockid();
+    using Layout = WeightLayout<single>;
+    const uint32_t producer = single ? 0 : get_subblockid();
     const uint32_t bank = sequence % banks;
-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * inputBytes);
+    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
-                         1, packedBytes, 0, 0, false, policy, 0, 0);
-    copy_gm_to_ubuf_align_v2(input + packedBytes, params + weightTile * metaBytes,
+                         1, Layout::packedSize, 0, 0, false, policy, 0, 0);
+    copy_gm_to_ubuf_align_v2(input + Layout::packedSize, params + weightTile * metaBytes,
                              0, 1, metaBytes, 0, 0, false, 0, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 
-template <uint32_t banks>
+template <uint32_t banks, bool single>
 __aicore__ inline void Produce(uint32_t sequence)
 {
-    const uint32_t producer = get_subblockid();
+    using Layout = WeightLayout<single>;
+    const uint32_t producer = single ? 0 : get_subblockid();
     const uint32_t bank = sequence % banks;
+    static_assert(banks * (Layout::inputBytes + Layout::outputBytes) <= 248 * 1024);
     const uint32_t slot = sequence % stages;
-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * inputBytes);
-    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * inputBytes + bank * halfBytes);
+    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * Layout::inputBytes + bank * Layout::outputBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
-    ExpandK128(input, output);
+    ExpandWeight<single>(input, output);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
     asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
-    copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+    copy_ubuf_to_cbuf(l1, output, 0, 1, Layout::outputBytes / 32, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
 }
@@ -126,6 +141,7 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
 }
 
+template <bool single>
 __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group)
 {
     const uint32_t slot = sequence % stages;
@@ -139,9 +155,9 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
-        asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
+        if (!single || part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
-        asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(part, emptyFlag + slot));
+        if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(part);
         // Only the last K128 product releases this tile to the NZ-to-ND store.
@@ -154,14 +170,47 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 }
 #endif
 
-template <uint32_t banks>
-__global__ __aicore__ void LiquidGmm(
+constexpr int parts = 8;
+constexpr int readyStride = 128 / sizeof(int32_t);
+constexpr int firstFixFlag = 8;
+
+#ifdef __DAV_C310_VEC__
+// AIV1 consumes complete row ranges. Every Cube publishes one FIX event per
+// part, including empty ranges, and never waits for the vector epilogue.
+__aicore__ inline void Activate(__gm__ int32_t* dot, __gm__ int64_t* ends, int experts, int width,
+    __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds, __gm__ float* smooth,
+    __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion LIQUID_TRACE_PARAM)
+{
+    const int worker = get_block_idx();
+    const int workers = get_block_num();
+    int row = 0;
+    LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
+    for (int part = 0; part < parts; ++part) {
+        asc_sync_intra_wait(PIPE_MTE2, firstFixFlag + part);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+        auto* ready = completion + part * readyStride;
+        AscendC::AtomicAdd(ready, 1);
+        while (AscendC::ReadGmBypassDCache(ready) < workers) {}
+        const int end = ends[(part + 1) * experts / parts - 1];
+        LIQUID_TRACE_MARK(3 + 2 * part);
+        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes, scales,
+                                            nullptr, row, end, width, worker, workers);
+        LIQUID_TRACE_MARK(4 + 2 * part);
+        row = end;
+    }
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(timer.record + 2, static_cast<int64_t>(parts));
+#endif
+}
+#endif
+
+template <uint32_t banks, bool single>
+__aicore__ inline void RunGmm(
     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
     __gm__ int32_t* dot, uint32_t experts, uint32_t n, uint32_t k LIQUID_TRACE_PARAM)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-    asc_init();
 #ifdef DEEPEP_LIQUID_TRACE
     // N is 2I for FC1 and H for FC2. Each logical group has one Cube and two vector producers.
     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
@@ -176,7 +225,7 @@ __global__ __aicore__ void LiquidGmm(
     for (uint32_t slot = 0; slot < stages; ++slot) {
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
         asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
-        asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
+        if constexpr (!single) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
     }
     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bank);
     AscendC::SetMMRowMajor();
@@ -191,6 +240,9 @@ __global__ __aicore__ void LiquidGmm(
     // within the kernel, so adjacent ends can share a cache line.
     const uint32_t columns = n / tile;
     const uint32_t groups = k / tile;
+#ifdef __DAV_C310_CUBE__
+    uint32_t part = 0;
+#endif
     uint32_t task = get_block_idx();
     uint32_t sequence = 0;
     uint32_t begin = 0;
@@ -210,16 +262,16 @@ __global__ __aicore__ void LiquidGmm(
             // streaming B leaves more L2 space for the shared activations.
             const auto policy = experts == 40 && rowTiles > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                               : asc_load_l2_cache_mode::NOTALLOC_KEEP;
-            LoadWeight<banks>(packed, params, startTile, sequence, policy);
+            LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
 #endif
             // Preload the next K tile on both sides of the MIX group.
             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
 #ifdef __DAV_C310_VEC__
-                if (g + 1 < groups) LoadWeight<banks>(packed, params, startTile + g + 1, sequence + 1, policy);
-                Produce<banks>(sequence);
+                if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+                Produce<banks, single>(sequence);
 #else
                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
-                Consume(k, m, sequence, g);
+                Consume<single>(k, m, sequence, g);
 #endif
             }
 #ifdef __DAV_C310_CUBE__
@@ -233,6 +285,14 @@ __global__ __aicore__ void LiquidGmm(
 #endif
 #endif
         }
+#ifdef __DAV_C310_CUBE__
+        if constexpr (single) {
+            if (e + 1 == (part + 1) * experts / parts) {
+                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + part));
+                ++part;
+            }
+        }
+#endif
         task -= tasks;
         begin = end;
     }
@@ -254,7 +314,52 @@ __global__ __aicore__ void LiquidGmm(
 #endif
 #endif
 }
+
+template <uint32_t banks>
+__global__ __aicore__ void LiquidGmm(
+    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+    __gm__ int32_t* dot, uint32_t experts, uint32_t n, uint32_t k LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+    asc_init();
+#endif
+    RunGmm<banks, false>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
+}
+
+extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
+    uint32_t experts, uint32_t n, uint32_t k LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+    asc_init();
+#ifdef __DAV_C310_VEC__
+    if (get_subblockid() == 1 && get_block_idx() < parts)
+        AscendC::WriteGmBypassDCache(completion + get_block_idx() * readyStride, 0);
+#endif
+    AscendC::SyncAll<false>();
+#ifdef __DAV_C310_VEC__
+    if (get_subblockid() == 1) {
+        Activate(dot, ends, experts, n / 2, channels, rowScales, expertIds, smooth, codes, scales,
+                 completion LIQUID_TRACE_ARG);
+        return;
+    }
+#endif
+    RunGmm<2, true>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
+#endif
+}
 }  // namespace liquid256::gmm
+
+extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
+    int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
+    int8_t* codes, float* scales, int32_t* completion, int experts, int n, int k LIQUID_TRACE_HOST_PARAM)
+{
+    liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+        rowScales, expertIds, smooth, codes, scales, completion, experts, n, k LIQUID_TRACE_ARG);
+}
 
 extern "C" void liquid_gmm(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
                            int64_t* ends, int32_t* dot, int experts, int n, int k LIQUID_TRACE_HOST_PARAM)
