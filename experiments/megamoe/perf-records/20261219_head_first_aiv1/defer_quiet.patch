@@ -1,0 +1,24 @@
+--- /tmp/h4/srv/exchange_head.hpp	2026-12-19 07:29:05
++++ /tmp/h4/srv/exchange_defquiet.hpp	2026-12-19 07:28:40
+@@ -97,6 +97,10 @@
+     __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int peer LIQUID_TRACE_PARAM)
+ {
+     LIQUID_TRACE_SCOPE(TraceStage::Dispatch, get_block_idx());
++    // The previous call's return data left through this queue and nothing may
++    // reuse its source buffers before it has gone. The gather of this call is
++    // the first reuser and runs after this kernel.
++    MegaMoeUrma::Quiet(peer);
+     auto* epoch = LocalEpoch(base, peer);
+     const uint64_t sequence = ReadGmBypassDCache(epoch) + 1;
+     WriteGmBypassDCache(epoch, sequence);
+@@ -900,7 +904,9 @@
+         const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+         PublishEpoch(base, w.rank, peer, returnSignal);
+         LIQUID_TRACE_MARK(8);
+-        MegaMoeUrma::Quiet(peer);
++        // The queue is not drained here: the signal travels behind the payloads,
++        // and the next dispatch waits for the queue before anything reuses the
++        // source buffers (see PostDispatch).
+         LIQUID_TRACE_MARK(4);
+         MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
+     }
