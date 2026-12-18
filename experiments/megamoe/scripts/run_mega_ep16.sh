@@ -5,8 +5,11 @@ mega=$(cd "$(dirname "$0")/.." && pwd)
 workspace=$(cd "$mega/../../.." && pwd)
 lab=${MEGA_LAB:-$workspace/improve/DeepEP-gpt6.3}
 bench=${MOE_COMM_BENCH:-$lab/cache/moe-comm-bench}
-rt=${MEGA_RUNTIME:-$lab/build/ep16-py311}
-site=/usr/local/lib/python3.11/dist-packages
+# MEGA_PYTHON selects the interpreter; the runtime directory holds the deep_ep wheel built for it
+# (runtime/, net/, phase1-shmem.xml), see improve/DeepEP-glm/build/ep16-py312/build.sh.
+py=${MEGA_PYTHON:-python3.12}
+rt=${MEGA_RUNTIME:-$lab/build/ep16-py312}
+site=$("$py" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
 source /usr/local/Ascend/cann/set_env.sh
 export PYTHONPATH="$mega/python:$rt/runtime:$bench/src:${PYTHONPATH:-}"
 export LD_LIBRARY_PATH="$workspace/rrh-alt-ep32-20261210/runtime-libs:$rt/net/usr/lib/x86_64-linux-gnu:$rt/runtime/deep_ep/.libs:$site/torch/lib:$site/torch_npu/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:$LD_LIBRARY_PATH"
@@ -18,7 +21,7 @@ export ASCEND_PROCESS_LOG_PATH="$lab/logs/ep16" SHMEM_LOG_PATH="$lab/logs/ep16/s
 export DEEPEP_MEGAMOE_INT4_CACHE="$lab/cache/ep16-static"
 cd "$mega"
 if [[ ${1:-} == --help ]]; then
-    exec python3.11 tests/w4a8/bench_mega_ep16.py --help
+    exec "$py" tests/w4a8/bench_mega_ep16.py --help
 fi
 for file in "$bench/src/moe_comm_bench/clock_align.py" "$rt/phase1-shmem.xml" "$rt/runtime/deep_ep/_build_info.json"; do
     if [[ ! -f $file ]]; then
@@ -43,7 +46,7 @@ fi
 echo "EP16 output $output"
 if [[ ${1:-} == --prepare-only ]]; then
     shift
-    exec python3.11 tests/w4a8/bench_mega_ep16.py "$output" --prepare-only "$@"
+    exec "$py" tests/w4a8/bench_mega_ep16.py "$output" --prepare-only "$@"
 fi
 command -v npu-smi >/dev/null
 exec 8>"$workspace/improve/DeepEP-gpt/tmp/phase1-v10-ep16.lock"
@@ -60,5 +63,5 @@ done
 exec timeout -k 30 1200 unshare --mount --propagation private bash -ec '
     mount --bind "$1" /var/run/ascend-topologyd/virtualTopology.xml
     shift
-    exec python3.11 -m torch.distributed.run --standalone --nproc-per-node=16 --max-restarts=0 tests/w4a8/bench_mega_ep16.py "$@"
-' ep16 "$rt/phase1-shmem.xml" "$output" "$@"
+    exec "$1" -m torch.distributed.run --standalone --nproc-per-node=16 --max-restarts=0 tests/w4a8/bench_mega_ep16.py "${@:2}"
+' ep16 "$rt/phase1-shmem.xml" "$py" "$output" "$@"
