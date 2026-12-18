@@ -1,0 +1,248 @@
+{
+  "created": "20261218_031906",
+  "git_head": "202cac5",
+  "git_dirty": true,
+  "paradigm": {
+    "document": "DC/Mega performance acceptance paradigm (docs/DC_Mega\u6027\u80fd\u9a8c\u6536\u8303\u5f0f.md)",
+    "order": [
+      "l2_refresh",
+      "input_prefetch",
+      "icache_refresh",
+      "rank_align",
+      "operator"
+    ],
+    "same_stream": false,
+    "acl_graph": true,
+    "super_kernel": false,
+    "static_kernel": "compiled per shape, arguments by value; not confirmed as the CANN StaticKernel mode",
+    "rank_alignment": "A5 clock alignment: calibrate against rank 0, release at a common deadline",
+    "replay_discard": "first iterations of the timed loop",
+    "quick_points": [
+      1,
+      448
+    ],
+    "sweep": "TokenPerRank 1..512: every point up to 16, then every 8",
+    "unbalanced_load": {
+      "peak_to_average": 1.7,
+      "hottest_slot_share": 0.514,
+      "top_fifth_share": 0.875
+    },
+    "switches": {
+      "DEEPEP_URMA_RETURN_CHUNKS": "8",
+      "DEEPEP_URMA_EXPERTS_PER_CHUNK": null,
+      "DEEPEP_LIQUID_STATIC_GMM": null,
+      "DEEPEP_LIQUID_STATIC_EPILOGUE": null,
+      "DEEPEP_LIQUID_STATIC_QUANT": null,
+      "DEEPEP_LIQUID_FUSED_DISPATCH": null,
+      "DEEPEP_URMA_FUSED_DISPATCH_GMM": null,
+      "DEEPEP_URMA_FUSED_CHUNKS": null,
+      "DEEPEP_URMA_FUSED_SLICE": null,
+      "DEEPEP_URMA_FUSED_START": null
+    },
+    "discard_first": 3,
+    "iters": 20,
+    "warmup": 5,
+    "cache": {
+      "library_sha256": "c366c53ebe2db54496cb4a78c00f470b04a42797a1a697fb163e9141fa412c31",
+      "l2_refresh": {
+        "mode": "l2_fill_flush",
+        "steps": [
+          "aic_512b_read",
+          "d2d_copy",
+          "cmo_prefetch"
+        ],
+        "l2_cache_bytes": 134217728,
+        "buffer_bytes": 134227968,
+        "aic_count": 28
+      },
+      "input_prefetch": {
+        "mode": "cmo_prefetch_input"
+      },
+      "icache_refresh": {
+        "mode": "nop_64k_icache_flush",
+        "nop_bytes": 65536,
+        "block_dim": 28
+      }
+    }
+  },
+  "capacity": 512,
+  "environment": {
+    "python": "3.12.3",
+    "torch": "2.12.0+cpu",
+    "torch_npu": "2.12.0.post3.dev20261111",
+    "device": "Ascend950PR_9579",
+    "npu_count": 16
+  },
+  "diagnostic": null,
+  "check": true,
+  "power_warmup": true,
+  "failure": null,
+  "results": [
+    {
+      "rounds": 17,
+      "rank_max_p50_us": 550.4000186920166,
+      "rank_max_p95_us": 591.4095878601073,
+      "rank_max_mean_us": 561.2129989792319,
+      "rank_max_min_us": 545.3969836235046,
+      "rank_p50_us": [
+        489.1200065612793,
+        520.6559896469116,
+        525.5609750747681,
+        526.1510014533997,
+        539.8679971694946,
+        543.4470176696777,
+        543.6099767684937,
+        538.5029911994934,
+        549.5719909667969,
+        543.919026851654,
+        540.6039953231812,
+        541.7649745941162,
+        535.0810289382935,
+        542.4240231513977,
+        536.791980266571,
+        545.153021812439
+      ],
+      "rank_max_samples_us": [
+        554.1290044784546,
+        549.5719909667969,
+        552.9509782791138,
+        554.764986038208,
+        549.2680072784424,
+        549.2690205574036,
+        553.8470149040222,
+        551.181972026825,
+        546.8710064888,
+        545.3969836235046,
+        551.5120029449463,
+        547.0719933509827,
+        737.9879951477051,
+        548.213005065918,
+        550.4000186920166,
+        551.4219999313354,
+        546.763002872467
+      ],
+      "case": "case3",
+      "bs": 448,
+      "load": "balanced",
+      "target_us": 291.42,
+      "met": false,
+      "speedup_vs_target": 0.5294694587629871,
+      "mismatches": 0,
+      "wall_us": 209774.44564996404,
+      "peak_mb": 590.12939453125,
+      "release_skew_us": 0.007,
+      "route_profile": {
+        "rows_per_rank": [
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584,
+          3584
+        ],
+        "peak_to_average": 1.0,
+        "hottest_slot_share": 0.04185267857142857,
+        "top_fifth_share": 0.201416015625
+      },
+      "alignment": {
+        "cycles_per_us": 1000,
+        "lead_us": 200000,
+        "tick_cycles": 1000000,
+        "error_bound_cycles": 0
+      }
+    },
+    {
+      "rounds": 17,
+      "rank_max_p50_us": 826.1200189590454,
+      "rank_max_p95_us": 830.3044199943542,
+      "rank_max_mean_us": 825.921588084277,
+      "rank_max_min_us": 820.9829926490784,
+      "rank_p50_us": [
+        756.5400004386902,
+        782.0000052452087,
+        788.1540060043335,
+        787.1400117874146,
+        818.1260228157043,
+        816.4039850234985,
+        822.1250176429749,
+        813.1020069122314,
+        826.1200189590454,
+        815.3799772262573,
+        818.5529708862305,
+        817.8769946098328,
+        811.290979385376,
+        816.0079717636108,
+        816.5050148963928,
+        818.3069825172424
+      ],
+      "rank_max_samples_us": [
+        830.0300240516663,
+        826.9850015640259,
+        827.7289867401123,
+        823.5859870910645,
+        831.4020037651062,
+        826.0830044746399,
+        826.1200189590454,
+        826.1319994926453,
+        825.1670002937317,
+        826.2500166893005,
+        827.1219730377197,
+        824.3399858474731,
+        823.4859704971313,
+        820.9829926490784,
+        824.7060179710388,
+        823.1440186500549,
+        827.4019956588745
+      ],
+      "case": "case3",
+      "bs": 448,
+      "load": "unbalanced_p99",
+      "target_us": 291.42,
+      "met": null,
+      "speedup_vs_target": 0.35275746055301327,
+      "mismatches": 0,
+      "wall_us": 207663.56644999178,
+      "peak_mb": 596.6923828125,
+      "release_skew_us": 0.007,
+      "route_profile": {
+        "rows_per_rank": [
+          6093,
+          3418,
+          3418,
+          3418,
+          3418,
+          3417,
+          3417,
+          3417,
+          3416,
+          3416,
+          3416,
+          3416,
+          3416,
+          3416,
+          3416,
+          3416
+        ],
+        "peak_to_average": 1.7000558035714286,
+        "hottest_slot_share": 0.5140324963072378,
+        "top_fifth_share": 0.8772495814732143
+      },
+      "alignment": {
+        "cycles_per_us": 1000,
+        "lead_us": 200000,
+        "tick_cycles": 1000000,
+        "error_bound_cycles": 0
+      }
+    }
+  ]
+}
