@@ -2,7 +2,12 @@
 
 // On-chip INT4 -> INT8 grouped matmul ported from DeepEP-gpt6.3 (liquid_gmm.hpp).
 // Change: expertBase lets a call cover a chunk of the experts.
+// Change: DEEPEP_GMM_PRELOAD keeps several weight tiles loading while one is expanded. The ported
+// pipeline issues the next 16 KiB load only after the previous tile was expanded and copied to L1,
+// so two loads per block cover the HBM latency; in the EP16 forward the tiles arrived at about
+// 0.9 us each against 0.34 us in a single-card probe whose weights stayed in L2.
 
+#include <cstdlib>
 #include <kernel_operator.h>
 #include "pipeline_timer.hpp"
 #include <c_api/asc_simd.h>
@@ -14,10 +19,9 @@ constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
 constexpr uint32_t metaBytes = tile * 2;
 constexpr uint32_t inputBytes = packedBytes + metaBytes;
-constexpr uint32_t stages = 3;
 constexpr uint32_t emptyFlag = 4;
-static_assert(2 * stages * tileBytes <= 512 * 1024);
-static_assert(2 * (inputBytes + halfBytes) <= 248 * 1024);
+// L1 slots of the fused dispatch kernel, which keeps the ported pipeline (see the wrappers below).
+constexpr uint32_t stages = 3;
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
 
 // Each AIV owns four contiguous K32 planes of [K32, N256, 32].
@@ -79,39 +83,64 @@ __simd_vf__ inline void ExpandK128(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
     }
 }
 
-__aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params,
-                               uint32_t weightTile, uint32_t sequence)
+// One K256 weight tile is two K128 halves, one per producer; this loads one half into a UB bank.
+template <uint32_t banks>
+__aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
+                                  uint32_t weightTile, uint32_t sequence)
 {
-    const uint32_t producer = get_subblockid();
-    const uint32_t bank = sequence % 2;
-    const uint32_t slot = sequence % stages;
+    const uint32_t bank = sequence % banks;
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * inputBytes);
-    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(2 * inputBytes + bank * halfBytes);
-    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
     // Cache control 5 (not-alloc, clean): every weight tile streams through once per forward and is read by
     // at most two blocks, so it does not need to stay in L2. Measured on one card at 24 experts x 299 rows:
     // the FC2 matmul drops from 46 to 31 us, the FC1 matmul is unchanged (profiling/gmm_variant_probe.py).
-    copy_gm_to_ubuf_align_v2(input, packed + (2 * weightTile + producer) * packedBytes,
+    copy_gm_to_ubuf_align_v2(input, packed + (2 * weightTile + get_subblockid()) * packedBytes,
                              0, 1, packedBytes, 0, 0, false, 5, 0, 0);
     copy_gm_to_ubuf_align_v2(input + packedBytes, params + weightTile * metaBytes,
                              0, 1, metaBytes, 0, 0, false, 5, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
+}
+
+template <uint32_t banks, uint32_t stages>
+__aicore__ inline void Produce(uint32_t sequence, mega_timer::Meter& meter, bool fineMode)
+{
+    const uint32_t producer = get_subblockid();
+    const uint32_t bank = sequence % banks;
+    const uint32_t slot = sequence % stages;
+    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * inputBytes);
+    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * inputBytes + bank * halfBytes);
+    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+    // Fine mode: the expansion and the copy issue are the compute of a producer; the rest of its
+    // time is waiting for the load, the bank and the L1 slot.
+    if (fineMode) meter.open();
     ExpandK128(input, output);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
     asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
     copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+    if (fineMode) meter.close();
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
+}
+
+// The fused dispatch kernel (exchange.hpp, liquid256::fused) keeps the ported pipeline: its
+// producers interleave the expansion with the gather, one load and one expansion at a time.
+__aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params,
+                               uint32_t weightTile, uint32_t sequence)
+{
+    mega_timer::Meter unused;
+    LoadWeight<2>(packed, params, weightTile, sequence);
+    Produce<2, 3>(sequence, unused, false);
 }
 #endif
 
 #ifdef __DAV_C310_CUBE__
-__aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence, bool first)
+template <uint32_t stages>
+__aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence, bool first,
+                              mega_timer::Meter& meter, bool fineMode)
 {
     const uint32_t slot = sequence % stages;
     const uint32_t mBlocks = (m + 15) / 16;
@@ -126,7 +155,11 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
     for (uint32_t part = 0; part < 2; ++part) {
         auto* left = reinterpret_cast<__ca__ int8_t*>(part * halfBytes);
         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
+        // Fine mode: the time the issue waits for the previous product is the load the matrix
+        // unit put on this pipe; a starved matrix unit returns at once.
+        if (fineMode) meter.open();
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
+        if (fineMode) meter.close();
         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
         asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
@@ -138,12 +171,24 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
 }
+
+__aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence, bool first)
+{
+    mega_timer::Meter unused;
+    Consume<stages>(x, k, m, sequence, first, unused, false);
+}
 #endif
 
-extern "C" __global__ __aicore__ void LiquidGmm(
+// banks: UB banks of one half tile each. stages: K256 weight slots in L1. preload: tiles loading
+// ahead of their expansion; the last L1 slot is reserved for the tile being consumed.
+template <uint32_t banks, uint32_t stages, uint32_t preload>
+__global__ __aicore__ void LiquidGmm(
     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
     __gm__ int32_t* dot, uint32_t experts, uint32_t n, uint32_t k, uint32_t expertBase, __gm__ int64_t* trace, int slot)
 {
+    static_assert(2 * stages * tileBytes <= 512 * 1024);
+    static_assert(banks * (inputBytes + halfBytes) <= 248 * 1024);
+    static_assert(preload < banks);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     mega_timer::mark(trace, slot, 0);
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
@@ -158,7 +203,7 @@ extern "C" __global__ __aicore__ void LiquidGmm(
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(0);
     asc_set_l0c_copy_nz_para(1, 0, 0);
 #else
-    for (uint32_t bank = 0; bank < 2; ++bank) {
+    for (uint32_t bank = 0; bank < banks; ++bank) {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     }
@@ -167,6 +212,9 @@ extern "C" __global__ __aicore__ void LiquidGmm(
     // experts consume neither a task ID nor a slot, including an empty rank.
     const uint32_t columns = n / tile;
     const uint32_t groups = k / tile;
+    const bool fineMode = mega_timer::fine(slot);
+    mega_timer::Meter meter;
+    uint32_t marks = 0;
     uint32_t task = get_block_idx();
     uint32_t sequence = 0;
     uint32_t begin = 0;
@@ -178,14 +226,18 @@ extern "C" __global__ __aicore__ void LiquidGmm(
             const uint32_t col = task % columns;
 #ifdef __DAV_C310_CUBE__
             const uint32_t m = end - row < tile ? end - row : tile;
+            mega_timer::tick(trace, slot, marks, 0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
+#else
+            mega_timer::tick(trace, slot, marks, 0);
 #endif
             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
 #ifdef __DAV_C310_VEC__
                 // Groups are numbered from zero inside the call; expertBase selects the weights.
-                Produce(packed, params, ((e + expertBase) * columns + col) * groups + g, sequence);
+                LoadWeight<banks>(packed, params, ((e + expertBase) * columns + col) * groups + g, sequence);
+                if (sequence >= preload) Produce<banks, stages>(sequence - preload, meter, fineMode);
 #else
-                Consume(x + row * k + g * tile, k, m, sequence, g == 0);
+                Consume<stages>(x + row * k + g * tile, k, m, sequence, g == 0, meter, fineMode);
 #endif
             }
 #ifdef __DAV_C310_CUBE__
@@ -195,21 +247,30 @@ extern "C" __global__ __aicore__ void LiquidGmm(
                 tile, m, n, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                 asc_unit_flag_mode::DISABLE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(0);
+            mega_timer::tick(trace, slot, marks, 1);
+            ++marks;
+#else
+            // All loads of the task are queued and its produces are at most `preload` groups behind.
+            mega_timer::tick(trace, slot, marks, 1);
+            ++marks;
 #endif
         }
         task -= tasks;
         begin = end;
     }
-#ifdef __DAV_C310_CUBE__
-    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
-    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
-    for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
-#else
-    for (uint32_t bank = 0; bank < 2; ++bank) {
+#ifdef __DAV_C310_VEC__
+    for (uint32_t s = sequence > preload ? sequence - preload : 0; s < sequence; ++s) Produce<banks, stages>(s, meter, fineMode);
+    mega_timer::report(trace, slot, meter);
+    for (uint32_t bank = 0; bank < banks; ++bank) {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
     }
     for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
+#else
+    mega_timer::report(trace, slot, meter);
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
+    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
+    for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
 #endif
 #endif
 
@@ -220,5 +281,20 @@ extern "C" __global__ __aicore__ void LiquidGmm(
 extern "C" void liquid_gmm(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
                            int64_t* ends, int32_t* dot, int experts, int n, int k, int expert_base, int64_t* trace, int slot)
 {
-    liquid256::gmm::LiquidGmm<<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k, expert_base, trace, slot);
+    const char* value = getenv("DEEPEP_GMM_PRELOAD");
+    const uint32_t preload = value ? static_cast<uint32_t>(atoi(value)) : 3;
+    switch (preload) {
+        case 0:
+            liquid256::gmm::LiquidGmm<2, 3, 0><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k, expert_base, trace, slot);
+            break;
+        case 1:
+            liquid256::gmm::LiquidGmm<4, 4, 1><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k, expert_base, trace, slot);
+            break;
+        case 2:
+            liquid256::gmm::LiquidGmm<4, 4, 2><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k, expert_base, trace, slot);
+            break;
+        default:
+            liquid256::gmm::LiquidGmm<4, 4, 3><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k, expert_base, trace, slot);
+            break;
+    }
 }

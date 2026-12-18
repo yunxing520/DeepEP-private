@@ -575,121 +575,105 @@ extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* 
         base, srcQ, srcS, dstQ, dstS, ends, groups, index, w, phase, perChunk, chunkStride, trace, slot);
 }
 namespace liquid256 {
-// Vector gather-sum. Each block takes token rows striped by block index. A pass covers
-// slotStep slot rows over the whole hidden width, and passes run in slot order, so every FP32
-// rounding matches the former SIMT version.
-constexpr int slotStep = 4;
-
-class ReduceVec {
-public:
-    __aicore__ inline ReduceVec(__gm__ const uint8_t* data, __gm__ const int8_t* localQ, __gm__ const float* localS,
-                                __gm__ const int32_t* inverse, __gm__ const int32_t* ends, __gm__ const float* weights,
-                                __gm__ bfloat16_t* output, int rank, int slots, int local, int rows, int width,
-                                __gm__ int64_t* trace, int slot)
-        : wireQ_(reinterpret_cast<__gm__ const int8_t*>(data)),
-          wireS_(reinterpret_cast<__gm__ const float*>(data + slots * width)),
-          localQ_(localQ), localS_(localS), inverse_(inverse), weights_(weights), output_(output),
-          rows_(rows), width_(width), trace_(trace), slot_(slot)
-    {
-        begin_ = rank ? ends[rank * local - 1] : 0;
-        end_ = ends[(rank + 1) * local - 1];
-        total_ = ends[16 * local - 1];
-        home_ = rank * slots - begin_;
-        fine_ = mega_timer::fine(slot);
-    }
-
-    __aicore__ inline void Process()
-    {
-        // value_ is the FP32 slot rows and then the weighted terms; out_ is the BF16 round trip
-        // and finally the output staging.
-        pipe_.InitBuffer(codes_, slotStep * width_);
-        pipe_.InitBuffer(value_, slotStep * width_ * 4);
-        pipe_.InitBuffer(sum_, width_ * 4);
-        pipe_.InitBuffer(out_, width_ * 2);
-        pipe_.InitBuffer(mid_, width_ * 2);
-        const bool active = static_cast<int>(GetBlockIdx()) < rows_;
-        for (int row = GetBlockIdx(); row < rows_; row += GetBlockNum()) {
-            for (int pass = 0; pass < 2; ++pass) {
-                const int firstSlot = row * 8 + pass * slotStep;
-                int sources = 0;
-                int origin[slotStep];
-                LocalTensor<int8_t> codes = codes_.Get<int8_t>();
-                for (int slot = firstSlot; slot < firstSlot + slotStep; ++slot) {
-                    // Masked slots sort after every valid row and contribute zero.
-                    const int j = inverse_[slot];
-                    if (j >= total_) continue;
-                    const bool remote = j < begin_ || j >= end_;
-                    GlobalTensor<int8_t> src;
-                    src.SetGlobalBuffer(const_cast<__gm__ int8_t*>(
-                        (remote ? wireQ_ : localQ_) + static_cast<int64_t>(remote ? j : home_ + j) * width_));
-                    DataCopyPad(codes[sources * width_], src, {1U, static_cast<uint32_t>(width_), 0U, 0U, 0U},
-                                {false, 0U, 0U, 0U});
-                    scales_[sources] = remote ? wireS_[j] : localS_[home_ + j];
-                    origin[sources] = slot;
-                    ++sources;
-                }
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                // Fine mode: the vector work of one pass is the compute; the rest is the wait
-                // for the code rows.
-                if (fine_) meter_.open();
-                const LocalTensor<float> value = value_.Get<float>();
-                const LocalTensor<float> sum = sum_.Get<float>();
-                const LocalTensor<bfloat16_t> rounded = out_.Get<bfloat16_t>();
-                if (pass == 0) Duplicate(sum, 0.0f, width_);
-                const LocalTensor<half> mid = mid_.Get<half>();
-                for (int s = 0; s < sources; ++s) {
-                    // int8 -> float goes through half: the direct vector cast is wrong on this device.
-                    Cast(mid, codes[s * width_], RoundMode::CAST_NONE, width_);
-                    Cast(value[s * width_], mid, RoundMode::CAST_NONE, width_);
-                    // Vector scalars must come from a local variable, not a GM expression.
-                    const float scale = scales_[s];
-                    Muls(value[s * width_], value[s * width_], scale, width_);
-                    Cast(rounded, value[s * width_], RoundMode::CAST_RINT, width_);
-                    Cast(value[s * width_], rounded, RoundMode::CAST_NONE, width_);
-                    const float weight = weights_[origin[s]];
-                    Muls(value[s * width_], value[s * width_], weight, width_);
-                    Add(sum, sum, value[s * width_], width_);
-                }
-                if (fine_) meter_.close();
-                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                if (pass == 1) {
-                    Cast(rounded, sum, RoundMode::CAST_RINT, width_);
-                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    GlobalTensor<bfloat16_t> dst;
-                    dst.SetGlobalBuffer(output_ + static_cast<int64_t>(row) * width_);
-                    DataCopyPad(dst, rounded, {1U, static_cast<uint32_t>(width_) * 2U, 0U, 0U, 0U});
-                    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                }
-                // The next pass overwrites the code buffer.
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            }
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        }
-    }
-
-private:
-    TPipe pipe_;
-    TBuf<TPosition::VECCALC> codes_, value_, sum_, out_, mid_;
-    __gm__ const int8_t* wireQ_;
-    __gm__ const float* wireS_;
-    __gm__ const int8_t* localQ_;
-    __gm__ const float* localS_;
-    __gm__ const int32_t* inverse_;
-    __gm__ const float* weights_;
-    __gm__ bfloat16_t* output_;
-    float scales_[slotStep];
-    int rows_, width_;
-    int begin_, end_, total_, home_;
-    __gm__ int64_t* trace_;
-    int slot_;
-    bool fine_;
-    mega_timer::Meter meter_;
-
-public:
-    __aicore__ inline void Report() { mega_timer::report(trace_, slot_, meter_); }
+// Combine ported from DeepEP-gpt6.3 (LiquidCombine). One token's valid contributions are loaded
+// together with their scales and TopK weights, the partial sum stays in FP32 registers, and
+// BF16 rounding precedes the weighting of every slot. Local experts bypass the wire.
+struct ReturnRows {
+    __gm__ int8_t* remoteQ;
+    __gm__ float* remoteScale;
+    __gm__ int8_t* localQ;
+    __gm__ float* localScale;
+    __gm__ int32_t* inverse;
+    __gm__ float* weights;
+    int begin;
+    int end;
+    int valid;
+    int localOffset;
+    int width;
+    int column;
+    int length;
 };
+
+// A queue entry holds eight Q rows, eight independently fetched FP32 scales (one 32-byte block
+// each) and a contiguous row of TopK weights.
+constexpr int metaBytes = 9 * 32;
+
+__aicore__ inline int LoadContributions(const ReturnRows& src, int token,
+                                        AscendC::TQue<AscendC::QuePosition::VECIN, 2>& inputs)
+{
+    auto codes = inputs.AllocTensor<int8_t>();
+    auto meta = codes[8 * src.length].ReinterpretCast<float>();
+    AscendC::GlobalTensor<float> weights;
+    weights.SetGlobalBuffer(src.weights + token * 8);
+    AscendC::DataCopy(meta[64], weights, 8);
+    int active = 0;
+    for (int s = 0; s < 8; ++s) {
+        const int j = src.inverse[token * 8 + s];
+        if (j >= src.valid) continue;
+        const bool local = j >= src.begin && j < src.end;
+        const int row = local ? j + src.localOffset : j;
+        AscendC::GlobalTensor<int8_t> data;
+        AscendC::GlobalTensor<float> scale;
+        data.SetGlobalBuffer((local ? src.localQ : src.remoteQ) + row * src.width + src.column);
+        scale.SetGlobalBuffer((local ? src.localScale : src.remoteScale) + row);
+        AscendC::DataCopy(codes[s * src.length], data, src.length);
+        AscendC::DataCopyPad(meta[s * 8], scale, {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
+        active |= 1 << s;
+    }
+    inputs.EnQue(codes);
+    return active;
+}
+
+#ifdef __DAV_C310_VEC__
+constexpr AscendC::Reg::CastTrait toFloat = {AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::NO_SAT,
+                                             AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+constexpr AscendC::Reg::CastTrait toBf16 = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
+                                            AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+constexpr AscendC::Reg::CastTrait fromBf16 = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
+                                              AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+
+__simd_callee__ inline void RoundBF16(AscendC::Reg::RegTensor<float>& v, AscendC::Reg::MaskReg& mask)
+{
+    using namespace AscendC::Reg;
+    RegTensor<bfloat16_t> rounded;
+    Cast<bfloat16_t, float, toBf16>(rounded, v, mask);
+    Cast<float, bfloat16_t, fromBf16>(v, rounded, mask);
+}
+
+// Keep the partial sum in FP32 registers. Signed shifts extend each packed byte before conversion.
+template <bool masked>
+__simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width)
+{
+    using namespace AscendC;
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    auto* meta = reinterpret_cast<__ubuf__ float*>(codes + 8 * width);
+    for (uint16_t v = 0; v < width / 64; ++v) {
+        RegTensor<float> sum;
+        Duplicate(sum, 0.0f);
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (masked && !(active & (1 << s))) continue;
+            RegTensor<int32_t> code;
+            RegTensor<float> value, scale, weight;
+            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(code),
+                                                         codes + s * width + v * 64);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, meta + s * 8);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, meta + 64 + s);
+            ShiftLefts(code, code, static_cast<int16_t>(24), mask);
+            ShiftRights(code, code, static_cast<int16_t>(24), mask);
+            Cast<float, int32_t, toFloat>(value, code, mask);
+            Mul(value, value, scale, mask);
+            RoundBF16(value, mask);
+            Mul(value, value, weight, mask);
+            Add(sum, sum, value, mask);
+        }
+        RegTensor<bfloat16_t> rounded;
+        Cast<bfloat16_t, float, toBf16>(rounded, sum, mask);
+        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst + v * 64, rounded, mask);
+    }
+}
+#endif
 
 extern "C" __global__ __aicore__ void LiquidReduceUrma(__gm__ uint8_t* base, __gm__ int8_t* localQ,
     __gm__ float* localS, __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ float* weights,
@@ -703,11 +687,53 @@ extern "C" __global__ __aicore__ void LiquidReduceUrma(__gm__ uint8_t* base, __g
     if (flags != nullptr && AscendC::GetBlockIdx() == 0) {
         for (int i = 0; i < flagWords; ++i) AscendC::WriteGmByPassDCache(flags + i, static_cast<int32_t>(0));
     }
-    liquid256::ReduceVec reduce(base + w.Return(), localQ, localS, inverse, ends, weights, y, w.rank, w.slots, w.local,
-                                rows, w.width, trace, slot);
 #ifdef __DAV_C310_VEC__
-    reduce.Process();
-    reduce.Report();
+    const int tokens = w.slots / 8;
+    // For short batches, partition 64-channel vectors across AIVs. Each shard owns a disjoint
+    // output interval and walks all eight slots.
+    const int shards = tokens < blocks / 8 ? 8 : (tokens < blocks ? blocks / tokens : 1);
+    const int shard = AscendC::GetBlockIdx() % shards;
+    const int first = AscendC::GetBlockIdx() / shards;
+    const bool fineMode = mega_timer::fine(slot);
+    mega_timer::Meter meter;
+    if (first < tokens) {
+        const int stride = AscendC::GetBlockNum() / shards;
+        const int vectors = w.width / 64;
+        const int column = (shard * vectors / shards) * 64;
+        const int width = ((shard + 1) * vectors / shards) * 64 - column;
+        const int begin = w.rank ? ends[w.rank * w.local - 1] : 0;
+        auto* inbox = base + w.Return();
+        ReturnRows src{reinterpret_cast<__gm__ int8_t*>(inbox),
+                       reinterpret_cast<__gm__ float*>(inbox + w.slots * w.width),
+                       localQ, localS, inverse, weights, begin, ends[(w.rank + 1) * w.local - 1],
+                       ends[w.Experts() - 1], w.rank * w.slots - begin, w.width, column, width};
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::QuePosition::VECIN, 2> inputs;
+        AscendC::TQue<AscendC::QuePosition::VECOUT, 2> outputs;
+        pipe.InitBuffer(inputs, 2, 8 * width + metaBytes);
+        pipe.InitBuffer(outputs, 2, width * sizeof(bfloat16_t));
+        AscendC::GlobalTensor<bfloat16_t> dst;
+        dst.SetGlobalBuffer(y);
+        int active = LoadContributions(src, first, inputs);
+        for (int token = first; token < tokens; token += stride) {
+            const int current = active;
+            if (token + stride < tokens) active = LoadContributions(src, token + stride, inputs);
+            auto codes = inputs.DeQue<int8_t>();
+            auto out = outputs.AllocTensor<bfloat16_t>();
+            auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
+            auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+            if (fineMode) meter.open();
+            if (current == 255) CombineRow<false>(q, yRow, current, width);
+            else CombineRow<true>(q, yRow, current, width);
+            if (fineMode) meter.close();
+            inputs.FreeTensor(codes);
+            outputs.EnQue(out);
+            auto ready = outputs.DeQue<bfloat16_t>();
+            AscendC::DataCopy(dst[token * w.width + column], ready, width);
+            outputs.FreeTensor(ready);
+        }
+    }
+    mega_timer::report(trace, slot, meter);
 #endif
 
     mega_timer::mark(trace, slot, 1);
