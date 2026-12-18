@@ -1,6 +1,8 @@
 #!/bin/bash
 # The standard scope in one occupation of the device: tests/w4a8/standard_bench.py under torchrun.
-# Usage: [DEEPEP_...=...] tests/w4a8/run_standard.sh [standard_bench.py arguments]
+# Every run gives the regression and the performance data of the eight points; add --trace to also
+# take the fine pipeline trace of the trace cases.
+# Usage: [DEEPEP_...=...] tests/w4a8/run_standard.sh [--trace] [standard_bench.py arguments]
 # Output: a new directory under $DEEPEP_GLM_OUTPUTS (default /data03/rrh/code/improve/DeepEP-glm/performance)
 # with summary.json, stdout.log and trace/.
 #

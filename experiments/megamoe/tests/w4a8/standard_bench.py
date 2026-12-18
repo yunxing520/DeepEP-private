@@ -1,16 +1,18 @@
 """Every scenario of the standard scope in one process, so the device is occupied once.
 
-    DEEPEP_MEGAMOE_TRACE=1 python tests/w4a8/standard_bench.py [--output DIR]
+    DEEPEP_MEGAMOE_TRACE=1 python tests/w4a8/standard_bench.py [--output DIR] [--trace]
 
-Three steps run back to back under one torchrun:
+Two steps run back to back under one torchrun:
   1. the regression of `liquid_ep16.py`: every case on the given batch sizes, ACL graphs included;
-  2. the acceptance paradigm (`bench_liquid_ep16_paradigm.py`) on every case, batch size and load;
-  3. the fine pipeline trace (DEEPEP_MEGAMOE_TRACE=2 behaviour) of the trace cases on every batch
-     size and load.
+  2. the performance data: the acceptance paradigm (`bench_liquid_ep16_paradigm.py`) on every case,
+     batch size and load, with the coarse kernel marks of every iteration.
 
-The default scope is BS 1 and 448, case3 and case4, balanced and unbalanced P90: eight points, and
-the fine trace of case3 on four scenarios. One summary.json holds the three parts; the marks of every
-point are in trace/<case>_bs<n>_<load>/rank*.pt and the fine marks in trace/<...>_fine/rank*.pt.
+With --trace a third step follows: the fine pipeline trace (DEEPEP_MEGAMOE_TRACE=2 behaviour) of
+the trace cases on every batch size and load. It is not part of a plain performance run.
+
+The default scope is BS 1 and 448, case3 and case4, balanced and unbalanced P90: eight points; with
+--trace also the fine trace of case3 on four scenarios. One summary.json holds everything; the marks
+of every point are in trace/<case>_bs<n>_<load>/rank*.pt and the fine marks in trace/<...>_fine/.
 """
 
 import argparse
@@ -76,8 +78,10 @@ def main():
     parser.add_argument("--cases", nargs="+", default=["case3", "case4"], choices=list(SHAPES))
     parser.add_argument("--bs", type=int, nargs="+", default=[1, 448])
     parser.add_argument("--loads", nargs="+", default=["balanced", "unbalanced_p90"], choices=list(paradigm.LOADS))
+    parser.add_argument("--trace", action="store_true",
+                        help="Also take the fine pipeline trace of the trace cases (not needed for performance data)")
     parser.add_argument("--trace-cases", nargs="+", default=["case3"], choices=list(SHAPES),
-                        help="Cases that also get the fine trace; empty for none")
+                        help="Cases that get the fine trace with --trace; empty for none")
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--discard", type=int, default=3, help="Timed iterations dropped first")
@@ -106,7 +110,7 @@ def main():
         dist.barrier()
         if rank == 0:
             print("EP16 PASS", flush=True)
-        # 2 and 3: the points of the paradigm, then the fine trace of the trace cases.
+        # 2: the points of the paradigm; with --trace also 3, the fine trace of the trace cases.
         for case in args.cases:
             if args.power_warmup:
                 paradigm.raise_frequency(torch.device("npu", rank))
@@ -119,7 +123,7 @@ def main():
                         summary["cache"] = cache or summary["cache"]
                         if report is not None:
                             summary["results"].append(report)
-                        if case in args.trace_cases:
+                        if args.trace and case in args.trace_cases:
                             report, _ = measure(prepared, buf, rank, case, bs, load, args, fine=True)
                             if report is not None:
                                 summary["results"].append(report)
@@ -137,7 +141,8 @@ def main():
             created=time.strftime("%Y%m%d_%H%M%S"),
             git_head=os.popen("git rev-parse --short HEAD").read().strip(),
             git_dirty=bool(os.popen("git status --porcelain").read().strip()),
-            scope=dict(cases=args.cases, bs=args.bs, loads=args.loads, trace_cases=args.trace_cases,
+            scope=dict(cases=args.cases, bs=args.bs, loads=args.loads,
+                       trace_cases=args.trace_cases if args.trace else [],
                        iters=args.iters, warmup=args.warmup, discard=args.discard, trace_iters=args.trace_iters),
             paradigm=dict(paradigm.paradigm_info(), discard_first=args.discard, iters=args.iters,
                           warmup=args.warmup, cache=summary.pop("cache")),
