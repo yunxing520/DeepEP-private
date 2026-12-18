@@ -37,6 +37,8 @@ P50，单位 µs，均衡 / 不均衡 P90。基线取 `e889a6e` 在 ubx1 三次�
 | 延时 12 µs | case3 BS448 368.2 / 512.1（ubx1）、368.0 / 511.4（ubx2） | 比 24 µs 慢 5 µs |
 | 延时 18 µs | case3 BS448 366.2 / 513.1（ubx2） | 比 24 µs 慢 3 µs |
 | 延时 30 µs | case3 BS448 369.3 / 512.2（ubx2） | 比 24 µs 慢 6 µs |
+| 延时 21 µs | case3 BS448 364.1 / 503.8（ubx1） | 与 24 µs 的差别在波动范围内，均衡负载略慢 |
+| 延时 27 µs | case3 BS448 365.1 / 513.1（ubx2） | 与 24 µs 的差别在波动范围内，均衡负载略慢 |
 | 延时 36 µs | case3 BS448 376.0 / 510.8（ubx1） | 延时过长，后面的段到得太晚 |
 | RouteLarge 第一遍扫描一次读 4 个专家编号 | Route 窗口 13.6～15.1 µs，基线 12.9～13.8 µs | 没有可分辨的变化，已回退 |
 
@@ -54,10 +56,10 @@ AIV1 参与展开（`LIQUID_HEAD_DUAL`）和发送端屏障（`LIQUID_HEAD_FIRST
 
 - `code_final.patch`：保留的改动，基于 `e889a6e`，涉及 `exchange.hpp`、`int4_urma.py`、`export_liquid_trace.py`。
 - `code_trials.patch`：全部试验开关（发送端屏障、AIV1 参与展开、Route 改动），默认关闭，仅作记录。
-- `data/`：每个版本的 `results.jsonl`（逐 rank、逐 replay 样本）和 `summary.csv`。`baseline_ubx2` 是 `e889a6e` 在 ubx2 的基线；`v1_barrier_ubx1`、`v2_middle_dual_ubx2`、`v3_middle_ubx1|ubx2`、`v4_middle_delay12_ubx1|ubx2`、`delay18_ubx2`、`delay24_*`、`delay30_ubx2`、`delay36_ubx1_partial` 对应第 3 节的各行；`final_*` 是保留的改动，其中 `final_ubx1_h14` 是带打点的运行。
+- `data/`：每个版本的 `results.jsonl`（逐 rank、逐 replay 样本）和 `summary.csv`。`baseline_ubx2` 是 `e889a6e` 在 ubx2 的基线；`v1_barrier_ubx1`、`v2_middle_dual_ubx2`、`v3_middle_ubx1|ubx2`、`v4_middle_delay12_ubx1|ubx2`、`delay18_ubx2`、`delay21_ubx1`、`delay24_*`、`delay27_ubx2`、`delay30_ubx2`、`delay36_ubx1_partial` 对应第 3 节的各行；`final_*` 是保留的改动，其中 `final_ubx1_h14` 是带打点的运行。
 
 ## 6. 没有验证的地方
 
-- 延时 24 µs 是在 12、18、24、30、36 µs 五个取值里选的，24 µs 最好；没有在 20～28 µs 之间继续细扫。
+- 延时 24 µs 是在 12、18、21、24、27、30、36 µs 七个取值里选的，每个取值一到两次运行；21 µs 和 27 µs 与 24 µs 的差别在波动范围内。
 - 不均衡 P90 的收益只有 2～4 µs，接近 BS448 两次运行之间的差别。
 - 在线版本的范式文档没有取得，数字按上传的范式快照测量。
