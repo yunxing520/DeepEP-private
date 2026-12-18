@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Liquid W4A8 · EP16 逐核流水</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#18283e;font:14px system-ui,sans-serif}
+header,main{max-width:1760px;margin:auto;padding:16px 22px}header{display:flex;gap:15px;align-items:center;flex-wrap:wrap}
+h1{font-size:20px;margin:0 auto 0 0}select,input{accent-color:#087f83}select{padding:6px;border:1px solid #b7c5d4;border-radius:6px;background:white;color:inherit}
+main{padding-top:0}#legend{display:flex;flex-wrap:wrap;gap:8px 17px;margin:0 0 12px;font-size:13px}
+i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+#panel{background:white;border:1px solid #d2dae6;border-radius:8px;overflow:auto;max-height:calc(100vh - 206px);min-height:320px}
+#axis{position:sticky;top:0;z-index:2;background:white;border-bottom:1px solid #ccd6e2}#plot{position:relative}
+.line{display:flex;position:relative;height:20px;border-bottom:1px solid #fff}.line:nth-child(3n+1){border-top:1px solid #acbccc}
+.label{position:sticky;left:0;background:#fff;z-index:1;min-width:105px;text-align:center;font:12px/19px monospace;border-right:1px solid #b9c9da}
+.band{flex:1;position:relative;background:#eef2f6;overflow:hidden}.seg{position:absolute;top:1px;bottom:1px;overflow:hidden;white-space:nowrap;color:white;font:11px/17px system-ui;border-right:1px solid #ffffff55;text-align:center}
+.seg:hover{outline:2px solid #172b44;outline-offset:-2px}.tick{position:absolute;color:#495c72;font:11px/20px monospace}
+#status{margin:12px 0 5px;font:13px/1.6 system-ui;min-height:21px}small{color:#53677f;line-height:1.6}label{display:flex;align-items:center;gap:7px}#cursor{position:absolute;top:0;bottom:0;width:1px;pointer-events:none;background:#13223888}
+</style>
+<header><h1>EP16 逐核流水</h1><label>快照<select id="snapshot"></select></label><label>Rank<select id="rank"></select></label><label>放大<input type="range" id="zoom" min="1" max="10" value="1"></label></header>
+<main><div id="legend"></div><div id="panel"><div id="axis"></div><div id="plot"></div></div>
+<div id="status" aria-live="polite"></div>
+<small>每组依次为 AIC、AIV0、AIV1。各 rank 按本地起点对齐。悬停查看区间，点击固定，双击解除。灰色表示该逻辑核没有打点覆盖，硬件可能仍在执行已提交的指令。提交和阶段范围可包含内部等待。</small></main>
+<script>
+const data = /*TRACE_DATA*/;
+const $ = id => document.getElementById(id);
+const colors = {compute:['计算提交','#1365b2'],dequant:['权重反量化','#09877c'],transfer:['搬运与发送','#7555ad'],wait:['等待与同步','#c46217'],drain:['流水排空','#986878'],scope:['阶段范围','#526c89'],empty:['空任务','#acb9c7'],gap:['空闲 / 未覆盖','#e1e7ee']};
+function element(parent,cls,text='') {
+  const item=document.createElement('div'); item.className=cls; item.textContent=text;
+  parent.appendChild(item); return item;
+}
+for(const [name,color] of Object.values(colors)) {
+  const item=document.createElement('span'), swatch=document.createElement('i');
+  swatch.style.background=color; item.append(swatch,name); $('legend').appendChild(item);
+}
+for(const [index,view] of data.entries()) $('snapshot').add(new Option(view.title,index));
+let pinned=false;
+function choose() {
+  const view=data[$('snapshot').value]; $('rank').replaceChildren();
+  view.ranks.forEach((r,i)=>$('rank').add(new Option(String(r.rank).padStart(2,'0')+(r.rank===view.critical?' · 最慢':''),i,false,r.rank===view.critical)));
+  draw();
+}
+function draw() {
+  const view=data[$('snapshot').value], r=view.ranks[$('rank').value];
+  const plot=$('plot'), axis=$('axis'), panel=$('panel');
+  const width=Math.max(730,panel.clientWidth-105)*Number($('zoom').value);
+  plot.replaceChildren(); axis.replaceChildren(); pinned=false;
+  plot.style.width=axis.style.width=(width+105)+'px';
+  function row(parent,name) {
+    const line=element(parent,'line'); element(line,'label',name); return element(line,'band');
+  }
+  const scale=row(axis,'µs'); const step=[1,2,5,10,20,50,100,200].find(v=>width*v/r.span>55)||500;
+  for(let t=0;t<r.span;t+=step) element(scale,'tick',t).style.left=100*t/r.span+'%';
+  const stages=row(axis,'阶段窗口');
+  function segment(band,a,b,label,color,desc) {
+    const bar=element(band,'seg',(b-a)*width/r.span>42?label:'');
+    bar.style.left=100*a/r.span+'%'; bar.style.width=100*(b-a)/r.span+'%'; bar.style.background=color;
+    bar.dataset.desc=desc+'  ·  '+a.toFixed(3)+' – '+b.toFixed(3)+' µs  ·  '+(b-a).toFixed(3)+' µs';
+  }
+  for(const [name,a,b] of r.windows) segment(stages,a,b,name,'#263e59',name+' · 含切换时间，重叠部分只计一次');
+  for(const [engine,items] of r.lanes.entries()) {
+    const name='B'+String(Math.floor(engine/3)).padStart(2,'0')+'  '+['AIC','AIV0','AIV1'][engine%3];
+    const band=row(plot,name);
+    for(const [a,b,index] of items) {
+      const [stage,label,state]=view.labels[index]; const [kind,color]=colors[state];
+      segment(band,a,b,state==='gap'?'':stage,color,`${name}  ·  ${kind}  ·  ${stage} / ${label}`);
+    }
+  }
+  const cursor=element(plot,''); cursor.id='cursor'; cursor.hidden=true;
+  $('status').textContent=`${view.title}  ·  Rank ${r.rank}  ·  打点跨度 ${r.span.toFixed(3)} µs  ·  28 AIC / 56 AIV`;
+  function inspect(event) {
+    if(!event.target.dataset.desc) return;
+    $('status').textContent=event.target.dataset.desc;
+    cursor.hidden=false; cursor.style.left=(event.clientX-plot.getBoundingClientRect().left)+'px';
+  }
+  panel.onpointermove=event=>{if(!pinned)inspect(event)};
+  panel.onclick=event=>{inspect(event);pinned=true}; panel.ondblclick=()=>{pinned=false};
+}
+$('snapshot').onchange=choose; $('rank').onchange=draw; $('zoom').oninput=draw;
+window.onresize=draw; choose();
+</script>
+</html>

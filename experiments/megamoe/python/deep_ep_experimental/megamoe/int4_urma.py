@@ -27,7 +27,7 @@ class UrmaKernels(LiquidKernels):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_int] * 3
+            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 18 + [ctypes.c_int] * 4
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
@@ -142,7 +142,7 @@ class UrmaPlan:
             )
             return data, scales
 
-        # Static senders handshake individually before reuse and after Quiet.
+        # Retain the packed tensors through the last peer Quiet in the fused kernel.
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
         send(packed, False)
@@ -159,12 +159,14 @@ class UrmaPlan:
             qa = rx_q.new_empty((rows, intermediate))
             sa = torch.empty_like(rx_s)
             first_dot = index.new_empty((rows, 2 * intermediate))
-            completion = index.new_empty((8, 32))
+            # Eight FIX counters, tail gather and peer completion, each on its own 128-byte line.
+            completion = index.new_empty((10, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), first_dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
-                completion.data_ptr(), local, 2 * intermediate, width, *trace_args,
+                completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                index.data_ptr(), *self.wire, *trace_args,
             )
             del first_dot, completion
             dot = kernels.matmul(qa, weights.w2, groups, trace_args=trace_args)

@@ -2,6 +2,61 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-18 · EP16 分段 Dispatch 与逐核流水
+
+### 同场短测
+
+比较 `78f59a7`（A，上一轮工作区快照）和本轮（B）。两组都已融合 GMM1 和 SwiGLU。本轮 [exchange.hpp](../experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp) 在 SHMEM URMA 的 QP0 上先发专家前缀、整段 scale 和前 1/4 专家的 INT8 数据，后发剩余数据。两次有序原子通知分别发布首段和尾段，空边也推进计数。首段就绪后 AIC 启动 GMM1，AIV0 反量化，15 个 AIV1 完成 Quiet 和尾段等待，28 个 AIV1 收拢剩余行后按 FIX 就绪顺序做 SwiGLU。Cube 只在首次访问尾段前等待收拢完成。GMM2 仍在激活完成后启动。BS1 走短路径。
+
+配置与下节 R5 一致，范式 SHA-256 `04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67`。每卡 448 token，每个 case 顺序 ABBA，每段每负载各 replay 15 次，舍弃最初 3 次，每版本汇总 24 个逐轮 16 卡最大值。每段检查末轮所有 rank 输出。均衡与合成 P99 固定图地址切换。A、B 非打点库 SHA-256 前缀分别为 `7fed0c1bcb48`、`b6951ae40bff`。B 打点改动前后普通库逐字节相同。原始数据位于 `$LAB/dec18pair{0A,1B,2B,3A}.jsonl`，下表和本日其他抽测的全部保留样本与实际分布见[数据表](ep16-20261218.csv)。
+
+| BS448 | A p50 / p95 µs | B p50 / p95 µs | p50 变化 | p95 变化 |
+| --- | ---: | ---: | ---: | ---: |
+| case3 balanced | 463.01 / 487.47 | 443.02 / 507.33 | -4.32% | +4.07% |
+| case3 p99 | 729.17 / 739.19 | 708.13 / 713.66 | -2.88% | -3.45% |
+| case4 balanced | 727.76 / 733.66 | 682.47 / 698.69 | -6.22% | -4.77% |
+| case4 p99 | 954.95 / 980.87 | 940.05 / 952.49 | -1.56% | -2.89% |
+
+四点 p50 下降。case3 均衡 p95 回退 4.07%，且 A 两段的中位数从 441.80 漂移到 485.63 µs。保留候选供复测，尚未验收全看板。另一次独立快测对照 `94079b6`，各点 23 次丢弃前 3 次，原始数据为 `$LAB/dec18{base,mix}.jsonl`。该对照同时包含 R5 的变化。
+
+| case | BS | 负载 | 94079b6 p50 / p95 µs | B p50 / p95 µs | p50 变化 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| case3 | 1 | balanced | 266.68 / 324.01 | 172.94 / 704.44 | -35.15% |
+| case3 | 1 | p99 | 264.43 / 671.70 | 268.68 / 2288.85 | +1.61% |
+| case3 | 448 | balanced | 468.11 / 486.30 | 421.26 / 737.69 | -10.01% |
+| case3 | 448 | p99 | 717.01 / 719.81 | 720.77 / 729.18 | +0.52% |
+| case3 | 512 | balanced | 530.95 / 535.93 | 471.00 / 744.38 | -11.29% |
+| case3 | 512 | p99 | 827.17 / 834.07 | 814.19 / 819.70 | -1.57% |
+| case4 | 1 | balanced | 283.46 / 689.71 | 283.23 / 287.68 | -0.08% |
+| case4 | 1 | p99 | 281.87 / 688.15 | 282.27 / 289.83 | +0.14% |
+| case4 | 448 | balanced | 662.45 / 835.88 | 646.38 / 655.60 | -2.43% |
+| case4 | 448 | p99 | 951.53 / 956.49 | 923.07 / 929.31 | -2.99% |
+| case4 | 512 | balanced | 722.73 / 846.66 | 703.47 / 801.80 | -2.66% |
+| case4 | 512 | p99 | 1076.51 / 1081.97 | 1039.15 / 1046.93 | -3.47% |
+
+case3 BS1 P99 一次 32445.81 µs，BS448、512 均衡 p95 上升。所有样本按范式保留。短路径波动大，不能将 BS1 差异归因于大批量改动。所有组最大放行偏差 0.007 µs。旧 `R10b.log` 的 case3 BS512 是 rank 3 进入设备等待时已晚 5676.978 µs，触发校时断言。本轮保留该断言，放行提前量取 200000 µs。两 case 的 BS1 → 448 → 512 → 1 CPU Golden 和变路由 ACLGraph 通过，共 128 条逐 rank 前向记录零误差。额外 BS448 空、仅首段、仅尾段、远端、极热、混合掩码及原路由共 14 组输出和专家统计通过。边界测试首次在创建 SymmBuffer 时 HcclAllgather 失败，重跑见 `dec18edge2.log`。W4A8 CPU 回归 135 项通过。以下命令在各版本 `experiments/megamoe` 下执行，`$LAB` 为下节定义的工作区实验目录，`dec18control` 从 `78f59a7` 导出。重跑使用新日志名。
+
+```bash
+bash "$LAB/shared.sh" run dec18gold tests/w4a8/liquid_ep16.py --bs 1 448 512 1
+bash "$LAB/shared.sh" run dec18edge2 "$LAB/dec18edge.py" --bs 448
+bash "$LAB/shared.sh" run dec18edgetrace "$LAB/edge_trace.py" --bs 448
+bash "$LAB/shared.sh" run dec18mix "$LAB/bench.py" dec18mix --cases case3 case4 --bs 1 448 512 --iters 20 --lead 200000
+bash "$LAB/shared.sh" run dec18pair "$LAB/dec18pair.py" dec18pair --cases case3 case4 --bs 448 --iters 12 --lead 200000
+bash "$LAB/shared.sh" run dec18detail tests/w4a8/trace_liquid_ep16.py --output "$LAB/dec18detail" --case case3 --bs 448 --warmup 10 --rounds 32 --repeats 2
+python3.11 scripts/export_liquid_trace.py "$LAB/dec18detail"
+```
+
+### 打点与下一步
+
+参考 DeepEP `urma_trace.py` 的 block 排列。`pipeline.html` 可选窗口、rank 和倍率，`pipeline.json` 供 Perfetto 查看，`cycles.csv` 保存阶段的原始起止周期，`core_windows.csv` 按互斥时间窗统计每个逻辑核的计算提交、反量化、搬运、同步等待、排空、空任务和未覆盖时间。每个窗口会计入期间实际发生的重叠工作。灰色区间仅表示缺少记录，异步流水可能仍在执行。独立向量 kernel 按逻辑 lane 配对，跨 kernel 物理核绑定未知。热缓存诊断与上表冷缓存计时分开。
+
+原始 GPT6.3 的 32 个快照、新版 BS448 的 64 个快照和 BS1 的 32 个快照均已检查，118272 个逐核窗口的各类时长之和与窗口长度一致。`dec18detail` 使用打点库 `b959ee3b111e`。随后修正变路由空边沿用上一轮 scale 时间戳的问题，打点库 `6d124cec9831` 通过 14 组 BS448 边界重放及 rank 0 原始数据解析，普通库仍为 `b6951ae40bff`。工作区 `improve/DeepEP-glm/build/rt312/trace_20261218_1009/EP16-case3-448.html` 汇集三套实现。GLM 和 GPT 采用各自原始计时器可见的逻辑通道，GLM 的回传与量化分轨显示。页面切换和缩放用 Node 模拟 DOM 验证。
+
+- 工作区 `improve/DeepEP-glm/build/rt312/trace_20261218_1009` 原图的 GPT6.3 普通库与 A 相同，16 rank 的路由与输出哈希和新图一致。32 张 rank 快照的 Dispatch 中位数 81.16 µs，最后结束对端的 Quiet 中位数 69.92 µs，Gather 17.18 µs。GMM1 窗口 127.50 µs，SwiGLU 最后一个分段在 GMM1 结束后约 9.40 µs 结束。回传量化与通信已重叠，量化结束后仍有 28.57 µs 通信收尾。
+- 同目录 GLM 的 GMM1 和独立 epilogue 中位数为 118.06、36.81 µs，回传与量化重叠后仍有 60.91 µs 收尾。GPT 的 GMM1 和独立 epilogue 为 137.33、46.50 µs，回传在量化后串行执行 82.17 µs。三套采样与路由各异，GLM 用 `--no-check`，仅对照调度方式。参考 GLM `Sender` 和 `Worker` 的分工、DeepEP `TryDispatch` 的有序发布，以及 LiquidQuant 论文的分片反量化思路。查阅 cannbot 950 `SyncAll` 对 MIX 硬同步的约束。AscendNPUCostModel `dec18mix.txt` 无缺失指令，标记 AIC 标量等待，缺少真实跨 rank 流量，预测 1149.19 µs 仅供定位。
+- 新图 `$LAB/dec18detail` 两轮 ABBA 打点相对普通库的配对 p50 开销为 0.30% 和 1.21%。首次短采 `$LAB/dec18trace` 有明显快慢窗口混合，配对开销 30.70%。新图 W05 的最慢 rank 13 在 90.3 µs 开始 GMM1，114.9～137.8 µs 收拢尾段，28 个 Cube 等待尾段中位数 23.75 µs。下一步按专家小段发布收拢完成，先放行已就绪的 Cube，随后评估提前发送回传 scale 和减少 8 次全核同步。此前 `$LAB/R10retry.jsonl` 的双 GMM 交替方案在 case4 BS448 均衡 704.15 µs，未采用。
+- W01 和 W02 中其余 15 个 rank 最晚完成 Dispatch 的对端均为 rank 2，最慢复用握手的跨 rank 中位数分别为 343.61、349.68 µs，W05 和 W06 为 5.14、4.10 µs。下一次需要在 A5 同步冷缓存下打点确认 rank 2 入场时间和前一轮 Combine 结束时间。当前热图无法判定长尾根因。
+
 ## 2026-12-18 · EP16 现有 GMM1 与 SwiGLU 融合快照（R5）
 
 从 `94079b6` 保存工作区原有三份源文件，`git diff` 的 SHA-256 为 `7a8f09555eb545be1f63b7e80d462e011c32733ccd3a8ed20278242a43ca0ac2`。`liquid_gmm.hpp` 的每个 MIX 组由 AIV0 解包完整 K256，AIC 做矩阵乘，AIV1 等 8 段 FIX 就绪后分段计算 SwiGLU 和量化。`liquid.hpp` 支持指定投影的 worker 范围，`int4_urma.py` 连接静态大批量入口。保留此提交作为独立回退点。

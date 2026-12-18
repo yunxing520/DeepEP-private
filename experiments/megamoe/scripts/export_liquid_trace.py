@@ -1,4 +1,4 @@
-"""Export an EP16 benchmark directory or a single int8_int4_mega_moe timer dump."""
+"""Export rank-local Perfetto and interactive HTML timelines from EP16 timer dumps."""
 
 import argparse
 import csv
@@ -18,6 +18,41 @@ GMM = ("GMM1", "GMM2")
 CYCLES_PER_US = 1000
 
 
+def decode_gmm(events, stage, lane, rec, tasks):
+    """Split a scalar issue interval at the measured Cube wait, including empty experts."""
+    start, stop, count = map(int, rec[:3])
+    cube = lane < 28
+    track = "Cube" if cube else "Vector"
+    number = lane if cube else lane - 28
+    block = lane if cube else number // 2
+    if not cube and not rec[191]:
+        events.append((stage, track, number, "Weight producer", start, stop))
+        return
+    if count != len(range(block, tasks, 28)) or not 0 <= count <= 185:
+        raise ValueError(f"Bad tile count in {stage} on {track} {number}")
+    wait, ready = map(int, rec[188:190])
+    if (wait or ready) and not (cube and stage == "GMM1" and start <= wait <= ready <= stop):
+        raise ValueError(f"Invalid gather wait in {stage} on {track} {number}")
+    for i in range(count + 1):
+        end = int(rec[3 + i]) if i < count else stop
+        task = block + 28 * i
+        label = f"Issue {task}" if cube else f"Dequant {task}"
+        if i == count:
+            label = "Drain" if count else "Empty block"
+        if wait and wait <= end:
+            if not start <= wait <= ready <= end:
+                raise ValueError(f"Gather wait crosses issue on Cube {number}")
+            if start < wait:
+                events.append((stage, track, number, label, start, wait))
+            events.append((stage, track, number, "Wait for tail gather", wait, ready))
+            start = ready
+            wait = 0
+        if not start <= end <= stop:
+            raise ValueError(f"Non-monotonic marks in {stage} on {track} {number}")
+        events.append((stage, track, number, label, start, end))
+        start = end
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     if path.stat().st_size != len(STAGES) * 84 * 192 * 8:
@@ -31,6 +66,12 @@ def decode(path, case, bs, rank):
         tasks = {stage: sum(map(int, raw[STAGES.index(stage), :28, 2])) for stage in GMM}
     events = []
     bounds = {}
+    activation = raw[STAGES.index("SwiGLU quant")]
+    parts = int(activation[0, 2])
+    if parts and (parts != 8 or not np.all(activation[:28, 2] == parts)):
+        raise ValueError(f"{path}: inconsistent activation partition count")
+    split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
+    return_quant = raw[STAGES.index("Return quant")]
     return_parts = raw[STAGES.index("Return"), :15, 5]
     pipelined = bool(return_parts.any())
     if pipelined and (return_parts[0] < 2 or not np.all(return_parts == return_parts[0])):
@@ -45,39 +86,100 @@ def decode(path, case, bs, rank):
             if not present:
                 continue
         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
-        active = records[:lanes]
-        if (active[:, 0] <= 0).any() or (active[:, 1] < active[:, 0]).any() or records[lanes:].any():
+        mask = np.arange(len(records)) < lanes
+        if parts and stage == "GMM1":
+            mask[29::2] = False  # AIV1 is the epilogue consumer.
+        if parts and stage == "SwiGLU quant":
+            mask[28:] = False
+        active = records[mask]
+        if (active[:, 0] <= 0).any() or (active[:, 1] < active[:, 0]).any() or records[~mask].any():
             raise ValueError(f"{path}: missing or invalid lanes in {stage}")
         bounds[stage] = (int(active[:, 0].min()), int(active[:, 1].max()))
-        for lane, rec in enumerate(active):
+        for lane in np.flatnonzero(mask).tolist():
+            rec = records[lane]
             start, stop = map(int, rec[:2])
             if stage in TRANSFERS:
                 peer = lane + int(lane >= rank)
                 names = ("Reuse" if stage == "Dispatch" else "Setup", "Submit", "Quiet", "Handshake")
+                if stage == "Dispatch" and split_dispatch:
+                    names = ("Reuse", "Submit", "Wait head", "Exit")
+                    resume, quiet, done = map(int, rec[6:9])
+                    if not stop <= resume <= quiet <= done:
+                        raise ValueError(f"{path}: invalid tail completion on peer {peer}")
+                    for label, left, right in (("Quiet", resume, quiet), ("Wait tail", quiet, done)):
+                        events.append((stage, "Peer", peer, label, left, right))
+                        events.append((stage, "Vector", 2 * lane + 1, label, left, right))
                 if stage == "Return" and pipelined:
                     names = ("First cut", "Remaining cuts", "Quiet", "Handshake")
-                    quant_start, quant_end = raw[STAGES.index("Return quant"), lane, :2]
+                    quant_start, quant_end = return_quant[lane, :2]
                     if not quant_start <= start <= quant_end <= rec[3]:
                         raise ValueError(f"{path}: return cuts outside owner scope on peer {peer}")
                 ticks = [start, *map(int, rec[2:5]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: non-monotonic peer {peer} in {stage}")
-                for i, name in enumerate(names):
-                    events.append((stage, "Peer", peer, name, ticks[i], ticks[i + 1]))
-            elif stage in GMM and lane < 28:
-                count = int(rec[2])
-                if not 0 <= count <= len(rec) - 3 or count != len(range(lane, tasks[stage], 28)):
-                    raise ValueError(f"{path}: bad tile count in {stage} on Cube {lane}")
-                ticks = [start, *map(int, rec[3:3 + count]), stop]
-                if ticks != sorted(ticks):
-                    raise ValueError(f"{path}: non-monotonic issue marks in {stage}")
-                for i in range(count):
-                    events.append((stage, "Cube", lane, f"Issue {lane + 28 * i}", ticks[i], ticks[i + 1]))
-                events.append((stage, "Cube", lane, "Drain", ticks[-2], stop))
+                for label, left, right in zip(names, ticks, ticks[1:]):
+                    if stage == "Return" and label == "Quiet" and return_quant[lane, 2]:
+                        submitted = int(rec[6]) or right
+                        if not left <= submitted <= right:
+                            raise ValueError(f"{path}: invalid scale submission on peer {peer}")
+                        for track, number in (("Peer", peer), ("Vector", lane)):
+                            name = "Submit scales" if rec[6] else "Empty transfer"
+                            events.append((stage, track, number, name, left, submitted))
+                        left = submitted
+                    events.append((stage, "Peer", peer, label, left, right))
+                    # Cut submission interleaves with quantization on the same AIV.
+                    # Its coarse peer envelope would double-count those intervals.
+                    if label not in ("First cut", "Remaining cuts"):
+                        events.append((stage, "Vector", lane, label, left, right))
+            elif stage in GMM:
+                decode_gmm(events, stage, lane, rec, tasks[stage])
+            elif stage == "SwiGLU quant" and parts:
+                vector = 2 * lane + 1
+                for part in range(parts):
+                    begin, end = map(int, rec[3 + 2 * part:5 + 2 * part])
+                    fix = int(rec[20 + part])
+                    if not start <= (fix or begin) <= begin <= end <= stop:
+                        raise ValueError(f"{path}: invalid activation part {part} on AIV1 {lane}")
+                    if fix:
+                        events.append((stage, "Vector", vector, "Wait FIX", start, fix))
+                        events.append((stage, "Vector", vector, "Wait all blocks", fix, begin))
+                    else:
+                        events.append((stage, "Vector", vector, "Wait FIX + sync", start, begin))
+                    label = f"Part {part}" if not fix or rec[28 + part] else "Empty part"
+                    events.append((stage, "Vector", vector, label, begin, end))
+                    start = end
+            elif stage == "Return quant" and rec[2]:
+                if rec[2] != 8 or rec[2] != return_parts[0]:
+                    raise ValueError(f"{path}: invalid quantization cuts on AIV {lane}")
+                for part in range(int(rec[2])):
+                    mark = 3 + 5 * part
+                    begin, end, ready, sent, rows = map(int, rec[mark:mark + 5])
+                    if not start <= begin <= end <= ready <= sent <= stop or rows < 0:
+                        raise ValueError(f"{path}: invalid return part {part} on AIV {lane}")
+                    label = f"Part {part}" if rows else "Empty part"
+                    events.append((stage, "Vector", lane, label, begin, end))
+                    events.append((stage, "Vector", lane, "Wait SyncAll", end, ready))
+                    if lane < 15:
+                        events.append(("Return", "Vector", lane, f"Submit cut {part}", ready, sent))
+                    start = sent
             else:
-                vector = lane - 28 if stage in GMM else lane
-                label = "Weight producer" if stage in GMM else "Scope"
-                events.append((stage, "Vector", vector, label, start, stop))
+                events.append((stage, "Vector", lane, "Scope", start, stop))
+                if stage == "Gather" and split_dispatch and lane < 28:
+                    begin, end, entered = map(int, rec[2:5])
+                    if not stop <= begin <= end <= activation[lane, 0]:
+                        raise ValueError(f"{path}: invalid tail gather on AIV1 {lane}")
+                    vector = 2 * lane + 1
+                    if entered:
+                        waiting = int(raw[STAGES.index("Dispatch"), lane, 8]) if lane < 15 else entered
+                        if not entered <= waiting <= begin:
+                            raise ValueError(f"{path}: invalid peer wait on AIV1 {lane}")
+                        events.append((stage, "Vector", vector, "Wait peers", waiting, begin))
+                    events.append((stage, "Vector", vector, "Tail", begin, end))
+    if parts:
+        # The additive summary counts only the exposed epilogue tail.
+        # Vector tracks retain each part's actual timestamps including overlap.
+        begin, end = bounds["SwiGLU quant"]
+        bounds["SwiGLU quant"] = (max(begin, bounds["GMM1"][1]), max(end, bounds["GMM1"][1]))
     if pipelined:
         # Charge overlapped work to the producer once. The Return window
         # is the residual drain. Peer tracks retain the actual overlap.
@@ -96,31 +198,129 @@ def decode(path, case, bs, rank):
     return windows, events
 
 
+ENGINE_KINDS = ("AIC", "AIV0", "AIV1")
+COLORS = {
+    "compute": "good", "dequant": "rail_animation", "transfer": "rail_response",
+    "wait": "thread_state_iowait", "drain": "thread_state_runnable", "gap": "thread_state_uninterruptible",
+    "scope": "generic_work", "empty": "grey", "window": "generic_work",
+}
+
+
+def activity(stage, label):
+    if label.startswith("Empty"):
+        return "empty"
+    if label.startswith("Wait") or label in ("Quiet", "Reuse", "Handshake"):
+        return "wait"
+    if label == "Drain":
+        return "drain"
+    if label.startswith("Dequant") or label == "Weight producer":
+        return "dequant"
+    if label.startswith(("Issue", "Part")):
+        return "compute"
+    if label.startswith("Submit") or stage == "Gather":
+        return "transfer"
+    return "scope"
+
+
+def engine_lanes(windows, events):
+    """Match native MegaMoE block order, filling gaps only outside observed intervals."""
+    lanes = [[] for _ in range(84)]
+    for stage, track, lane, label, start, stop in events:
+        if track == "Peer":
+            continue
+        engine = lane * 3 if track == "Cube" else (lane // 2) * 3 + 1 + lane % 2
+        lanes[engine].append((start, stop, stage, label, activity(stage, label)))
+    for engine, intervals in enumerate(lanes):
+        cursor = windows["Route"][0]
+        last = windows["Combine"][1]
+        for start, stop, stage, label, state in sorted(intervals):
+            if not cursor <= start <= stop <= last:
+                raise ValueError(f"Out-of-order interval on engine {engine} at {stage} / {label}")
+            if start > cursor:
+                yield engine, cursor, start, "Gap", "Idle / unmarked", "gap"
+            if stop > start:
+                yield engine, start, stop, stage, label, state
+            cursor = stop
+        if cursor < last:
+            yield engine, cursor, last, "Gap", "Idle / unmarked", "gap"
+
+
+def core_breakdown(windows, events):
+    """Partition each wall-clock window by observed activity, even when stages overlap."""
+    totals = {(stage, engine): dict.fromkeys(COLORS, 0) for stage in windows for engine in range(84)}
+    for engine, start, end, _, _, state in engine_lanes(windows, events):
+        for stage, (left, right) in windows.items():
+            overlap = min(end, right) - max(start, left)
+            if overlap > 0:
+                totals[stage, engine][state] += overlap
+    for (stage, engine), times in totals.items():
+        block, kind = divmod(engine, 3)
+        yield stage, block, ENGINE_KINDS[kind], *(times[key] / CYCLES_PER_US for key in COLORS if key != "window")
+
+
 def perfetto(path, selected, first_rank=0):
-    """Separate tracks for stage windows, tile issues, vector scopes and URMA owners."""
+    """Emit separate logical engine and peer tracks using rank-local clocks."""
     records = []
     for rank, (windows, events) in enumerate(selected, start=first_rank):
         origin = windows["Route"][0]
-        records.append(dict(ph="M", name="process_name", pid=rank + 1, tid=0,
+        pid = rank + 1
+        records.append(dict(ph="M", name="process_name", pid=pid, tid=0,
                             args={"name": f"Rank {rank:02d} / local time"}))
-        tracks = {}
 
-        def add(name, track, number, begin, end, category):
-            tid = {"Window": 1, "Cube": 2, "Vector": 30, "Peer": 86}[track] + number
-            if tid not in tracks:
-                tracks[tid] = "Stage windows" if track == "Window" else f"{track} {number:02d}"
-                records.append(dict(ph="M", name="thread_name", pid=rank + 1,
-                                    tid=tid, args={"name": tracks[tid]}))
-            records.append(dict(ph="X", cat=category, name=name, pid=rank + 1, tid=tid,
-                                ts=(begin - origin) / CYCLES_PER_US, dur=(end - begin) / CYCLES_PER_US))
+        def track(tid, name):
+            records.append(dict(ph="M", name="thread_name", pid=pid, tid=tid, args={"name": name}))
+            records.append(dict(ph="M", name="thread_sort_index", pid=pid, tid=tid, args={"sort_index": tid}))
 
+        def add(tid, stage, label, begin, end, state):
+            name = label if state == "gap" else f"{stage} / {label}"
+            records.append(dict(ph="X", cat=state, cname=COLORS[state], name=name, pid=pid, tid=tid,
+                                ts=(begin - origin) / CYCLES_PER_US, dur=(end - begin) / CYCLES_PER_US,
+                                args=dict(stage=stage, start_tick=str(begin), end_tick=str(end))))
+
+        track(1, "Stage windows / exposed tail only")
         for stage, (start, stop) in windows.items():
-            add(stage, "Window", 0, start, stop, "Stage including transition")
-        for stage, track, lane, name, start, stop in events:
-            add(f"{stage} / {name}", track, lane, start, stop, stage)
+            add(1, stage, "Window", start, stop, "window")
+        for engine in range(84):
+            block, kind = divmod(engine, 3)
+            track(2 + engine, f"block {block:02d} {ENGINE_KINDS[kind]}")
+        for engine, start, stop, stage, label, state in engine_lanes(windows, events):
+            add(2 + engine, stage, label, start, stop, state)
+        for peer in range(16):
+            if peer != rank:
+                track(86 + peer, f"Peer {peer:02d}")
+        for stage, kind, lane, label, start, stop in events:
+            if kind == "Peer":
+                add(86 + lane, stage, label, start, stop, activity(stage, label))
     metadata = dict(clock="Rank-local start, unsynchronized across ranks", cycles_per_us=CYCLES_PER_US,
-                    issue="Intervals between scalar FIX submissions, including waits and control")
-    path.write_text(json.dumps(dict(traceEvents=records, metadata=metadata), separators=(",", ":")) + "\n")
+                    engines="Logical block lanes. AIV-only launches use lane // 2 and lane % 2.",
+                    gap="No recorded work on this logical lane. Hardware may still be executing queued work.",
+                    issue="Scalar submission intervals can include pipeline stalls. Scopes can contain internal waits.")
+    path.write_text(json.dumps(dict(traceEvents=records, displayTimeUnit="ns", metadata=metadata),
+                               separators=(",", ":")) + "\n")
+
+
+def snapshot(title, selected, critical, first_rank=0):
+    labels = {}
+    ranks = []
+    for rank, (windows, events) in enumerate(selected, start=first_rank):
+        origin = windows["Route"][0]
+
+        def us(cycle):
+            return (cycle - origin) / CYCLES_PER_US
+
+        lanes = [[] for _ in range(84)]
+        for engine, start, end, stage, label, state in engine_lanes(windows, events):
+            index = labels.setdefault((stage, label, state), len(labels))
+            lanes[engine].append((us(start), us(end), index))
+        stages = [(stage, us(a), us(b)) for stage, (a, b) in windows.items()]
+        ranks.append(dict(rank=rank, lanes=lanes, windows=stages, span=us(windows["Combine"][1])))
+    return dict(title=title, ranks=ranks, labels=list(labels), critical=critical)
+
+
+def write_html(path, views):
+    template = Path(__file__).with_name("liquid_trace.html").read_text(encoding="utf-8")
+    encoded = json.dumps(views, separators=(",", ":")).replace("<", "\\u003c")
+    path.write_text(template.replace("/*TRACE_DATA*/", encoded), encoding="utf-8")
 
 
 def validate_timings(data):
@@ -154,13 +354,18 @@ def export(directory):
     chosen, slowest, elapsed = min(last, key=lambda row: abs(row[2] - median))
     longest = max(last, key=lambda row: row[2])[0]
     critical = []
+    views = []
     with (
         (directory / "cycles.csv").open("w", newline="") as csv_file,
         (directory / "snapshots.csv").open("w", newline="") as snapshot_file,
+        (directory / "core_windows.csv").open("w", newline="") as core_file,
     ):
         writer = csv.writer(csv_file)
         writer.writerow(["window", "rank", "stage", "track", "lane", "event", "start_cycle", "end_cycle"])
         snapshots = csv.writer(snapshot_file)
+        cores = csv.writer(core_file)
+        cores.writerow(["window", "rank", "stage_window", "block", "engine",
+                        *(f"{key}_us" for key in COLORS if key != "window")])
         stages = None
         for index, slow_rank, _ in last:
             selected = []
@@ -173,18 +378,22 @@ def export(directory):
                 elif list(windows) != stages:
                     raise ValueError(f"{path}: inconsistent stage layout within one capture")
                 writer.writerows((index, rank, *event) for event in events)
+                cores.writerows((index, rank, *row) for row in core_breakdown(windows, events))
                 durations = {s: (end - start) / CYCLES_PER_US for s, (start, end) in windows.items()}
                 span = (windows["Combine"][1] - windows["Route"][0]) / CYCLES_PER_US
                 event = data["windows"][index]["per_rank_us"][rank][-1]
                 snapshots.writerow([index, rank, event, span, event - span, *durations.values()])
                 if rank == slow_rank:
                     critical.append(durations)
-                if index in (chosen, longest):
-                    selected.append((windows, events))
+                selected.append((windows, events))
+            window_us = data["windows"][index]["rank_max_us"][-1]
+            title = f"{data['case']} · BS{data['bs']} · W{index:02d} · {window_us:.1f} µs"
+            views.append(snapshot(title, selected, slow_rank))
             if index == chosen:
                 perfetto(directory / "pipeline.json", selected)
             elif index == longest:
                 perfetto(directory / "longest-snapshot.json", selected)
+    write_html(directory / "pipeline.html", views)
     means = {name: statistics.mean(row[name] for row in critical) for name in critical[0]}
     summary = dict(window=chosen, rank=slowest, elapsed_us=elapsed, slowest_snapshots=last,
                    longest_snapshot_window=longest, abba_p50_overhead_percent=overhead,
@@ -202,7 +411,10 @@ if __name__ == "__main__":
         export(args.source)
     elif args.source.is_file() and args.rank is not None:
         output = args.source.with_suffix(".trace.json")
-        perfetto(output, [decode(args.source, None, None, args.rank)], first_rank=args.rank)
+        selected = [decode(args.source, None, None, args.rank)]
+        perfetto(output, selected, first_rank=args.rank)
+        view = snapshot(args.source.stem, selected, args.rank, first_rank=args.rank)
+        write_html(output.with_suffix(".html"), [view])
         print(output)
     else:
         parser.error("Pass a benchmark directory, or a timer file with --rank")
