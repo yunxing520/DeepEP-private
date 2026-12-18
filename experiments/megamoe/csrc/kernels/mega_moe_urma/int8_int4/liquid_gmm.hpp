@@ -179,7 +179,9 @@ constexpr int firstFixFlag = 8;
 constexpr int gatherCounter = parts;
 constexpr int peerCounter = gatherCounter + 2;
 constexpr int activationCounter = peerCounter + 1;
-static_assert(activationCounter + parts <= 28);
+constexpr int downCounter = activationCounter + parts;
+constexpr int returnCounter = downCounter + 1;
+static_assert(returnCounter < 28);
 
 #ifdef __DAV_C310_VEC__
 // AIV1 consumes complete row ranges. Every Cube publishes one FIX event per
@@ -348,6 +350,12 @@ __aicore__ inline void RunGmm(
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + part));
                 ++part;
             }
+        }
+        if constexpr (pass == Pass::Down) {
+            // FC2 input readiness implies AIV1 already consumed the first
+            // FC1 flag. Reuse it after FIX commits the first quarter.
+            if (e + 1 == HeadExperts(experts))
+                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag));
         }
 #endif
         task -= tasks;

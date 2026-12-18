@@ -90,7 +90,10 @@ def decode(path, case, bs, rank):
     fused_down = bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
     return_parts = raw[STAGES.index("Return"), :15, 5]
+    early_return = bool(return_quant[56:, 0].any())
     pipelined = bool(return_parts.any())
+    if early_return and (not fused_down or return_parts[0] != 3):
+        raise ValueError(f"{path}: invalid FC2 return pipeline")
     if pipelined and (return_parts[0] < 2 or not np.all(return_parts == return_parts[0])):
         raise ValueError(f"{path}: inconsistent return partition count")
     for stage, records in zip(STAGES, raw, strict=True):
@@ -103,6 +106,8 @@ def decode(path, case, bs, rank):
             if not present:
                 continue
         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
+        if early_return and stage == "Return quant":
+            lanes = 84
         mask = np.arange(len(records)) < lanes
         if (parts and stage == "GMM1") or (fused_down and stage == "GMM2"):
             mask[29::2] = False  # AIV1 is the epilogue consumer.
@@ -181,15 +186,32 @@ def decode(path, case, bs, rank):
                     label = f"Part {part}" if not fix or rec[28 + part] else "Empty part"
                     events.append((stage, "Vector", vector, label, begin, end))
                     start = end
+            elif stage == "Return quant" and lane >= 56:
+                worker = lane - 56
+                vector = worker * 2 + 1
+                ready, done, send, rows = map(int, rec[2:6])
+                if not start <= ready <= done <= stop or rows < 0:
+                    raise ValueError(f"{path}: invalid FC2 head on AIV1 {worker}")
+                events.append((stage, "Vector", vector, "Wait FC2 FIX + sync", start, ready))
+                label = "Part 0" if rows else "Empty part"
+                events.append((stage, "Vector", vector, label, ready, done))
+                if worker < 15:
+                    if not done <= send <= stop:
+                        raise ValueError(f"{path}: invalid early PUT on AIV1 {worker}")
+                    peer = worker + int(worker >= rank)
+                    events.append((stage, "Vector", vector, "Wait head quant", done, send))
+                    events.append(("Return", "Vector", vector, f"Submit cut 0 · peer {peer}", send, stop))
+                    events.append(("Return", "Peer", peer, "Submit cut 0", send, stop))
             elif stage == "Return quant" and rec[2]:
-                if rec[2] != 8 or rec[2] != return_parts[0]:
+                if rec[2] != (3 if early_return else 8) or rec[2] != return_parts[0]:
                     raise ValueError(f"{path}: invalid quantization cuts on AIV {lane}")
                 for part in range(int(rec[2])):
                     mark = 3 + 5 * part
+                    cut = part + int(early_return)
                     begin, end, ready, sent, rows = map(int, rec[mark:mark + 5])
                     if not start <= begin <= end <= ready <= sent <= stop or rows < 0:
                         raise ValueError(f"{path}: invalid return part {part} on AIV {lane}")
-                    label = f"Part {part}" if rows else "Empty part"
+                    label = f"Part {cut}" if rows else "Empty part"
                     events.append((stage, "Vector", lane, label, begin, end))
                     events.append((stage, "Vector", lane, "Wait SyncAll", end, ready))
                     start = sent
@@ -203,7 +225,7 @@ def decode(path, case, bs, rank):
                                            scale_start, scale_end))
                             events.append(("Return", "Vector", lane, "Exit", scale_end, sent))
                             sent = scale_start
-                        events.append(("Return", "Vector", lane, f"Submit cut {part} · peer {peer}", ready, sent))
+                        events.append(("Return", "Vector", lane, f"Submit cut {cut} · peer {peer}", ready, sent))
             else:
                 events.append((stage, "Vector", lane, "Scope", start, stop))
                 if stage == "Gather" and split_dispatch and lane < 28:
@@ -241,6 +263,12 @@ def decode(path, case, bs, rank):
         # Charge overlapped work to the producer once. The Return window
         # is the residual drain. Peer tracks retain the actual overlap.
         begin, end = bounds["Return quant"]
+        if early_return:
+            # The head runs inside MIX. Only the three remaining cuts
+            # contribute to the standalone Return quant window.
+            begin = int(return_quant[:56, 0].min())
+            if int(return_quant[56:, 1].max()) > begin:
+                raise ValueError(f"{path}: return head crosses the MIX boundary")
         drain = max(end, int(raw[STAGES.index("Return"), :15, 3].max()))
         bounds["Return quant"] = (begin, drain)
         bounds["Return"] = (drain, max(drain, bounds["Return"][1]))
