@@ -1073,32 +1073,39 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
 }
 
 #ifdef __DAV_C310_VEC__
-// Keep the partial sum in FP32 registers. Signed shifts extend each packed
-// byte before conversion. BF16 rounding precedes weighting for every slot.
+constexpr AscendC::Reg::CastTrait widenCode = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
+    AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+
+// Load each slot's scale and weight once for all channel vectors. BF16
+// rounding precedes weighting, so these two multipliers stay separate.
 template <bool masked>
 __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width)
 {
     using namespace AscendC::Reg;
     auto mask = CreateMask<float, MaskPattern::ALL>();
     auto* meta = reinterpret_cast<__ubuf__ float*>(codes + 8 * width);
+    RegTensor<float> scales[8], weights[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (masked && !(active & (1 << s))) continue;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
+    }
     for (uint16_t v = 0; v < width / 64; ++v) {
         RegTensor<float> sum;
         Duplicate(sum, 0.0f);
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             if (masked && !(active & (1 << s))) continue;
+            RegTensor<int8_t> packed;
             RegTensor<int32_t> code;
-            RegTensor<float> value, scale, weight;
-            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(code),
-                                                         codes + s * width + v * 64);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, meta + s * 8);
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, meta + 64 + s);
-            ShiftLefts(code, code, static_cast<int16_t>(24), mask);
-            ShiftRights(code, code, static_cast<int16_t>(24), mask);
+            RegTensor<float> value;
+            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, codes + s * width + v * 64);
+            Cast<int32_t, int8_t, widenCode>(code, packed, mask);
             Cast<float, int32_t, row_quant::toFloat>(value, code, mask);
-            Mul(value, value, scale, mask);
+            Mul(value, value, scales[s], mask);
             row_quant::RoundBF16(value, mask);
-            Mul(value, value, weight, mask);
+            Mul(value, value, weights[s], mask);
             Add(sum, sum, value, mask);
         }
         RegTensor<bfloat16_t> rounded;
