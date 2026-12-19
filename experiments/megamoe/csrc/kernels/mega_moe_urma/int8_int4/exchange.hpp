@@ -1069,8 +1069,8 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             DrainDispatch(w, worker LIQUID_TRACE_ARG);
             sender.Init(base, w, worker);
         }
-        // Give SwiGLU a two-wave lead over quantization and sending so
-        // that posting a return cannot delay the next Cube input.
+        // Finish SwiGLU for wave 2 before posting the first return.
+        // Cube can issue FC2 for wave 0 as soon as FC1 wave 2 finishes.
         for (int wave = 0; wave <= parts; ++wave) {
             if (wave < parts) {
                 LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
@@ -1112,21 +1112,25 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         return;
     }
 #endif
-    // FC1 advances one wave ahead of FC2. AIV0 follows the exact same
-    // order as Cube, but never waits on the activation or gather counters.
+    // Give activation two waves of FC1 work to hide behind. AIV0 follows
+    // the same order as Cube without waiting on activation or gather.
     Projection up{x, packed, params, static_cast<uint32_t>(n), static_cast<uint32_t>(k),
                   static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     uint32_t sequence = 0;
     OpenRing<2, true>();
-    for (int wave = 0; wave <= parts; ++wave) {
-        if (wave < parts)
+    constexpr int lead = 2;
+    for (int wave = 0; wave < parts + lead; ++wave) {
+        if (wave < parts) {
             RunGmm<2, Pass::Up>(up, ends, dot, experts, cuts[wave], cuts[wave + 1],
                                 wave, completion, sequence LIQUID_TRACE_ARG);
-        if (wave > 0)
-            RunGmm<2, Pass::Down>(reduce, ends, dot, experts, cuts[wave - 1], cuts[wave],
-                                  wave - 1, completion, sequence LIQUID_TRACE_ARG);
+        }
+        if (wave >= lead) {
+            const int ready = wave - lead;
+            RunGmm<2, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
+                                  ready, completion, sequence LIQUID_TRACE_ARG);
+        }
     }
     CloseRing<2>();
 #endif
@@ -1136,7 +1140,8 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
     int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
     int8_t* codes, float* scales, int32_t* completion, uint8_t* base, int32_t* prefix,
-    uint32_t* localQ, float* localS, int8_t* txQ, float* txS, int32_t* index, uint8_t* down, uint8_t* downParams, float* downChannels,
+    uint32_t* localQ, float* localS, int8_t* txQ, float* txS, int32_t* index,
+    uint8_t* down, uint8_t* downParams, float* downChannels,
     int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
     liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,

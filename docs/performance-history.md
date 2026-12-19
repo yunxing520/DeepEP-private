@@ -2,6 +2,35 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-19 · EP16 四批流水，GMM1 领先两批
+
+**同场对照 `32fec3e`，8 组 P50 和 P95 均下降。** case4 BS448 P90 的 P50 减少 42.72 µs（6.04%）。case3 BS448 两组只减少 4.38 和 4.68 µs，P90 的变化接近轮间波动。原版与候选各占一个独立工作区，候选位于 `feat/megamoe-ep16-wave`。[分位数和路由](ep16-dec19-wave-lead2.csv) · [逐卡数据](ep16-dec19-wave-lead2-ranks.csv)
+
+| 用例 | BS | 路由 | 基线 P50 / P95（µs） | 候选 P50 / P95（µs） | P50 变化 | P95 变化 |
+|---|---:|---|---:|---:|---:|---:|
+| case3 | 1 | 均衡 | 104.57 / 105.78 | 101.53 / 103.10 | -2.90% | -2.54% |
+| case3 | 1 | P90 | 108.76 / 111.04 | 103.85 / 104.84 | -4.51% | -5.58% |
+| case3 | 448 | 均衡 | 374.66 / 376.74 | 370.28 / 372.17 | -1.17% | -1.21% |
+| case3 | 448 | P90 | 505.94 / 515.33 | 501.26 / 511.77 | -0.92% | -0.69% |
+| case4 | 1 | 均衡 | 117.67 / 119.32 | 114.19 / 115.27 | -2.95% | -3.39% |
+| case4 | 1 | P90 | 116.55 / 119.13 | 114.06 / 116.82 | -2.14% | -1.94% |
+| case4 | 448 | 均衡 | 549.99 / 553.63 | 528.53 / 532.01 | -3.90% | -3.90% |
+| case4 | 448 | P90 | 707.75 / 716.08 | 665.03 / 681.71 | -6.04% | -4.80% |
+
+沿用 `595b41b` 的 UDMA 分段传输，在 `exchange.hpp` 调整大批量计算顺序。先做前三批 GMM1，接着执行第一批 GMM2、末批 GMM1，再连续完成余下三批 GMM2。AIV0 依次展开对应权重，AIV1 在前三批激活完成后开始逐批量化并提交回传。前两轮分别验证了读式分发与直写回传、UDMA 传输与单批领先。最终实现采用 PDF 方案一的专家流水，保留两层 INT32 片外中转和全量归并。BS1 使用短包 MTE 并省去起始握手。BS448 额外回传暂存区为 case3 每卡 210.22 MiB、case4 每卡 224.22 MiB。
+
+按每次调用的最慢卡取各内核中位数。case4 BS448 P90 末段回传从 123.34 降至 80.13 µs，融合内核从 453.45 增至 456.46 µs。case3 BS448 均衡回传从 72.52 降至 40.05 µs，融合内核从 208.33 增至 236.46 µs，抵消大部分收益。独立 case3 打点中，rank 0 均衡负载第一批 GMM2 等待激活的核间中位数从上一轮 14.05 降至 0.10 µs，末批从 26.51 降至 8.59 µs。P90 末批仍等 33.98 µs。打点开启会影响调度，报告中的性能取自普通二进制。
+
+Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。H/I/E 分别为 3840/1280/384 和 4096/1536/640，TopK 8，阶段一两层 Liquid W4A8 K64，FP32 Smooth 与比例，BF16 输入输出。权重种子 100、200。均衡种子 20261014，合成 P90 种子 20261207+BS，目标峰均比 1.475、热点占比 31.8%、前 20% 占 79.4%。范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。复用其建图、校时和 profiler，按范式在 NOP 前回载激活，计完整 Route 至 Combine。16 进程先基线后候选，预热 5 次，ACLGraph 开 StaticKernel、关 SuperKernel，每次调用清 128 MiB L2、回载激活、64 KiB NOP、A5 校时。每图取第 4～23 次调用的 16 卡最大跨度。
+
+复核 64 份 profiler 中的 5888 条跨度，256 份末次输出与 CPU 逐元素一致。CPU 179 项通过，另测两种形状共 208 组边界路由重放，含空路由、热点、掩码、远端与批量切换。原始目录为 `improve/DeepEP-gpt6.3/performance/dec19-wave-lead2`。以下命令在候选工作区执行。
+
+```bash
+bash experiments/megamoe/scripts/run_mega_ep16.sh --baseline /data03/rrh/code/DeepEP-gpt6.3
+bash ../improve/DeepEP-gpt6.3/tmp/wave-edge.sh --bs 1 2 10 11 16 32 128 255 256 257 448 512 1
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m pytest -q experiments/megamoe/tests/w4a8 experiments/megamoe/tests/test_megamoe_runtime.py experiments/megamoe/tests/test_public_api.py
+```
+
 ## 2026-12-19 · 四批流水配合 SHMEM UDMA 分段传输
 
 同场基线 `32fec3e`，承接 `21869b9` 的按行分批和两层交错。BS=1 四组 P50 下降 1.58%～3.91%。BS=448 case4 两组下降 1.55% 和 4.00%，case3 增加 2.62% 和 2.29%。[分位数与实际路由](ep16-dec19-wave-udma.csv) · [逐卡样本](ep16-dec19-wave-udma-ranks.csv)

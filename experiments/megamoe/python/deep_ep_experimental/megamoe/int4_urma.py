@@ -168,8 +168,8 @@ class UrmaPlan:
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(),
-                weights.w2.scales.data_ptr(), *self.wire, *trace_args,
+                tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(),
+                weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, *trace_args,
             )
             del completion
             lib.liquid_return(
