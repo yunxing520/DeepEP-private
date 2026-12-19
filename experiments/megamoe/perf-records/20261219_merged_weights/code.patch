@@ -1,0 +1,153 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index 417c9ac..5c29fde 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -1066,11 +1066,11 @@ extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, floa
+ #ifdef DEEPEP_LIQUID_STATIC
+ namespace liquid256::gmm {
+ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+-    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
++    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ int64_t* ends,
+     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
+     __gm__ uint8_t* base, __gm__ int32_t* prefix, __gm__ uint32_t* localQ, __gm__ float* localS,
+-    __gm__ int32_t* index, __gm__ uint8_t* down, __gm__ uint8_t* downParams,
++    __gm__ int32_t* index, __gm__ uint8_t* down,
+     __gm__ float* downChannels, Wire w LIQUID_TRACE_PARAM)
+ {
+     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+@@ -1146,22 +1146,22 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     }
+ #endif
+     uint32_t sequence = 0;
+-    RunGmm<2, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
+-    RunGmm<2, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion,
++    RunGmm<2, Pass::Up>(x, packed, nullptr, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
++    RunGmm<2, Pass::Down>(codes, down, nullptr, ends, dot, experts, k, n / 2, completion,
+                           sequence LIQUID_TRACE_ARG);
+ #endif
+ }
+ }  // namespace liquid256::gmm
+ 
+-extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
++extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed,
+     int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
+     int8_t* codes, float* scales, int32_t* completion, uint8_t* base, int32_t* prefix,
+-    uint32_t* localQ, float* localS, int32_t* index, uint8_t* down, uint8_t* downParams, float* downChannels,
++    uint32_t* localQ, float* localS, int32_t* index, uint8_t* down, float* downChannels,
+     int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
+ {
+-    liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
++    liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, ends, dot, channels,
+         rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, index,
+-        down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
++        down, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+ }
+ 
+ #endif
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+index 92e5c17..2561602 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+@@ -109,6 +109,11 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t*
+     }
+ }
+ 
++// In the MIX kernel every tile is stored as its 32 KiB of packed weights
++// followed by its 2 KiB of metadata, and the single producer reads both with
++// one command. The standalone kernel takes the packed weights and the
++// metadata from two arrays; each of its two producers loads the two groups
++// of the planes it expands, which are adjacent in each array.
+ template <uint32_t banks, bool single>
+ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
+                                   uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
+@@ -118,12 +123,16 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
+     const uint32_t bank = sequence % banks;
+     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+-    asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
+-                         1, Layout::packedSize, 0, 0, false, policy, 0, 0);
+-    // A producer loads the two groups of the planes it expands; they are adjacent in the tile.
+-    copy_gm_to_ubuf_align_v2(input + Layout::packedSize,
+-                             params + weightTile * metaBytes + producer * Layout::metaLoad,
+-                             0, 1, Layout::metaLoad, 0, 0, false, 0, 0, 0);
++    if constexpr (single) {
++        asc_copy_gm2ub_align(input, packed + weightTile * (tileBytes / 2 + metaBytes), 1,
++                             Layout::packedSize + Layout::metaLoad, 0, 0, false, policy, 0, 0);
++    } else {
++        asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
++                             1, Layout::packedSize, 0, 0, false, policy, 0, 0);
++        copy_gm_to_ubuf_align_v2(input + Layout::packedSize,
++                                 params + weightTile * metaBytes + producer * Layout::metaLoad,
++                                 0, 1, Layout::metaLoad, 0, 0, false, 0, 0, 0);
++    }
+     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
+ }
+ 
+@@ -341,7 +350,9 @@ __aicore__ inline void RunGmm(
+             // Preload the next K tile on both sides of the MIX group.
+             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
+ #ifdef __DAV_C310_VEC__
+-                if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
++                if (g + 1 < groups) {
++                    LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
++                }
+                 Produce<banks, single>(sequence);
+ #else
+                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+index 0ec109d..974ffc9 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -27,7 +27,7 @@ class UrmaKernels(LiquidKernels):
+             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
+             func.restype = None
+         if fused:
+-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 21 + [ctypes.c_int] * 5
++            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 19 + [ctypes.c_int] * 5
+             self.lib.liquid_gmm_activation.restype = None
+             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
+             self.lib.liquid_route.restype = None
+@@ -164,11 +164,11 @@ class UrmaPlan:
+             # counts the middle dispatch cut.
+             completion = index.new_empty((22, 32))
+             lib.liquid_gmm_activation(
+-                torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
+-                weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
++                torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.merged().data_ptr(),
++                groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
+                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
+                 completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+-                index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(),
++                index.data_ptr(), weights.w2.merged().data_ptr(),
+                 weights.w2.scales.data_ptr(), *self.wire, *trace_args,
+             )
+             del completion
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py
+index fe2f7d4..9d2cecd 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py
+@@ -74,6 +74,23 @@ class Int4Projection:
+             return self.tiles, self.scales, self.params, self.smooth
+         return (self.tiles, self.scales) if self.zeros is None else (self.tiles, self.scales, self.zeros)
+ 
++    def merged(self):
++        """[E, N256, K256, 34816]: the packed bytes of every tile followed by its
++        2 KiB of metadata; the MIX kernel reads a tile with one command."""
++        import torch
++
++        cached = getattr(self, "_merged", None)
++        if cached is None:
++            if self.params is None:
++                raise ValueError("Only liquid256 tiles carry metadata")
++            experts, nb, groups = self.tiles.shape[:3]
++            packed, meta = 256 * 256 // 2, 256 * 4 * 2
++            cached = torch.empty((experts, nb, groups, packed + meta), dtype=torch.uint8, device=self.tiles.device)
++            cached[..., :packed] = self.tiles.reshape(experts, nb, groups, packed)
++            cached[..., packed:] = self.params.reshape(experts, nb, groups, meta)
++            object.__setattr__(self, "_merged", cached)
++        return cached
++
+     def unpack(self):
+         """Recover the exact checkpoint bytes and logical metadata, including nibble order."""
+         experts, nb, groups = self.tiles.shape[:3]

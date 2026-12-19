@@ -27,7 +27,7 @@ class UrmaKernels(LiquidKernels):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 21 + [ctypes.c_int] * 5
+            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 19 + [ctypes.c_int] * 5
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
@@ -164,11 +164,11 @@ class UrmaPlan:
             # counts the middle dispatch cut.
             completion = index.new_empty((22, 32))
             lib.liquid_gmm_activation(
-                torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
-                weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
+                torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.merged().data_ptr(),
+                groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(),
+                index.data_ptr(), weights.w2.merged().data_ptr(),
                 weights.w2.scales.data_ptr(), *self.wire, *trace_args,
             )
             del completion

@@ -1066,11 +1066,11 @@ extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, floa
 #ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256::gmm {
 extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
-    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ int64_t* ends,
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
     __gm__ uint8_t* base, __gm__ int32_t* prefix, __gm__ uint32_t* localQ, __gm__ float* localS,
-    __gm__ int32_t* index, __gm__ uint8_t* down, __gm__ uint8_t* downParams,
+    __gm__ int32_t* index, __gm__ uint8_t* down,
     __gm__ float* downChannels, Wire w LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -1146,22 +1146,22 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     }
 #endif
     uint32_t sequence = 0;
-    RunGmm<2, Pass::Up>(x, packed, params, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
-    RunGmm<2, Pass::Down>(codes, down, downParams, ends, dot, experts, k, n / 2, completion,
+    RunGmm<2, Pass::Up>(x, packed, nullptr, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
+    RunGmm<2, Pass::Down>(codes, down, nullptr, ends, dot, experts, k, n / 2, completion,
                           sequence LIQUID_TRACE_ARG);
 #endif
 }
 }  // namespace liquid256::gmm
 
-extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
+extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed,
     int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
     int8_t* codes, float* scales, int32_t* completion, uint8_t* base, int32_t* prefix,
-    uint32_t* localQ, float* localS, int32_t* index, uint8_t* down, uint8_t* downParams, float* downChannels,
+    uint32_t* localQ, float* localS, int32_t* index, uint8_t* down, float* downChannels,
     int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
-    liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+    liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, ends, dot, channels,
         rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, index,
-        down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+        down, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
 }
 
 #endif

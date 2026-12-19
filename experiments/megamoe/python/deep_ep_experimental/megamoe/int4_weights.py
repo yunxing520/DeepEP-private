@@ -74,6 +74,23 @@ class Int4Projection:
             return self.tiles, self.scales, self.params, self.smooth
         return (self.tiles, self.scales) if self.zeros is None else (self.tiles, self.scales, self.zeros)
 
+    def merged(self):
+        """[E, N256, K256, 34816]: the packed bytes of every tile followed by its
+        2 KiB of metadata; the MIX kernel reads a tile with one command."""
+        import torch
+
+        cached = getattr(self, "_merged", None)
+        if cached is None:
+            if self.params is None:
+                raise ValueError("Only liquid256 tiles carry metadata")
+            experts, nb, groups = self.tiles.shape[:3]
+            packed, meta = 256 * 256 // 2, 256 * 4 * 2
+            cached = torch.empty((experts, nb, groups, packed + meta), dtype=torch.uint8, device=self.tiles.device)
+            cached[..., :packed] = self.tiles.reshape(experts, nb, groups, packed)
+            cached[..., packed:] = self.params.reshape(experts, nb, groups, meta)
+            object.__setattr__(self, "_merged", cached)
+        return cached
+
     def unpack(self):
         """Recover the exact checkpoint bytes and logical metadata, including nibble order."""
         experts, nb, groups = self.tiles.shape[:3]

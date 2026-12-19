@@ -109,6 +109,11 @@ __simd_vf__ inline void ExpandWeight(__ubuf__ uint8_t* input, __ubuf__ uint8_t* 
     }
 }
 
+// In the MIX kernel every tile is stored as its 32 KiB of packed weights
+// followed by its 2 KiB of metadata, and the single producer reads both with
+// one command. The standalone kernel takes the packed weights and the
+// metadata from two arrays; each of its two producers loads the two groups
+// of the planes it expands, which are adjacent in each array.
 template <uint32_t banks, bool single>
 __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
                                   uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
@@ -118,12 +123,16 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
     const uint32_t bank = sequence % banks;
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
-    asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
-                         1, Layout::packedSize, 0, 0, false, policy, 0, 0);
-    // A producer loads the two groups of the planes it expands; they are adjacent in the tile.
-    copy_gm_to_ubuf_align_v2(input + Layout::packedSize,
-                             params + weightTile * metaBytes + producer * Layout::metaLoad,
-                             0, 1, Layout::metaLoad, 0, 0, false, 0, 0, 0);
+    if constexpr (single) {
+        asc_copy_gm2ub_align(input, packed + weightTile * (tileBytes / 2 + metaBytes), 1,
+                             Layout::packedSize + Layout::metaLoad, 0, 0, false, policy, 0, 0);
+    } else {
+        asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
+                             1, Layout::packedSize, 0, 0, false, policy, 0, 0);
+        copy_gm_to_ubuf_align_v2(input + Layout::packedSize,
+                                 params + weightTile * metaBytes + producer * Layout::metaLoad,
+                                 0, 1, Layout::metaLoad, 0, 0, false, 0, 0, 0);
+    }
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 
@@ -341,7 +350,9 @@ __aicore__ inline void RunGmm(
             // Preload the next K tile on both sides of the MIX group.
             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
 #ifdef __DAV_C310_VEC__
-                if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+                if (g + 1 < groups) {
+                    LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+                }
                 Produce<banks, single>(sequence);
 #else
                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
