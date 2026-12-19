@@ -193,8 +193,10 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
 #endif
     LIQUID_TRACE_SCOPE(returning ? TraceStage::Return : TraceStage::Dispatch, get_block_idx());
 #ifdef DEEPEP_LIQUID_STATIC
-    // The short path publishes its epochs on QP0 for all three phases.
-    if (!returning) PeerHandshakeQp(base, w.rank, peer);
+    // The short path publishes its epochs on QP0. The dispatch does not wait
+    // for the peer before its puts: the previous Return handshake of this rank
+    // already saw the peer's return epoch, which the peer publishes after it
+    // gathered this rank's dispatch rows.
     LIQUID_TRACE_MARK(2);
 #endif
     if (returning) {
