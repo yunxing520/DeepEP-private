@@ -37,7 +37,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_pack_dispatch.restype = None
             self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
             self.lib.liquid_smooth_dispatch.restype = None
-            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
+            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 5
             self.lib.liquid_return.restype = None
             self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
             self.lib.liquid_combine.restype = None
@@ -173,8 +173,9 @@ class UrmaPlan:
             dot = index.new_empty((rows, width))
             # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
             # Two more counters protect FC2 head reads and outbound PUTs, one
-            # counts the middle dispatch cut.
-            completion = index.new_empty((22, 32))
+            # counts the middle dispatch cut, two more join the second
+            # epilogue return cut and one counts Cubes done with FC2.
+            completion = index.new_empty((25, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.merged().data_ptr(),
                 groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
@@ -183,12 +184,13 @@ class UrmaPlan:
                 index.data_ptr(), weights.w2.merged().data_ptr(),
                 weights.w2.scales.data_ptr(), *self.wire, *trace_args,
             )
-            del completion
             tx = rx_q, rx_s
             lib.liquid_return(
                 *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, *trace_args,
+                groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), completion.data_ptr(),
+                *self.wire, *trace_args,
             )
+            del completion
         else:
             # The short static path uses vector epilogues and one send.
             # Only the grouped backend needs sparse decoding for small BS.

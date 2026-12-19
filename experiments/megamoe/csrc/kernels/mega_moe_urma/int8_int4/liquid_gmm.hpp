@@ -208,7 +208,35 @@ constexpr int peerCounter = gatherCounter + 2;
 constexpr int activationCounter = peerCounter + 1;
 constexpr int downCounter = activationCounter + parts;
 constexpr int returnCounter = downCounter + 1;
-static_assert(returnCounter < 28);
+// The second return cut of the epilogue takes the two counters after the
+// middle dispatch counter.
+constexpr int secondDownCounter = returnCounter + 2;
+constexpr int secondReturnCounter = returnCounter + 3;
+// Every weight producer adds one when the Cube has taken its last FC2 tile.
+// The second epilogue cut is left to the full launch once too many of them
+// have, because it would then outlive the Cube and delay the next launch.
+constexpr int cubeIssueCounter = returnCounter + 4;
+// Stop starting pieces once every weight producer is done: the Cube then
+// only drains its queued tiles and its FIX.
+constexpr int cubeIssueLimit = 27;
+// AIV1 blocks of the MIX launch.
+constexpr int returnWorkers = 28;
+// The first return piece of the epilogue is small; later pieces are larger.
+constexpr int firstPiece = 8 * returnWorkers;
+constexpr int returnPiece = 16 * returnWorkers;
+// Wide rows cost more to quantize and their Cube works longer, so a small
+// first piece that starts the links early pays off there. Narrow rows start
+// with the regular piece.
+__aicore__ inline int ReturnFirstPiece(int width)
+{
+    return width > 3840 ? firstPiece : returnPiece;
+}
+// The epilogue keeps one decision word per piece behind the arrival count.
+constexpr int decisionWord = 4;
+constexpr int decisionSlots = 12;
+// Quarters of experts whose FIX the Cube publishes to AIV1 in FC2.
+constexpr int returnQuarters = 3;
+static_assert(cubeIssueCounter < 28);
 
 #ifdef __DAV_C310_VEC__
 // AIV1 consumes complete row ranges. Every Cube publishes one FIX event per
@@ -385,6 +413,14 @@ __aicore__ inline void RunGmm(
             // FC1 flag. Reuse it after FIX commits the first quarter.
             if (e + 1 == HeadExperts(experts))
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag));
+            // FC2 of a later quarter has consumed the SwiGLU parts of that
+            // quarter, so AIV1 has retired the matching FC1 flag already.
+            if (e + 1 == 2 * HeadExperts(experts))
+                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + 2));
+            if (e + 1 == 3 * HeadExperts(experts))
+                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + 4));
+            if (e + 1 == 4 * HeadExperts(experts))
+                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + 6));
         }
 #endif
         task -= tasks;
@@ -408,6 +444,7 @@ __aicore__ inline void RunGmm(
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
     }
     for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
+    if constexpr (pass == Pass::Down) AscendC::AtomicAdd(completion + cubeIssueCounter * readyStride, 1);
 #endif
 #endif
 }
