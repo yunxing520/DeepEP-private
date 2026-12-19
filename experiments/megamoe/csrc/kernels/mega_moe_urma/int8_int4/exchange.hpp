@@ -122,10 +122,10 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     LIQUID_TRACE_MARK(12);
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
-    // Give short heads priority over bulk traffic on the shared link. Each
-    // peer posts its own head before waiting, including on empty edges.
+    // Keep bulk traffic off long edges until both heads arrive. This also
+    // protects the reverse direction when the first expert is hot.
     auto* incoming = base + peer * signalStride + headSignal;
-    const bool headFirst = rows >= 128 && head <= rows / 4;
+    const bool headFirst = rows >= 128;
     if (headFirst) MegaMoeUrma::WaitStartAtLeast(incoming, sequence);
     LIQUID_TRACE_MARK(24);
     const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
