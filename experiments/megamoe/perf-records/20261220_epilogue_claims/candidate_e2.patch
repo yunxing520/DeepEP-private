@@ -1,0 +1,173 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index d6953fb..bffaa0a 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -952,6 +952,46 @@ __aicore__ inline void ReturnEpilogue(__gm__ uint8_t* base, __gm__ int32_t* dot,
+     // clipped to the rows whose FIX the Cube publishes and to the rows of
+     // this rank, so its size cannot be derived from the piece count.
+     if (worker == 0) WriteGmBypassDCache(decisions + gmm::decisionSlots, row);
++    // Take the FIX flags the pieces did not reach. The Cube of this block
++    // stays in the kernel until they are taken, so they are never lost. The
++    // gates tell AIV0 that the rows of each quarter are complete.
++    __gm__ int32_t* gates = completion + gmm::secondDownCounter * gmm::readyStride + gmm::gateWord;
++    while (fixed < gmm::returnQuarters) {
++        asc_sync_intra_wait(PIPE_MTE2, gmm::firstFixFlag + 2 * fixed);
++        SetFlag<HardEvent::MTE2_S>(0);
++        WaitFlag<HardEvent::MTE2_S>(0);
++        ++fixed;
++    }
++    for (int quarter = 0; quarter < gmm::returnQuarters; ++quarter) AtomicAdd(gates + quarter, 1);
++    WriteGmBypassDCache(completion + gmm::ackCounter * gmm::readyStride + 1 + worker, 1);
++    if (worker < 15) {
++        // AIV0 quantized the helper range behind the epilogue; post the rows
++        // of this peer once every unit of the range is complete.
++        const int begin = w.rank * w.local;
++        const int peer = MegaMoeUrma::PeerForOwner(w.rank, worker);
++        auto* prefix = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
++        const int first = begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
++        const int stop = gmm::HelperEnd(groups, w.local);
++        {
++            int spins = 0;
++            while (ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + gmm::helperWord) <
++                   (stop - gmm::helperStart + gmm::returnUnit - 1) / gmm::returnUnit) {
++                if (++spins > 40000000)
++                    aclshmemi_kernel_abort("DIAG owner %d helper %d of %d gates %d %d %d\n", worker,
++                        ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 20),
++                        (stop - gmm::helperStart + gmm::returnUnit - 1) / gmm::returnUnit,
++                        ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 17),
++                        ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 18),
++                        ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 19));
++            }
++        }
++        const int sent = ReturnPrefix(prefix, expertIds, destinations, first, begin, peer, w.slots, gmm::helperStart);
++        const int limit = ReturnPrefix(prefix, expertIds, destinations, first, begin, peer, w.slots, stop);
++        if (limit > sent) {
++            PutReturnRows(base, w.Return(), first + sent, codes + (peer * w.slots + sent) * w.width, limit - sent,
++                          w.width, peer);
++        }
++    }
+ #ifdef DEEPEP_LIQUID_TRACE
+     auto* record = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker) *
+                    TraceSpan::words;
+@@ -1008,8 +1048,20 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
+                           static_cast<int64_t>(rows * (owner + 1) / blocks - rows * owner / blocks));
+             timer.mark(mark);
+ #endif
+-            row_quant::ProjectRows<Return>(dot, channels, rowScales, expertIds, nullptr, codes, scales,
+-                                           destinations, row, end, w.width);
++            const int helperEnd = gmm::HelperEnd(groups, w.local);
++            const bool helped = ReadGmBypassDCache(
++                completion + gmm::secondDownCounter * gmm::readyStride + gmm::helperWord) ==
++                (helperEnd - gmm::helperStart + gmm::returnUnit - 1) / gmm::returnUnit;
++            // AIV0 quantized the helper range inside MIX.
++            if (helped && row < gmm::helperStart && end > gmm::helperStart) {
++                row_quant::ProjectRows<Return>(dot, channels, rowScales, expertIds, nullptr, codes, scales,
++                                               destinations, row, gmm::helperStart, w.width);
++                row_quant::ProjectRows<Return>(dot, channels, rowScales, expertIds, nullptr, codes, scales,
++                                               destinations, helperEnd, end, w.width);
++            } else {
++                row_quant::ProjectRows<Return>(dot, channels, rowScales, expertIds, nullptr, codes, scales,
++                                               destinations, row, end, w.width);
++            }
+             row = end;
+             LIQUID_TRACE_MARK(mark + 1);
+             // Every AIV participates, including empty stripes and empty ranks.
+@@ -1251,6 +1303,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+         if (get_block_idx() == gmm::secondDownCounter) {
+             for (int i = 1; i <= gmm::decisionSlots; ++i)
+                 AscendC::WriteGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + gmm::decisionWord + i - 1, 0);
++            for (int i = gmm::gateWord; i < 32; ++i)
++                AscendC::WriteGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + i, 0);
++            for (int i = 1; i <= 28; ++i)
++                AscendC::WriteGmBypassDCache(completion + gmm::ackCounter * gmm::readyStride + i, 0);
+         }
+     }
+ #endif
+@@ -1318,6 +1374,37 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+     RunGmm<2, Pass::Up>(x, packed, nullptr, ends, dot, experts, n, k, completion, sequence LIQUID_TRACE_ARG);
+     RunGmm<2, Pass::Down>(codes, down, nullptr, ends, dot, experts, k, n / 2, completion,
+                           sequence LIQUID_TRACE_ARG);
++#ifdef __DAV_C310_VEC__
++    // AIV0 quantizes one unit of the helper range while the slower Cubes
++    // finish. The rows are complete once every AIV1 has taken the FIX flag of
++    // the quarter of the range; AIV1 takes the flags it does not need at the
++    // end of the epilogue.
++    {
++        const int start = gmm::helperStart + gmm::returnUnit * get_block_idx();
++        if (start < ends[experts - 1]) {
++            const int end = start + gmm::returnUnit < ends[experts - 1] ? start + gmm::returnUnit : ends[experts - 1];
++            int quarter = 0;
++            while (quarter + 1 < gmm::returnQuarters && ends[(quarter + 1) * gmm::FixQuarter(experts) - 1] < end) ++quarter;
++            {
++                int spins = 0;
++                while (ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + gmm::gateWord + quarter) <
++                       gmm::returnWorkers) {
++                    if (++spins > 40000000)
++                        aclshmemi_kernel_abort("DIAG aiv0 %d gate %d gates %d %d %d helper %d\n", get_block_idx(), quarter,
++                            ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 17),
++                            ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 18),
++                            ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 19),
++                            ReadGmBypassDCache(completion + gmm::secondDownCounter * gmm::readyStride + 20));
++                }
++            }
++            row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, x, rowScales,
++                                                     index, start, end, k, 0, 1);
++            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
++            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
++            AtomicAdd(completion + gmm::secondDownCounter * gmm::readyStride + gmm::helperWord, 1);
++        }
++    }
++#endif
+ #endif
+ }
+ }  // namespace liquid256::gmm
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+index a4780df..d752616 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp
+@@ -216,6 +216,9 @@ constexpr int downCounter = activationCounter + parts;
+ constexpr int returnCounter = downCounter + 1;
+ // The second return cut of the epilogue takes the two counters after the
+ // middle dispatch counter.
++// Behind the middle dispatch counter, AIV1 of each block acknowledges that
++// it has taken every FC2 FIX flag of its Cube.
++constexpr int ackCounter = returnCounter + 1;
+ constexpr int secondDownCounter = returnCounter + 2;
+ constexpr int secondReturnCounter = returnCounter + 3;
+ // Every weight producer adds one when the Cube has taken its last FC2 tile.
+@@ -237,9 +240,22 @@ __aicore__ inline int ReturnFirstPiece(int width)
+ {
+     return width > 3840 ? firstPiece : returnPiece;
+ }
+-// The epilogue keeps one decision word per piece behind the arrival count.
++// The epilogue keeps one decision word per piece behind the arrival count,
++// then the first row it did not return (worker 0), three gate words that
++// count the AIV1 workers which have taken the FIX flag of a quarter, and the
++// number of helper units AIV0 has quantized.
+ constexpr int decisionWord = 4;
+ constexpr int decisionSlots = 12;
++constexpr int gateWord = 17;
++constexpr int helperWord = 20;
++// AIV0 quantizes this range of rows behind the epilogue, one unit per block.
++constexpr int returnUnit = 16;
++constexpr int helperStart = 3 * returnPiece;
++__aicore__ inline int HelperEnd(__gm__ int64_t* groups, int local)
++{
++    const int rows = static_cast<int>(groups[local - 1]);
++    return rows < helperStart + returnUnit * returnWorkers ? rows : helperStart + returnUnit * returnWorkers;
++}
+ // Quarters of experts whose FIX the Cube publishes to AIV1 in FC2.
+ constexpr int returnQuarters = 3;
+ static_assert(cubeIssueCounter < 28);
+@@ -444,6 +460,11 @@ __aicore__ inline void RunGmm(
+     AscendC::SetMMColumnMajor();
+     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
+     for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
++    if constexpr (pass == Pass::Down) {
++        // The FIX flags of FC2 die with this Cube. Stay until the AIV1 of
++        // this block has taken all of them.
++        while (AscendC::ReadGmBypassDCache(completion + ackCounter * readyStride + 1 + get_block_idx()) == 0) {}
++    }
+ #else
+     for (uint32_t bank = 0; bank < banks; ++bank) {
+         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
