@@ -131,6 +131,7 @@ def decode(path, case, bs, rank):
     if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
+    direct = waves and not split_dispatch
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
     return_parts = raw[STAGES.index("Return"), :15, 5]
@@ -166,8 +167,11 @@ def decode(path, case, bs, rank):
             start, stop = map(int, rec[:2])
             if waves and stage == "Return":
                 peer = lane + int(lane >= rank)
-                events.append((stage, "Peer", peer, "Handshake", int(rec[2]), stop))
-                events.append((stage, "Vector", lane, f"Handshake · peer {peer}", int(rec[2]), stop))
+                ticks = [start, int(rec[2]), stop] if direct else [start, int(rec[2]), int(rec[3]), stop]
+                names = ("Setup", "Handshake") if direct else ("Submit cut 3", "Quiet", "Wait return")
+                for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
+                    events.append((stage, "Peer", peer, label, left, right))
+                    events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
             elif stage in TRANSFERS:
                 peer = lane + int(lane >= rank)
                 ticks = [start, *map(int, rec[2:5]), stop]
@@ -187,7 +191,11 @@ def decode(path, case, bs, rank):
                     resume, quiet, done = map(int, rec[6:9])
                     if rec[17]:
                         draining, drained = map(int, rec[17:19])
-                        if not stop <= resume <= done <= activation[lane, 1] <= draining <= drained:
+                        if waves:
+                            valid = stop <= resume <= done <= draining <= drained <= activation[lane, 3]
+                        else:
+                            valid = stop <= resume <= done <= activation[lane, 1] <= draining <= drained
+                        if not valid:
                             raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
                         tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
                     else:
@@ -232,10 +240,18 @@ def decode(path, case, bs, rank):
                     if not 0 < wait <= ready <= end <= stop:
                         raise ValueError(f"{path}: invalid {stage} wave {wave} on AIV {vector}")
                     events.append((stage, "Vector", vector, "Wait FIX + sync", wait, ready))
-                    label = "Part + MTE return" if returning else "Part"
+                    label = "Part + MTE return" if returning and direct else "Part"
                     events.append((stage, "Vector", vector, f"{label} {wave}", ready, end))
+                    if returning and not direct and lane - 56 < 15:
+                        owner = lane - 56
+                        peer = owner + int(owner >= rank)
+                        submitted, sent = map(int, rec[12 + 2 * wave:14 + 2 * wave])
+                        events.append((stage, "Vector", vector, "Wait quant", end, submitted))
+                        events.append(("Return", "Vector", vector, f"Submit cut {wave} · peer {peer}", submitted, sent))
+                        events.append(("Return", "Peer", peer, f"Submit cut {wave}", submitted, sent))
             elif waves and stage == "Return quant":
-                events.append((stage, "Vector", lane, "Part + MTE return 3", start, int(rec[2])))
+                label = "Part + MTE return 3" if direct else "Part 3"
+                events.append((stage, "Vector", lane, label, start, int(rec[2])))
                 events.append((stage, "Vector", lane, "Wait SyncAll", int(rec[2]), stop))
             elif stage == "SwiGLU quant" and parts:
                 vector = 2 * lane + 1
@@ -297,7 +313,8 @@ def decode(path, case, bs, rank):
                 if stage == "Gather" and waves and lane < 28:
                     for cut in range(3):
                         begin, end = map(int, rec[2 + 2 * cut:4 + 2 * cut])
-                        events.append((stage, "Vector", 2 * lane + 1, f"Pull {cut}", begin, end))
+                        label = "Pull" if direct else "Gather"
+                        events.append((stage, "Vector", 2 * lane + 1, f"{label} {cut}", begin, end))
                 elif stage == "Gather" and split_dispatch and lane < 28:
                     begin, end, entered = map(int, rec[2:5])
                     if not stop <= begin <= end <= activation[lane, 0]:

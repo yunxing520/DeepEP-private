@@ -305,13 +305,6 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 2>& inputs,
     inputs.EnQue(data);
 }
 
-// Static EP16 can write a quantized row and its FP32 scale directly
-// to the original token owner's symmetric window.
-struct ReturnWindow {
-    __gm__ int8_t* codes;
-    __gm__ float* scales;
-};
-
 // Split the expert-major rows into contiguous stripes. Keep the channel
 // multipliers live across a run while prefetching individual INT32 rows.
 #ifdef __DAV_C310_VEC__
@@ -320,8 +313,7 @@ __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
     __gm__ int32_t* destinations, int begin, int end, int width,
-    int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0,
-    const ReturnWindow* windows = nullptr, int slots = 0)
+    int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0)
 {
     const int rows = end - begin;
     const int first = begin + rows * worker / workers;
@@ -344,10 +336,8 @@ __aicore__ inline void ProjectRows(
     GlobalTensor<int8_t> gCodes;
     gDot.SetGlobalBuffer(dot);
     gChannels.SetGlobalBuffer(channels);
-    if (!windows) {
-        gCodes.SetGlobalBuffer(codes);
-        gScales.SetGlobalBuffer(scales);
-    }
+    gCodes.SetGlobalBuffer(codes);
+    gScales.SetGlobalBuffer(scales);
     if constexpr (stage == Activation) {
         gSmooth.SetGlobalBuffer(smooth);
         DataCopy(values[width], gSmooth, width);
@@ -367,17 +357,7 @@ __aicore__ inline void ProjectRows(
         }
         if (row + 1 < limit) LoadDots(inputs, gDot, row + 1, inputWidth, rowStride);
         const float rowScale = rowScales[row];
-        int target = destinations == nullptr ? row : destinations[row];
-        if constexpr (stage == Return) {
-            if (windows) {
-                const auto& dst = windows[target / slots];
-                gCodes.SetGlobalBuffer(dst.codes);
-                gScales.SetGlobalBuffer(dst.scales);
-                gCodes.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-                gScales.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-                target %= slots;
-            }
-        }
+        const int target = destinations == nullptr ? row : destinations[row];
         auto data = inputs.DeQue<int32_t>();
         auto out = outputs.AllocTensor<int8_t>();
         auto* dots = reinterpret_cast<__ubuf__ int32_t*>(data.GetPhyAddr());

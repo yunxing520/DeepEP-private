@@ -38,7 +38,7 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     if (wave == parts - 1) return {experts, rows};
     const int target = ((wave + 1) * rows + parts - 1) / parts;
     int e = 0;
-    while (e < experts && ends[e] < target) ++e;
+    while (e + 1 < experts && ends[e] < target) ++e;
     const int begin = e ? ends[e - 1] : 0;
     const int aligned = begin + (target - begin + tile - 1) / tile * tile;
     if (aligned >= ends[e]) return {e + 1, static_cast<int>(ends[e])};
@@ -225,10 +225,12 @@ constexpr int readyStride = 128 / sizeof(int32_t);
 constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
 constexpr int gatherCounter = 0;
-constexpr int fixCounter = gatherCounter + 3;
+constexpr int peerCounter = gatherCounter + 3;
+constexpr int fixCounter = peerCounter + 1;
 constexpr int activationCounter = fixCounter + parts;
 constexpr int downCounter = activationCounter + parts;
-static_assert(downCounter + parts <= 28);
+constexpr int sendCounter = downCounter + parts - 1;
+static_assert(sendCounter + parts - 1 <= 28);
 
 struct Projection {
     __gm__ int8_t* input;
