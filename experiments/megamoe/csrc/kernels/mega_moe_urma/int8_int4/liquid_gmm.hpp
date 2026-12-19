@@ -21,11 +21,12 @@ struct WeightLayout {
 };
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
-// The first two activation parts are gathered before the MIX launch.
+// Only the first activation part gates the MIX launch. Gather the rest
+// while AIV0 expands FC1 weights and Cube works on the first part.
 constexpr int parts = 8;
-constexpr int headParts = 2;
-__aicore__ inline int HeadExperts(int experts) { return headParts * experts / parts; }
-__aicore__ inline int MiddleExperts(int experts) { return 2 * HeadExperts(experts); }
+__aicore__ inline int HeadExperts(int experts) { return experts / parts; }
+__aicore__ inline int MiddleExperts(int experts) { return experts / 2; }
+__aicore__ inline int ReturnExperts(int experts) { return experts / 4; }
 static_assert(2 * stages * tileBytes <= 512 * 1024);
 
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
@@ -301,7 +302,7 @@ __aicore__ inline void RunGmm(
 #ifdef __DAV_C310_CUBE__
         if constexpr (pass == Pass::Up) {
             if (e == HeadExperts(experts) || e == MiddleExperts(experts)) {
-                // The middle quarter is available before the last half.
+                // The middle range is available before the last half.
                 const int cut = e == HeadExperts(experts) ? 0 : 1;
                 LIQUID_TRACE_MARK(186 + 2 * cut);
                 auto* ready = completion + (gatherCounter + cut) * readyStride;
@@ -376,7 +377,7 @@ __aicore__ inline void RunGmm(
         if constexpr (pass == Pass::Down) {
             // FC2 input readiness implies AIV1 already consumed the first
             // FC1 flag. Reuse it after FIX commits the first quarter.
-            if (e + 1 == HeadExperts(experts))
+            if (e + 1 == ReturnExperts(experts))
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag));
         }
 #endif

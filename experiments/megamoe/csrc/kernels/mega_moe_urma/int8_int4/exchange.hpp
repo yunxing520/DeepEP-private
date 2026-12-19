@@ -147,6 +147,26 @@ __aicore__ inline void DrainDispatch(Wire w, int owner LIQUID_TRACE_PARAM)
     asc_store_dev(record + 18, asc_get_system_cycle());
 #endif
 }
+
+// Stage one small peer packet in disjoint UB ranges. Scales can begin
+// anywhere within a cache line shared with another sender.
+constexpr int shortPacketRows = 8;
+constexpr int prefixBytes = (40 + 8) * sizeof(int32_t);
+constexpr int packetBytes = prefixBytes + shortPacketRows * (4096 + sizeof(float));
+
+__aicore__ inline void CopyPacketField(__gm__ uint8_t* remote, __gm__ uint8_t* source,
+    AscendC::LocalTensor<uint8_t> scratch, uint32_t bytes, int event)
+{
+    GlobalTensor<uint8_t> input, output;
+    input.SetGlobalBuffer(source);
+    output.SetGlobalBuffer(remote);
+    output.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    const DataCopyExtParams copy{1U, bytes, 0U, 0U, 0U};
+    DataCopyPad(scratch, input, copy, {false, 0U, 0U, 0U});
+    SetFlag<HardEvent::MTE2_MTE3>(event);
+    WaitFlag<HardEvent::MTE2_MTE3>(event);
+    DataCopyPad(output, scratch, copy);
+}
 #endif
 
 extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ int32_t* ends,
@@ -166,7 +186,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
 #ifdef DEEPEP_LIQUID_STATIC
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
-    pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes);
+    pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes + packetBytes);
     auto signal = storage.Get<uint64_t>();
     // The short path uses the MTE handshake for all three phases.
     if (!returning) PeerHandshake(base, w.rank, peer, signal);
@@ -179,6 +199,37 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     const int begin = dest * w.local;
     const int first = begin ? AscendC::ReadGmByPassDCache(ends + begin - 1) : 0;
     const int count = AscendC::ReadGmByPassDCache(ends + begin + w.local - 1) - first;
+    const int offset = returning ? w.Return() : w.Inbox();
+    const int capacity = returning ? w.slots : 16 * w.slots;
+    const int src = returning ? peer * w.slots : first;
+    const int dst = returning ? first : w.rank * w.slots;
+#ifdef DEEPEP_LIQUID_STATIC
+    if (count <= shortPacketRows) {
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(timer.record + 19, static_cast<int64_t>(1));
+#endif
+        auto* remote = reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(base, peer));
+        auto packet = storage.Get<uint8_t>()[MegaMoeUrma::kSignalCopyBytes];
+        if (!returning) {
+            const int start = begin ? (begin - 1) / 8 * 8 : 0;
+            CopyPacketField(remote + 4096 + (w.rank * w.Experts() + start) * 4,
+                            reinterpret_cast<__gm__ uint8_t*>(ends + start), packet,
+                            (begin + w.local - start) * 4, 0);
+        }
+        if (count) {
+            CopyPacketField(remote + offset + dst * w.width, codes + src * w.width,
+                            packet[prefixBytes], count * w.width, 1);
+            CopyPacketField(remote + offset + capacity * w.width + dst * 4, scales + src * 4,
+                            packet[prefixBytes + shortPacketRows * 4096], count * 4, 2);
+        }
+        LIQUID_TRACE_MARK(3);
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
+        LIQUID_TRACE_MARK(4);
+        PeerHandshake(base, w.rank, peer, signal);
+        return;
+    }
+#endif
     if (!returning) {
 #ifdef DEEPEP_LIQUID_STATIC
         // BuildMap and the return sender need only the peer's expert ends
@@ -191,10 +242,6 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
                          reinterpret_cast<__gm__ uint8_t*>(ends), w.Experts() * 4, peer);
 #endif
     }
-    const int offset = returning ? w.Return() : w.Inbox();
-    const int capacity = returning ? w.slots : 16 * w.slots;
-    const int src = returning ? peer * w.slots : first;
-    const int dst = returning ? first : w.rank * w.slots;
     for (int i = 0; i < count; i += 128) {
         const int n = count - i < 128 ? count - i : 128;
         MegaMoeUrma::Put(base, offset + (dst + i) * w.width, codes + (src + i) * w.width, n * w.width, peer);
@@ -728,7 +775,7 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
 // a quarter of the rows, and never read past the FC2 FIX boundary.
 __aicore__ inline int ReturnHeadEnd(__gm__ int64_t* groups, int local)
 {
-    const int fixed = groups[gmm::HeadExperts(local) - 1];
+    const int fixed = groups[gmm::ReturnExperts(local) - 1];
     const int budget = (groups[local - 1] + 3) / 4;
     return fixed < budget ? fixed : budget;
 }

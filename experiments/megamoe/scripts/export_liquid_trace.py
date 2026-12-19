@@ -124,6 +124,8 @@ def decode(path, case, bs, rank):
                 peer = lane + int(lane >= rank)
                 ticks = [start, *map(int, rec[2:5]), stop]
                 names = ("Reuse" if stage == "Dispatch" else "Setup", "Submit", "Quiet", "Handshake")
+                if rec[19]:
+                    names = (names[0], "MTE copy", "Wait MTE3", "Handshake")
                 if stage == "Dispatch" and split_dispatch:
                     names = ("Reuse", "Submit", "Wait head", "Exit")
                     if rec[9]:

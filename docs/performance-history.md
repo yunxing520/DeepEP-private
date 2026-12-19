@@ -2,6 +2,39 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-19 · EP16 小包 MTE 与首批专家提前启动
+
+对照 `a3b912c`。两轮均固定阶段一 K64，先测基线，再用同一组 16 个进程测候选。第二轮 8 组 P50 降低 0.13%～5.73%，P95 降低 0.56%～6.23%。case3 BS448 均衡只快 0.48 µs，接近波动范围。第一轮观察到其他任务共卡，第二轮抽查时只有本任务，未连续监控独占。两轮均保留原始样本。[分位数、路由与二进制哈希](ep16-overlap-20261219.csv) · [第二轮逐卡数据](ep16-overlap-20261219-ranks.csv)
+
+| 用例 | BS | 路由 | 基线 P50 / P95（µs） | 第二轮 P50 / P95（µs） | P50 变化 | P95 变化 |
+|---|---:|---|---:|---:|---:|---:|
+| case3 | 1 | 均衡 | 109.97 / 111.73 | 104.21 / 104.84 | -5.23% | -6.17% |
+| case3 | 1 | P90 | 114.57 / 115.60 | 108.01 / 110.21 | -5.73% | -4.67% |
+| case3 | 448 | 均衡 | 375.25 / 378.24 | 374.77 / 376.13 | -0.13% | -0.56% |
+| case3 | 448 | P90 | 517.73 / 522.91 | 500.80 / 512.74 | -3.27% | -1.94% |
+| case4 | 1 | 均衡 | 123.71 / 125.27 | 116.76 / 117.47 | -5.61% | -6.23% |
+| case4 | 1 | P90 | 122.85 / 124.82 | 117.50 / 119.09 | -4.35% | -4.60% |
+| case4 | 448 | 均衡 | 563.85 / 566.65 | 550.35 / 552.45 | -2.39% | -2.51% |
+| case4 | 448 | P90 | 719.28 / 726.91 | 705.41 / 717.46 | -1.93% | -1.30% |
+
+第一轮 `dec19-mte` 在 `exchange.hpp` 将短路径每对端至多 8 行的 Dispatch 和 Return 改为 SHMEM 对称地址上的 MTE 搬运。前缀、INT8 和 FP32 比例占独立 UB 区间，按实际字节回写，等待 MTE3 完成后发序号。空边照常握手，超过 8 行走原有 UDMA。BS1 四组 P50 降低 4.05%～5.86%。BS448 未走小包分支，case3 P90 增加 0.0035 µs，case4 均衡增加 0.28%。
+
+第二轮 `dec19-head` 加入 `liquid_gmm.hpp` 与 `exchange.hpp` 的分段调整。大批量首段从 1/4 缩到 1/8 专家，AIV0 提前展开第一层权重，AIC 处理首段时 AIV1 收拢其余输入。中间分界维持 1/2，回传按独立的首 1/4 专家写回信号和行数上限推进。打点区分 MTE 和 UDMA。case3 BS448 均衡最慢卡进入融合内核前的中位时间从 89.00 降到 72.24 µs，融合内核从 193.80 增到 207.37 µs。候选的均衡打点里 rank 0 的 AIC 等中段收拢中位数 22.91 µs。P90 热点卡首段仍有 1,995 行，后续可在专家内按行分段。
+
+Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。case3、case4 的 H/I/E 分别为 3840/1280/384、4096/1536/640，TopK 8。两层权重种子 100、200，合成均衡种子 20261014，P90 种子 20261207+BS，目标峰均比 1.475、热点占比 31.8%、前 20% 专家占比 79.4%。实际分布见 CSV。范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。沿用其建图、校时与 profiler，按本地范式在 NOP 前回载输入，按完整 Route 至 Combine 计时。StaticKernel 开、SuperKernel 关，预热 5 次，ACLGraph 每次调用刷新 128 MiB L2、回载激活、64 KiB NOP、A5 校时。每次取 16 卡最大跨度，统计第 4～23 次。两轮共复核 64 份 profiler 表、11,776 条逐卡跨度，末次输出逐卡与 CPU 一致。第二轮另采 case3 四组打点。CPU 179 项通过，K64 边界重放按 1、2、10、11、448、1 覆盖两种形状，96 次路由检查通过。
+
+原始目录 `improve/DeepEP-gpt6.3/performance/dec19-{mte,head}`。首轮在下列验收命令后加 `--no-trace`，第二轮使用下列命令。边界脚本复用 12 月 18 日的路由测试并切换为 K64，增加 8 行临界点。
+
+```bash
+LAB=/data03/rrh/code/improve/DeepEP-gpt6.3
+git worktree add --detach "$LAB/tmp/ep16-dec19-a3b912c" a3b912c
+bash experiments/megamoe/scripts/run_mega_ep16.sh --baseline "$LAB/tmp/ep16-dec19-a3b912c"
+bash "$LAB/tmp/dec19edge.sh" --bs 1 2 10 11 448 1
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m pytest -q \
+    experiments/megamoe/tests/w4a8 experiments/megamoe/tests/test_megamoe_runtime.py \
+    experiments/megamoe/tests/test_public_api.py
+```
+
 ## 2026-12-18 · 阶段一按任务书切换到 LiquidQuant GroupSize=64
 
 **8/8 场景通过精度检查。** 每个场景逐卡核对最后一次前向的 BF16 输出，128 份结果与 CPU 参考逐元素一致。采样期间 16 张卡上还各有一个其他 Python 进程。以下耗时用于记录本次 K64 验证，独占性能待复测。历史 K256 与本轮的量化分组、合成权重参数和设备负载有差异，耗时变化仅供参考。
