@@ -854,9 +854,14 @@ __aicore__ inline void ReturnEpilogue(__gm__ uint8_t* base, __gm__ int32_t* dot,
         const int end = want < rows ? want : rows;
         // Wait, once each and in order, for the FIX flags of the quarters that
         // contain the rows of this piece. After waiting, rows below the end
-        // of quarter `fixed` are complete.
+        // of quarter `fixed` are complete. The wait runs on the MTE2 pipe:
+        // the scalar unit must not reach the arrival barrier below before
+        // this core's own Cube has been seen, or the barrier would let a
+        // worker read column tiles that slower Cubes have not written yet.
         while (fixed == 0 || (fixed < gmm::returnQuarters && groups[fixed * gmm::HeadExperts(w.local) - 1] < end)) {
             asc_sync_intra_wait(PIPE_MTE2, gmm::firstFixFlag + 2 * fixed);
+            SetFlag<HardEvent::MTE2_S>(0);
+            WaitFlag<HardEvent::MTE2_S>(0);
             ++fixed;
         }
         // Worker 0 reads the number of weight producers that are done and
@@ -910,6 +915,10 @@ __aicore__ inline void ReturnEpilogue(__gm__ uint8_t* base, __gm__ int32_t* dot,
         row = end;
         ++pieces;
     }
+    // Worker 0 publishes the first row the epilogue did not return. A piece is
+    // clipped to the rows whose FIX the Cube publishes and to the rows of
+    // this rank, so its size cannot be derived from the piece count.
+    if (worker == 0) WriteGmBypassDCache(decisions + gmm::decisionSlots, row);
 #ifdef DEEPEP_LIQUID_TRACE
     auto* record = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker) *
                    TraceSpan::words;
@@ -936,15 +945,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
     auto* prefix = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
     const int first = owner < 15 && begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
     const int total = owner < 15 ? ReadGmBypassDCache(prefix + begin + w.local - 1) - first : 0;
-    // Rows before this offset were returned by the epilogue cuts. The second
-    // one is skipped when its arrival counter carries a vote to leave.
-    // Rows before this offset were returned by the epilogue: one arrival per
-    // worker per piece, and one more arrival when the epilogue was stopped.
-    auto* arrivals = completion + gmm::secondDownCounter * gmm::readyStride;
-    int pieces = ReadGmBypassDCache(arrivals) / gmm::returnWorkers;
-    if (pieces && ReadGmBypassDCache(arrivals + gmm::decisionWord + pieces - 1) == 2) --pieces;
-    int head = pieces > 0 ? gmm::ReturnFirstPiece(w.width) + (pieces - 1) * gmm::returnPiece : 0;
-    if (head > groups[w.local - 1]) head = groups[w.local - 1];
+    // Rows before this offset were returned by the epilogue; AIV1 worker 0
+    // wrote it behind the decision words of the epilogue's arrival row.
+    const int head = ReadGmBypassDCache(
+        completion + gmm::secondDownCounter * gmm::readyStride + gmm::decisionWord + gmm::decisionSlots);
     const int remaining = groups[w.local - 1] - head;
     int sent = owner < 15 ? ReturnPrefix(prefix, expertIds, destinations, first, begin, peer, w.slots, head) : 0;
     // Pieces of at most two epilogue pieces keep the links fed after MIX.

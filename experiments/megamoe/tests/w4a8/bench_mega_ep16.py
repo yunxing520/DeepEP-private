@@ -342,11 +342,14 @@ def main():
     parser.add_argument('--baseline', type=Path, help='Optional compatible DeepEP checkout in the same EP16 job')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
     parser.add_argument('--full', action='store_true', help='128 performance cases, BS 1..16 and 32..512 step 32, balanced/P99')
+    parser.add_argument('--batches', help='Ad hoc scan of these comma separated batch sizes, balanced and P90, without a trace')
     parser.add_argument('--prepare-only', action='store_true', help='Check routes and compile libraries offline')
     args = parser.parse_args()
     batches = FULL_BATCHES if args.full else QUICK_BATCHES
+    if args.batches:
+        batches = tuple(int(x) for x in args.batches.split(','))
     loads = ('balanced', 'p99' if args.full else 'p90')
-    trace_enabled = not args.no_trace and not args.full
+    trace_enabled = not args.no_trace and not args.full and not args.batches
     output = args.output.resolve()
     builds = dict(versions(args.baseline))
     if args.prepare_only:
