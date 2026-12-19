@@ -2,6 +2,38 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-19 · EP16 用 Histograms 并行统计大批量路由
+
+基线 `3b06c75`。BS448 四种负载的 Route 耗时由 11.78～12.39 降至 7.71～8.07 µs，端到端 P50 降低 0.16%～1.58%。BS1 case3 P90 本轮回退 3.21%，短路径没有执行直方图指令，仍需复测。
+
+`exchange.hpp` 对 BS≥256 的 int32 路由做一次向量扫描。将每个 ID 的高位作为分组条件，低 7 位作为 128 桶索引，384 和 640 专家分别使用 3 和 5 个寄存器。仅匹配分组的低字节参与 `Histograms`，避免负数和高位 ID 被截断到有效专家。扫描到当前核负责的区间之前保存频数快照。SIMT 补计不足一个向量的前缀，按原槽位顺序生成逆映射。int64 和较短输入沿用原有算法。
+
+每次取完整调用耗时最大的卡，再对其 Route、Map 等分段分别取中位数。BS448 均衡的 Route 和 Map 在 case3 分别是 7.82 和 4.21 µs，在 case4 分别是 8.07 和 4.55 µs。发送内核同时传输前缀和激活，广播耗时仍需单独测量，15 µs 目标待验证。从 Route 启动到 Dispatch 启动，case3 均衡从 21.65 降至 17.64 µs，case4 均衡从 22.04 降至 17.81 µs。下一步重点是让输入量化与路由统计并行。
+
+| 用例 | BS | 路由 | 基线 P50 / P95 µs | 候选 P50 / P95 µs | P50 变化 | P95 变化 |
+|---|---:|---|---:|---:|---:|---:|
+| case3 | 1 | 均衡 | 101.12 / 102.83 | 101.37 / 102.57 | +0.24% | -0.26% |
+| case3 | 1 | P90 | 103.97 / 107.33 | 107.31 / 109.49 | +3.21% | +2.01% |
+| case3 | 448 | 均衡 | 361.60 / 363.63 | 355.88 / 358.43 | -1.58% | -1.43% |
+| case3 | 448 | P90 | 478.99 / 484.80 | 474.39 / 480.99 | -0.96% | -0.79% |
+| case4 | 1 | 均衡 | 115.42 / 117.35 | 114.10 / 115.30 | -1.15% | -1.75% |
+| case4 | 1 | P90 | 115.47 / 116.68 | 116.03 / 117.60 | +0.48% | +0.79% |
+| case4 | 448 | 均衡 | 521.92 / 525.57 | 517.89 / 523.76 | -0.77% | -0.34% |
+| case4 | 448 | P90 | 643.51 / 651.38 | 642.47 / 648.89 | -0.16% | -0.38% |
+
+第一版逐组重复扫描，在 BS448 均衡下 case3 Route 为 9.86 µs，case4 为 12.32 µs。第二版合并扫描后分别为 7.78 和 8.05 µs，BS512 分别为 8.11 和 8.29 µs。第三版尝试直接从固定 UB 偏移读取余段，单卡检查触发向量核越界，已撤回该读法。提交版从原始 ID 补读余段。单卡逐项对比 272 组频数前缀和稳定排序逆映射，覆盖 int32、int64、掩码、超界 ID、单一热点及非整向量长度。16 卡 256 组边界路由通过，179 项 CPU 测试通过。快测复核 64 份 profiler、5,888 条跨度和 256 份末次输出，均与 CPU 参考一致。
+
+Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。H/I/E 为 3840/1280/384 和 4096/1536/640，TopK 8，两层 Liquid W4A8 GroupSize 64，BF16 输入输出，FP32 Smooth。激活种子 20261207 + rank + BS，权重种子 100、200，ref-balanced 种子 20261014，合成 P90 种子 20261207 + BS。BS448 的峰均比、热点占比和前 20% 占比为 1.4749、31.80%、79.40%，BS1 为 1.5、33.33%、79.69% 或 100%。
+
+范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。复用参考工程建图、校时及 profiler，校时常量从 CPU 拷入。单组 16 进程先基线后候选，预热 5 次，ACLGraph 开 StaticKernel、关 SuperKernel。每次调用刷新 128 MiB L2、仅回载输入激活、执行 64 KiB NOP、A5 时钟对齐。按每次 replay 第 4～23 次调用取 16 卡最大 Route 至 Combine 跨度。原始记录在本地 `improve/DeepEP-gpt6.3/performance/dec19-hist`、`dec19-hist2` 和 `dec19-hist4`。前两版将快测的 `--no-trace` 换成 `--bs 448 512`。
+
+```bash
+bash ../improve/DeepEP-gpt6.3/tmp/route-probe.sh /data03/rrh/code/improve/DeepEP-gpt6.3/tmp/wave-3b06c75
+bash ../improve/DeepEP-gpt6.3/tmp/wave-replay.sh --baseline /data03/rrh/code/improve/DeepEP-gpt6.3/tmp/wave-3b06c75 --no-trace
+bash ../improve/DeepEP-gpt6.3/tmp/wave-edge.sh --bs 1 16 17 24 25 80 81 255 256 257 447 448 449 511 512 1
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m pytest -q experiments/megamoe/tests/w4a8 experiments/megamoe/tests/test_megamoe_runtime.py experiments/megamoe/tests/test_public_api.py
+```
+
 ## 2026-12-19 · EP16 分开选择路由算法和两层 GMM 的执行方式
 
 相对 `257d9e4`，BS11 均衡 case3 的 P50 从 221.45 降至 207.35 µs，case4 从 394.71 降至 343.52 µs。BS10 到 11 的增量分别从 15.30、51.62 µs 收窄至 0.31、1.96 µs。合成 P99 的 BS11 也分别降时 4.20% 和 11.08%。

@@ -346,33 +346,120 @@ constexpr int countMask = stripeUnit - 1;
 static_assert(blocks * routeStripe >= maxSlots && maxSlots % threads == 0);
 static_assert(maxSlots < stripeUnit / 2);
 
+// The SIMT prefix scan occupies the first 4 KiB. Keep the VF snapshots
+// and the incoming IDs disjoint until all inverse indices are written.
+constexpr int countsOffset = 4096;
+constexpr int routeIdsOffset = 8192;
+static_assert((maxExperts + 1 + routeStripe + maxExperts / 32) * sizeof(int32_t) <= countsOffset);
+static_assert(countsOffset + 2 * maxExperts * sizeof(uint16_t) <= routeIdsOffset);
+
+#ifdef __DAV_C310_VEC__
+// Each match mask selects just the low byte of matching INT32 IDs. Group
+// by the upper bits before narrowing so masked IDs never alias valid bins.
+__simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::RegTensor<uint32_t>& bank,
+                                      Reg::RegTensor<uint32_t>& keys, uint32_t index, Reg::MaskReg& words)
+{
+    using namespace AscendC::Reg;
+    MaskReg selected;
+    Compares<uint32_t, CMPMODE::EQ>(selected, bank, index, words);
+    Histograms<uint8_t, uint16_t, HistogramsBinType::BIN0, HistogramsType::FREQUENCY>(
+        counts, reinterpret_cast<RegTensor<uint8_t>&>(keys), selected);
+}
+
+__simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
+                                    uint32_t experts, uint32_t slots, uint32_t first)
+{
+    using namespace AscendC::Reg;
+    auto bins = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<uint16_t> bank0, bank1, bank2, bank3, bank4;
+    Duplicate(bank0, uint16_t(0), bins);
+    Duplicate(bank1, uint16_t(0), bins);
+    Duplicate(bank2, uint16_t(0), bins);
+    Duplicate(bank3, uint16_t(0), bins);
+    Duplicate(bank4, uint16_t(0), bins);
+    RegTensor<uint32_t> low;
+    Duplicate(low, 127U);
+    for (uint32_t start = 0; start < slots; start += 64) {
+        uint32_t remaining = slots - start;
+        auto words = UpdateMask<uint32_t>(remaining);
+        RegTensor<uint32_t> values, bank, keys;
+        LoadAlign(values, ids + start);
+        ShiftRights(bank, values, static_cast<int16_t>(7), words);
+        And(keys, values, low, words);
+        CountBank(bank0, bank, keys, 0, words);
+        CountBank(bank1, bank, keys, 1, words);
+        CountBank(bank2, bank, keys, 2, words);
+        if (experts == 640) {
+            CountBank(bank3, bank, keys, 3, words);
+            CountBank(bank4, bank, keys, 4, words);
+        }
+        // Snapshot the counts just before the stripe's first vector.
+        if (start + 64 == first) {
+            StoreAlign(counts + maxExperts, bank0, bins);
+            StoreAlign(counts + maxExperts + 128, bank1, bins);
+            StoreAlign(counts + maxExperts + 256, bank2, bins);
+            StoreAlign(counts + maxExperts + 384, bank3, bins);
+            StoreAlign(counts + maxExperts + 512, bank4, bins);
+        }
+    }
+    StoreAlign(counts, bank0, bins);
+    StoreAlign(counts + 128, bank1, bins);
+    StoreAlign(counts + 256, bank2, bins);
+    StoreAlign(counts + 384, bank3, bins);
+    StoreAlign(counts + 512, bank4, bins);
+}
+#endif
+
 template <typename Index>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
     __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends,
-    __ubuf__ int32_t* histogram, int experts, int slots)
+    __ubuf__ int32_t* histogram, int experts, int slots, __ubuf__ uint16_t* counts)
 {
     const int tid = Simt::GetThreadIdx<0>();
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int first = Simt::GetBlockIdx() * routeStripe;
     auto* keys = histogram + maxExperts + 1;
-    for (int e = tid; e <= experts; e += threads) histogram[e] = 0;
-    Simt::ThreadBarrier();
-    // Issue independent GM reads before the histogram's serial UB atomics.
-    Index batch[maxSlots / threads];
+    if (counts) {
+        const int aligned = first / 64 * 64;
+        int earlierValid = 0;
+        for (int e = tid; e < experts; e += threads) {
+            const int earlier = aligned && first < slots ? counts[maxExperts + e] : 0;
+            histogram[e] = counts[e] + earlier * stripeUnit;
+            earlierValid += earlier;
+        }
+        // Masked slots follow all valid keys in their original order.
+        if (!tid) histogram[experts] = first < slots ? aligned * stripeUnit : 0;
+        Simt::ThreadBarrier();
+        const int validInWarp = Simt::WarpReduceAddSync(earlierValid);
+        if (!lane && validInWarp) Simt::AtomicAdd(histogram + experts, -validInWarp * stripeUnit);
+        // Complete the partial vector preceding this stripe.
+        const int j = aligned + tid;
+        if (j < slots && j < first + routeStripe) {
+            const Index id = ids[j];
+            const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
+            if (j < first) Simt::AtomicAdd(histogram + key, stripeUnit);
+            else keys[j - first] = key;
+        }
+    } else {
+        for (int e = tid; e <= experts; e += threads) histogram[e] = 0;
+        Simt::ThreadBarrier();
+        // Issue independent GM reads before the histogram's serial UB atomics.
+        Index batch[maxSlots / threads];
 #pragma unroll
-    for (int i = 0; i < maxSlots / threads; ++i) {
-        const int j = tid + i * threads;
-        if (j < slots) batch[i] = ids[j];
-    }
+        for (int i = 0; i < maxSlots / threads; ++i) {
+            const int j = tid + i * threads;
+            if (j < slots) batch[i] = ids[j];
+        }
 #pragma unroll
-    for (int i = 0; i < maxSlots / threads; ++i) {
-        const int j = tid + i * threads;
-        if (j >= slots) continue;
-        const Index id = batch[i];
-        const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
-        Simt::AtomicAdd(histogram + key, j < first ? stripeUnit + 1 : 1);
-        if (j >= first && j < first + routeStripe) keys[j - first] = key;
+        for (int i = 0; i < maxSlots / threads; ++i) {
+            const int j = tid + i * threads;
+            if (j >= slots) continue;
+            const Index id = batch[i];
+            const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
+            Simt::AtomicAdd(histogram + key, j < first ? stripeUnit + 1 : 1);
+            if (j >= first && j < first + routeStripe) keys[j - first] = key;
+        }
     }
     Simt::ThreadBarrier();
     // Each warp scans a 32-expert bin. Keep the earlier-stripe count in
@@ -427,7 +514,23 @@ __global__ __aicore__ void LiquidRoute(__gm__ Index* ids, __gm__ int32_t* invers
         Simt::VF_CALL<RouteSmall<Index>>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots);
     } else {
         auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
-        Simt::VF_CALL<RouteLarge<Index>>(Simt::Dim3{threads}, ids, inverse, ends, histogram, experts, slots);
+        __ubuf__ uint16_t* counts = nullptr;
+        if constexpr (sizeof(Index) == 4) {
+            if (slots >= 2048) {
+                InitSocState();
+                LocalTensor<uint32_t> data(TPosition::VECCALC, routeIdsOffset, maxSlots);
+                GlobalTensor<uint32_t> source;
+                source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ids));
+                DataCopy(data, source, slots);
+                SetFlag<HardEvent::MTE2_V>(0);
+                WaitFlag<HardEvent::MTE2_V>(0);
+                counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
+                RouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, experts,
+                            slots, get_block_idx() * routeStripe / 64 * 64);
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        Simt::VF_CALL<RouteLarge<Index>>(Simt::Dim3{threads}, ids, inverse, ends, histogram, experts, slots, counts);
     }
 #endif
 }
