@@ -1320,6 +1320,12 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
 #ifdef __DAV_C310_VEC__
+    // A long tail of tiny experts keeps AIV0 busy expanding weights.
+    // Share the third return only when the remaining FC2 work is small.
+    constexpr int sharedWave = parts - 2;
+    const int tailExperts = experts - cuts[sharedWave + 1].expert;
+    const int returnRows = cuts[sharedWave + 1].row - cuts[sharedWave].row;
+    const bool shareReturn = experts == 24 && returnRows >= 640 && tailExperts <= experts / 3;
     if (get_subblockid() == 1) {
         auto* received = completion + peerCounter * readyStride;
         // The wire splits by expert, the compute waves by actual row count.
@@ -1380,8 +1386,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             JoinFix(completion, downFlag + previous, downCounter + previous);
             LIQUID_TRACE_MARK(4 + 3 * previous);
             const int end = cuts[previous + 1].row;
+            const int producers = shareReturn && previous == sharedWave ? 2 * workers : workers;
             row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS,
-                index, cuts[previous].row, end, k, worker, workers);
+                index, cuts[previous].row, end, k, worker, producers);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
             LIQUID_TRACE_MARK(5 + 3 * previous);
@@ -1389,7 +1396,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             if (worker < 15) {
                 const int limit = ReturnPrefix(sender.prefix, expertIds, index, sender.first,
                                                sender.begin, sender.peer, w.slots, end);
-                WaitWorkers(completion, sendCounter + previous);
+                WaitWorkers(completion, sendCounter + previous, producers);
                 LIQUID_TRACE_MARK(12 + 2 * previous);
                 sender.Post(base, w, txQ, txS, limit);
                 LIQUID_TRACE_MARK(13 + 2 * previous);
@@ -1419,6 +1426,32 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         }
     }
     CloseRing<banks, true>();
+#ifdef __DAV_C310_VEC__
+#ifdef DEEPEP_LIQUID_TRACE
+    // AIV1 uses words 0..17. Clear the helper marker on routing changes.
+    auto* helper = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker)
+                           * TraceSpan::words + 18;
+    asc_store_dev(helper, shareReturn ? asc_get_system_cycle() : static_cast<int64_t>(0));
+#endif
+    if (shareReturn) {
+        // Retire the weight stores before reusing UB. The matching AIV1
+        // joins all FIX events before either lane reads this wave.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        WaitWorkers(completion, downCounter + sharedWave);
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(helper + 1, asc_get_system_cycle());
+#endif
+        row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS,
+            index, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(helper + 2, asc_get_system_cycle());
+#endif
+        AscendC::AtomicAdd(completion + (sendCounter + sharedWave) * readyStride, 1);
+    }
+#endif
 #endif
 }
 }  // namespace liquid256::gmm

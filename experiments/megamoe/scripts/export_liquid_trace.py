@@ -246,6 +246,12 @@ def decode(path, case, bs, rank):
             elif waves and (stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
                 returning = stage == "Return quant"
                 vector = 2 * (lane - 56 if returning else lane) + 1
+                if returning and rec[18]:
+                    wait, ready, done = map(int, rec[18:21])
+                    if not 0 < wait <= ready <= done <= return_quant[:56, 0].min():
+                        raise ValueError(f"{path}: invalid shared return on AIV {vector - 1}")
+                    events.append((stage, "Vector", vector - 1, "Wait FIX + sync", wait, ready))
+                    events.append((stage, "Vector", vector - 1, "Part 2 (shared)", ready, done))
                 for wave in range(parts - int(returning)):
                     mark = 3 + 3 * wave
                     wait, ready, end = map(int, rec[mark:mark + 3])

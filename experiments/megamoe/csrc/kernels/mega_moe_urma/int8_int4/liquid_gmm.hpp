@@ -300,9 +300,9 @@ __aicore__ inline void CloseRing()
 #endif
 }
 
-__aicore__ inline void WaitWorkers(__gm__ int32_t* completion, int counter)
+__aicore__ inline void WaitWorkers(__gm__ int32_t* completion, int counter, int expected = get_block_num())
 {
-    while (AscendC::ReadGmBypassDCache(completion + counter * readyStride) < get_block_num()) {}
+    while (AscendC::ReadGmBypassDCache(completion + counter * readyStride) < expected) {}
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
 }
