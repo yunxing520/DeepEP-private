@@ -38,15 +38,31 @@
 | case4 | 512 | 均衡 | 508.96 / 511.75 | 509.45 / 513.79 | +0.09% | +0.40% |
 | case4 | 512 | P90 | 658.59 / 664.34 | 659.68 / 663.07 | +0.17% | -0.19% |
 
+### BS448 和 BS512 均衡与 P99 复测，单位 µs
+
+`dec20-share-p99-r4` 在同一作业中完成两版对照，库哈希与快测一致。case3 均衡再次降时，P99 的 P50 分别增加 2.35 和 1.02 µs，P95 分别降低 4.85 和 0.83 µs。case4 BS512 均衡回退 0.77%。合成 P99 的种子为 20261207 + BS，实测峰均比约 1.700、最热占比 51.40%、前 20% 占比 87.50%。
+
+| 用例 | BS | 路由 | 基线 P50 / P95 | 候选 P50 / P95 | P50 变化 | P95 变化 |
+|---|---:|---|---:|---:|---:|---:|
+| case3 | 448 | 均衡 | 345.89 / 349.51 | 341.33 / 344.01 | -1.32% | -1.57% |
+| case3 | 448 | P99 | 535.46 / 547.77 | 537.81 / 542.92 | +0.44% | -0.89% |
+| case3 | 512 | 均衡 | 377.42 / 379.65 | 374.89 / 376.95 | -0.67% | -0.71% |
+| case3 | 512 | P99 | 595.07 / 601.93 | 596.10 / 601.10 | +0.17% | -0.14% |
+| case4 | 448 | 均衡 | 481.66 / 483.26 | 482.89 / 487.50 | +0.26% | +0.88% |
+| case4 | 448 | P99 | 716.72 / 723.69 | 716.06 / 721.51 | -0.09% | -0.30% |
+| case4 | 512 | 均衡 | 508.34 / 510.09 | 512.28 / 514.41 | +0.77% | +0.85% |
+| case4 | 512 | P99 | 784.42 / 788.99 | 787.08 / 796.39 | +0.34% | +0.94% |
+
 ### 复现条件
 
 Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。case3、case4 的 H/I/E 分别为 3840/1280/384 和 4096/1536/640。TopK 8，BF16 输入输出，FP32 Smooth，两层 Liquid W4A8 K64。权重种子 100、200，激活种子 20261207 + rank + BS。ref-balanced 种子 20261014，合成 P90 种子 20261207 + BS。BS448、512 实际峰均比约 1.475，最热占比 31.8%，前 20% 占比 79.4%。BS1 为 1.5、33.33%、79.69% 或 100%。
 
-范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。本机脚本从 CPU 拷入校时常量。同一 16 卡作业先基线再候选，每个形状预热 5 次，StaticKernel 开、SuperKernel 关。固定输入地址，ACLGraph 内每次调用刷新 128 MiB L2、回载激活、执行 64 KiB NOP、A5 校时。统计第 4～23 次调用的 16 卡最大 Route 至 Combine 跨度。两轮共复核 11,776 条逐卡跨度，512 份末次输出逐元素匹配 CPU。288 组边界路由和 179 项 CPU 测试通过。普通库 SHA-256 前缀依次为基线 `8e142ede8f08`、快测 `5440cd2f3782`、筛选 `d006046bbec4`，快测打点库 `986e5ca90eef`。原始数据位于本机 `improve/DeepEP-gpt6.3/performance/` 下的同名目录。额外 P99 测试在基线阶段收到 SIGTERM，仅统计已完成的均衡与 P90 对照。
+范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。本机脚本从 CPU 拷入校时常量。同一 16 卡作业先基线再候选，每个形状预热 5 次，StaticKernel 开、SuperKernel 关。固定输入地址，ACLGraph 内每次调用刷新 128 MiB L2、回载激活、执行 64 KiB NOP、A5 校时。统计第 4～23 次调用的 16 卡最大 Route 至 Combine 跨度。三轮共复核 17,664 条逐卡跨度，768 份末次输出逐元素匹配 CPU。288 组边界路由和 179 项 CPU 测试通过。普通库 SHA-256 前缀依次为基线 `8e142ede8f08`、快测 `5440cd2f3782`、筛选 `d006046bbec4`，快测打点库 `986e5ca90eef`。原始数据位于本机 `improve/DeepEP-gpt6.3/performance/` 下的同名目录。先前 P99 试跑在基线阶段收到 SIGTERM，统计采用完整重试结果。
 
 ```bash
 bash ../improve/DeepEP-gpt6.3/tmp/wave-replay.sh --baseline /data03/rrh/code/improve/DeepEP-gpt6.3/tmp/wave-6814319
 bash ../improve/DeepEP-gpt6.3/tmp/wave-replay.sh --baseline /data03/rrh/code/improve/DeepEP-gpt6.3/tmp/wave-6814319 --bs 448 512
+bash ../improve/DeepEP-gpt6.3/tmp/wave-replay.sh --baseline /data03/rrh/code/improve/DeepEP-gpt6.3/tmp/wave-6814319 --bs 448 512 --skew p99
 bash ../improve/DeepEP-gpt6.3/tmp/wave-edge.sh --bs 1 24 25 80 81 255 256 288 319 320 321 352 384 447 448 449 512 1
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m pytest -q experiments/megamoe/tests/w4a8 experiments/megamoe/tests/test_megamoe_runtime.py experiments/megamoe/tests/test_public_api.py
 ```
