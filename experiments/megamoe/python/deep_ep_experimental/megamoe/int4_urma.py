@@ -145,7 +145,9 @@ class UrmaPlan:
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
         send(packed, False)
-        groups = torch.empty(local, device=self.device, dtype=torch.int64)
+        # The fused large-batch map appends the common dispatch boundary.
+        group_count = local + int(kernels.fused and not self.small)
+        groups = torch.empty(group_count, device=self.device, dtype=torch.int64)
         index = torch.empty(rows, device=self.device, dtype=torch.int32)
         row_experts = torch.empty_like(index)
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),

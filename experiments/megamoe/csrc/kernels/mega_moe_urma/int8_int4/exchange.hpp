@@ -95,7 +95,8 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     const int begin = peer * w.local;
     const int start = begin ? (begin - 1) / 8 * 8 : 0;
     const int first = begin ? ReadGmBypassDCache(ends + begin - 1) : 0;
-    const int head = ReadGmBypassDCache(ends + begin + gmm::HeadExperts(w.local) - 1) - first;
+    const int stripe = ReadGmBypassDCache(ends + begin + w.local / gmm::headDivisor - 1) - first;
+    const int head = stripe > w.slots / gmm::headLoadDivisor ? ReadGmBypassDCache(ends + begin) - first : stripe;
     const int rows = ReadGmBypassDCache(ends + begin + w.local - 1) - first;
     const int target = w.Inbox() + w.rank * w.slots * w.width;
     LIQUID_TRACE_MARK(9);
@@ -608,6 +609,24 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             part = stop ? ends[stop - 1] - before : 0;
         }
         const int row = Simt::WarpReduceAddSync(part);
+#ifdef DEEPEP_LIQUID_STATIC
+        // At src == 0, part spans [0, e) on each source. If any remote
+        // sender shortened its stripe, only expert 0 is safe to gather.
+        if (slots > shortSlots && src == 0 && e == local / gmm::headDivisor) {
+            const bool trimmed = lane != rank && part > slots / gmm::headLoadDivisor;
+            const int anyTrimmed = Simt::WarpReduceAddSync(static_cast<int>(trimmed));
+            int ready = row;
+            if (anyTrimmed) {
+                int firstExpert = 0;
+                if (lane < 16) {
+                    auto* source = lane == rank ? selfEnds : summaries + lane * experts;
+                    firstExpert = source[base] - (base ? source[base - 1] : 0);
+                }
+                ready = Simt::WarpReduceAddSync(firstExpert);
+            }
+            if (lane == 0) groupEnds[local] = ready;
+        }
+#endif
         auto* ends = src == rank ? selfEnds : summaries + src * experts;
         const int first = base + e ? ends[base + e - 1] : 0;
         const int count = ends[base + e] - first;

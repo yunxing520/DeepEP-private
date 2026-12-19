@@ -21,9 +21,11 @@ struct WeightLayout {
 };
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
-// Four row waves. The initial transfer covers one eighth of the experts.
+// Four row waves. Shrink a heavy peer's head to the first expert.
 constexpr int parts = 4;
-__aicore__ inline int HeadExperts(int experts) { return experts / 8; }
+constexpr int headDivisor = 8;
+// Switch to one expert above twice the balanced stripe size over 16 peers.
+constexpr int headLoadDivisor = 16 * headDivisor / 2;
 // Include the next expert in case the first quarter rounds down by a few rows.
 __aicore__ inline int MiddleExperts(int experts) { return experts / 4 + 1; }
 
@@ -49,7 +51,8 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 
 __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
-    const int rows = ends[HeadExperts(experts) - 1];
+    // BuildMap supplies the common prefix, including locally packed rows.
+    const int rows = ends[experts];
     return rows < 512 ? rows : 512;
 }
 
