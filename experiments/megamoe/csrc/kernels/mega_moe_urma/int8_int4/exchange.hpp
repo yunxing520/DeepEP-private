@@ -68,13 +68,10 @@ constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
 constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
-// The rows of the second quarter of the destination's experts form the
-// middle cut. Its own signal lets Gather start before the last half lands.
+// The rows from the end of the first eighth to the middle of the second
+// quarter of the destination's experts form the middle cut. Its own signal
+// lets Gather start before the last rows land.
 constexpr int middleSignal = 88;
-// The queue serves the edges of a rank in a fixed order, so a large cut
-// posted behind another edge's head delays it. A sender holds the larger
-// cuts for this many microseconds after its head signal.
-constexpr int headDelayUs = 24;
 constexpr int senders = 15;
 static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
               returnSignal + sizeof(uint64_t) <= signalStride && middleSignal + sizeof(uint64_t) <= signalStride);
@@ -119,14 +116,8 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     LIQUID_TRACE_MARK(12);
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
-    // Let every head of this rank reach the wire before the larger cuts
-    // of this edge are posted behind it.
-    {
-        const uint64_t leave = asc_get_system_cycle() + 1000 * headDelayUs;
-        while (asc_get_system_cycle() < leave) {}
-    }
-    // The rows of the second quarter of the destination's experts form the
-    // middle cut, which AIV1 gathers before the last half has landed.
+    // The middle cut goes out right behind the head of the same edge. Both
+    // are posted before this launch waits for the incoming heads.
     const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
     MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width,
                      (middle - head) * w.width, peer);
@@ -134,10 +125,6 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(timer.record + 23, asc_get_system_cycle());
 #endif
-    MegaMoeUrma::Put(base, target + middle * w.width, codes + (first + middle) * w.width,
-                     (rows - middle) * w.width, peer);
-    LIQUID_TRACE_MARK(14);
-    PublishEpoch(base, w.rank, peer, tailSignal);
     LIQUID_TRACE_MARK(3);
     MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + headSignal, sequence);
     LIQUID_TRACE_MARK(4);
@@ -145,6 +132,31 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     asc_store_dev(timer.record + 15, static_cast<int64_t>(head));
     asc_store_dev(timer.record + 16, static_cast<int64_t>(rows - head));
 #endif
+}
+
+// The tail goes out in a launch of its own. The dispatch launch ends as soon
+// as the heads have arrived, about 20 us after its start; the tails follow
+// at about the time they had when the dispatch launch still held them back.
+__aicore__ inline void PostDispatchRest(__gm__ uint8_t* base, __gm__ int32_t* ends,
+    __gm__ uint8_t* codes, Wire w, int lane LIQUID_TRACE_PARAM)
+{
+    const int peer = MegaMoeUrma::PeerForOwner(w.rank, lane);
+#ifdef DEEPEP_LIQUID_TRACE
+    // The tail publish time keeps the record word the dispatch launch used
+    // for it before the tails moved into this launch.
+    auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + lane) * TraceSpan::words;
+#endif
+    const int begin = peer * w.local;
+    const int first = begin ? ReadGmBypassDCache(ends + begin - 1) : 0;
+    const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
+    const int rows = ReadGmBypassDCache(ends + begin + w.local - 1) - first;
+    const int target = w.Inbox() + w.rank * w.slots * w.width;
+    MegaMoeUrma::Put(base, target + middle * w.width, codes + (first + middle) * w.width,
+                     (rows - middle) * w.width, peer);
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(record + 14, asc_get_system_cycle());
+#endif
+    PublishEpoch(base, w.rank, peer, tailSignal);
 }
 
 // The middle cut gates the first AIV1 gather, the tail signal the second.
@@ -253,6 +265,27 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
     liquid256::Wire w{rank, slots, width, local, capacitySlots};
     liquid256::LiquidSend<<<15, nullptr, stream>>>(base, ends, codes, scales, w, returning LIQUID_TRACE_ARG);
 }
+
+#ifdef DEEPEP_LIQUID_STATIC
+namespace liquid256 {
+extern "C" __global__ __aicore__ void LiquidSendRest(__gm__ uint8_t* base, __gm__ int32_t* ends,
+    __gm__ uint8_t* codes, Wire w LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    AscendC::InitSocState();
+    PostDispatchRest(base, ends, codes, w, get_block_idx() LIQUID_TRACE_ARG);
+#endif
+}
+}
+
+extern "C" void liquid_send_rest(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes,
+                                 int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
+{
+    liquid256::Wire w{rank, slots, width, local, capacitySlots};
+    liquid256::LiquidSendRest<<<15, nullptr, stream>>>(base, ends, codes, w LIQUID_TRACE_ARG);
+}
+#endif
 
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
@@ -841,7 +874,7 @@ __aicore__ inline void ReturnEpilogue(__gm__ uint8_t* base, __gm__ int32_t* dot,
     auto* ready = completion + gmm::secondReturnCounter * gmm::readyStride;
     const int first = gmm::ReturnFirstPiece(w.width);
     // Rows of later quarters are left to the launch after MIX.
-    const int limit = groups[gmm::returnQuarters * gmm::HeadExperts(w.local) - 1];
+    const int limit = groups[gmm::returnQuarters * gmm::FixQuarter(w.local) - 1];
     int row = 0;
     int pieces = 0;
     int fixed = 0;
@@ -858,7 +891,7 @@ __aicore__ inline void ReturnEpilogue(__gm__ uint8_t* base, __gm__ int32_t* dot,
         // the scalar unit must not reach the arrival barrier below before
         // this core's own Cube has been seen, or the barrier would let a
         // worker read column tiles that slower Cubes have not written yet.
-        while (fixed == 0 || (fixed < gmm::returnQuarters && groups[fixed * gmm::HeadExperts(w.local) - 1] < end)) {
+        while (fixed == 0 || (fixed < gmm::returnQuarters && groups[fixed * gmm::FixQuarter(w.local) - 1] < end)) {
             asc_sync_intra_wait(PIPE_MTE2, gmm::firstFixFlag + 2 * fixed);
             SetFlag<HardEvent::MTE2_S>(0);
             WaitFlag<HardEvent::MTE2_S>(0);

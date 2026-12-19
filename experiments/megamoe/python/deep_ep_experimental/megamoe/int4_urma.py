@@ -41,11 +41,13 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_return.restype = None
             self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
             self.lib.liquid_combine.restype = None
+            self.lib.liquid_send_rest.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
+            self.lib.liquid_send_rest.restype = None
         if trace:
             for function in (
                 self.lib.liquid_route, self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
-                self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_map_gather, self.lib.liquid_move,
-                self.lib.liquid_return, self.lib.liquid_gmm_activation, self.lib.liquid_combine,
+                self.lib.liquid_send, self.lib.liquid_send_rest, self.lib.liquid_map, self.lib.liquid_map_gather,
+                self.lib.liquid_move, self.lib.liquid_return, self.lib.liquid_gmm_activation, self.lib.liquid_combine,
             ):
                 function.argtypes = [*function.argtypes, ctypes.c_void_p]
 
@@ -155,6 +157,10 @@ class UrmaPlan:
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
         send(packed, False)
+        if kernels.fused and not self.small:
+            # The middle and tail cuts leave in a launch of their own, so the
+            # dispatch launch ends as soon as the heads have arrived.
+            lib.liquid_send_rest(*context(), ends.data_ptr(), packed[0].data_ptr(), *self.wire, *trace_args)
         groups = torch.empty(local, device=self.device, dtype=torch.int64)
         index = torch.empty(rows, device=self.device, dtype=torch.int32)
         row_experts = torch.empty_like(index)

@@ -92,6 +92,7 @@ def decode(path, case, bs, rank):
     return_parts = raw[STAGES.index("Return"), :15, 5]
     early_return = bool(return_quant[56:, 0].any())
     pipelined = bool(return_parts.any())
+    # The launch after MIX takes one to four parts, by the rows the epilogue left.
     if early_return and (not fused_down or not 1 <= return_parts[0] <= 4):
         raise ValueError(f"{path}: invalid FC2 return pipeline")
     if pipelined and (return_parts[0] < 1 or not np.all(return_parts == return_parts[0])):
@@ -142,6 +143,10 @@ def decode(path, case, bs, rank):
                             # 23: the middle cut and its signal are posted.
                             ticks = [*ticks[:7], int(rec[23]), *ticks[7:]]
                             names = (*names[:6], "Middle posted", *names[6:])
+                        if rec[14] > stop:
+                            # The tails leave in the launch after the dispatch launch.
+                            ticks = [*ticks[:8], ticks[9], ticks[10], ticks[11], int(rec[14])]
+                            names = (*names[:8], "Wait head", "Exit", "Tail posted (next launch)")
                     # The AIV1 owner of this peer waits for the middle cut (6 -> 8) and the
                     # tail (19 -> 21), then drains the queue (17 -> 18).
                     waits = []
@@ -200,34 +205,20 @@ def decode(path, case, bs, rank):
                 worker = lane - 56
                 vector = worker * 2 + 1
                 ready, done, send, rows = map(int, rec[2:6])
-                # Words 6-9 hold the second epilogue cut (zero when it is empty).
-                ready2, done2, send2, rows2 = map(int, rec[6:10])
-                second = bool(rows2)
-                # Workers 15 and up only quantize: their send word stays zero.
-                sent = worker < 15
-                if not start <= ready <= done <= (send if sent else stop) or rows < 0:
+                if not start <= ready <= done <= stop or rows < 0:
                     raise ValueError(f"{path}: invalid FC2 head on AIV1 {worker}")
-                if rows2 and not (send if sent else done) <= ready2 <= done2 <= (send2 if sent else stop):
-                    raise ValueError(f"{path}: invalid second FC2 cut on AIV1 {worker}")
                 events.append((stage, "Vector", vector, "Wait FC2 FIX + sync", start, ready))
-                events.append((stage, "Vector", vector, "Part 0" if rows else "Empty part", ready, done))
+                label = "Part 0" if rows else "Empty part"
+                events.append((stage, "Vector", vector, label, ready, done))
                 if worker < 15:
                     if not done <= send <= stop:
                         raise ValueError(f"{path}: invalid early PUT on AIV1 {worker}")
                     peer = worker + int(worker >= rank)
                     events.append((stage, "Vector", vector, "Wait head quant", done, send))
-                    events.append(("Return", "Vector", vector, f"Submit cut 0 · peer {peer}", send, ready2 if second else stop))
-                    events.append(("Return", "Peer", peer, "Submit cut 0", send, ready2 if second else stop))
-                elif second:
-                    events.append((stage, "Vector", vector, "Wait cut 0 send", done, ready2))
-                if second:
-                    events.append((stage, "Vector", vector, "Part 1", ready2, done2))
-                    if worker < 15:
-                        events.append((stage, "Vector", vector, "Wait head quant", done2, send2))
-                        events.append(("Return", "Vector", vector, f"Submit cut 1 · peer {peer}", send2, stop))
-                        events.append(("Return", "Peer", peer, "Submit cut 1", send2, stop))
+                    events.append(("Return", "Vector", vector, f"Submit cut 0 · peer {peer}", send, stop))
+                    events.append(("Return", "Peer", peer, "Submit cut 0", send, stop))
             elif stage == "Return quant" and rec[2]:
-                if rec[2] != return_parts[0] or rec[2] > (4 if early_return else 8):
+                if rec[2] != return_parts[0] or not 1 <= rec[2] <= 8:
                     raise ValueError(f"{path}: invalid quantization cuts on AIV {lane}")
                 for part in range(int(rec[2])):
                     mark = 3 + 5 * part

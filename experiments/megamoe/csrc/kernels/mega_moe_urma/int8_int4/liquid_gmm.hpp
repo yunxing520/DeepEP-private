@@ -25,9 +25,15 @@ constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
 // The first two activation parts are gathered before the MIX launch.
 constexpr int parts = 8;
-constexpr int headParts = 2;
+// The first dispatch cut holds an eighth of the experts of a destination, so
+// it crosses the fabric in about half the time of a quarter; the second cut
+// runs to the middle of the second quarter and leaves right behind the first,
+// so that the Cube has enough rows to work on while the tail is in flight.
+// The FIX flags of FC2 stay on quarter boundaries.
+constexpr int headParts = 1;
 __aicore__ inline int HeadExperts(int experts) { return headParts * experts / parts; }
-__aicore__ inline int MiddleExperts(int experts) { return 2 * HeadExperts(experts); }
+__aicore__ inline int MiddleExperts(int experts) { return 3 * HeadExperts(experts); }
+__aicore__ inline int FixQuarter(int experts) { return experts / 4; }
 static_assert(2 * stages * tileBytes <= 512 * 1024);
 
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
@@ -411,15 +417,15 @@ __aicore__ inline void RunGmm(
         if constexpr (pass == Pass::Down) {
             // FC2 input readiness implies AIV1 already consumed the first
             // FC1 flag. Reuse it after FIX commits the first quarter.
-            if (e + 1 == HeadExperts(experts))
+            if (e + 1 == FixQuarter(experts))
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag));
             // FC2 of a later quarter has consumed the SwiGLU parts of that
             // quarter, so AIV1 has retired the matching FC1 flag already.
-            if (e + 1 == 2 * HeadExperts(experts))
+            if (e + 1 == 2 * FixQuarter(experts))
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + 2));
-            if (e + 1 == 3 * HeadExperts(experts))
+            if (e + 1 == 3 * FixQuarter(experts))
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + 4));
-            if (e + 1 == 4 * HeadExperts(experts))
+            if (e + 1 == 4 * FixQuarter(experts))
                 asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + 6));
         }
 #endif
