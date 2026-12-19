@@ -297,7 +297,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
 }
 #endif
 
-__aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 2>& inputs,
+__aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
                                const GlobalTensor<int32_t>& gDot, int row, int inputWidth, int rowStride)
 {
     auto data = inputs.AllocTensor<int32_t>();
@@ -322,11 +322,11 @@ __aicore__ inline void ProjectRows(
     const int inputWidth = stage == Activation ? width * 2 : width;
     const int rowStride = dotStride ? dotStride : inputWidth;
     TPipe pipe;
-    TQue<QuePosition::VECIN, 2> inputs;
+    TQue<QuePosition::VECIN, 4> inputs;
     TQue<QuePosition::VECIN, 1> coefficients;
     TQue<QuePosition::VECOUT, 2> outputs;
     TBuf<TPosition::VECCALC> scratch;
-    pipe.InitBuffer(inputs, 2, inputWidth * sizeof(int32_t));
+    pipe.InitBuffer(inputs, 4, inputWidth * sizeof(int32_t));
     pipe.InitBuffer(coefficients, 1, inputWidth * sizeof(float));
     pipe.InitBuffer(outputs, 2, width + 32);
     pipe.InitBuffer(scratch, (stage == Activation ? 2 : 1) * width * 4);
@@ -343,6 +343,8 @@ __aicore__ inline void ProjectRows(
         DataCopy(values[width], gSmooth, width);
     }
     LoadDots(inputs, gDot, first, inputWidth, rowStride);
+    if (first + 1 < limit) LoadDots(inputs, gDot, first + 1, inputWidth, rowStride);
+    if (first + 2 < limit) LoadDots(inputs, gDot, first + 2, inputWidth, rowStride);
     LocalTensor<float> channel;
     int previous = -1;
     for (int row = first; row < limit; ++row) {
@@ -355,7 +357,7 @@ __aicore__ inline void ProjectRows(
             channel = coefficients.DeQue<float>();
             previous = expert;
         }
-        if (row + 1 < limit) LoadDots(inputs, gDot, row + 1, inputWidth, rowStride);
+        if (row + 3 < limit) LoadDots(inputs, gDot, row + 3, inputWidth, rowStride);
         const float rowScale = rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
         auto data = inputs.DeQue<int32_t>();
