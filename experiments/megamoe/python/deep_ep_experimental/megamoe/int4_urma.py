@@ -160,9 +160,9 @@ class UrmaPlan:
             sa = torch.empty_like(rx_s)
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
-            # Three gathers, peer arrivals, four FC1 and activation fences,
+            # Three gathers, two peer arrivals, four FC1 and activation fences,
             # three early FC2 and send fences.
-            completion = index.new_empty((18, 32))
+            completion = index.new_empty((19, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),

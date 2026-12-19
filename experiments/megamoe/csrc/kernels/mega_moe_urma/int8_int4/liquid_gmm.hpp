@@ -24,6 +24,8 @@ constexpr uint32_t emptyFlag = 4;
 // Four row waves. The initial transfer covers one eighth of the experts.
 constexpr int parts = 4;
 __aicore__ inline int HeadExperts(int experts) { return experts / 8; }
+// Include the next expert in case the first quarter rounds down by a few rows.
+__aicore__ inline int MiddleExperts(int experts) { return experts / 4 + 1; }
 
 struct Boundary {
     int expert;
@@ -226,7 +228,7 @@ constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
 constexpr int gatherCounter = 0;
 constexpr int peerCounter = gatherCounter + 3;
-constexpr int fixCounter = peerCounter + 1;
+constexpr int fixCounter = peerCounter + 2;
 constexpr int activationCounter = fixCounter + parts;
 constexpr int downCounter = activationCounter + parts;
 constexpr int sendCounter = downCounter + parts - 1;

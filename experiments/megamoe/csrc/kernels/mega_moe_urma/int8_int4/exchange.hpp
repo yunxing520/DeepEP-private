@@ -60,13 +60,14 @@ __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
 // The previous Return handshake already retired every reader of this peer's
 // dispatch rows and prefix. Its Combine reads only the fixed return region.
 // Short batches use the first 32 bytes for MTE. Large batches use one
-// immutable local sequence and three independent incoming QP0 signals.
+// immutable local sequence and four independent incoming QP0 signals.
 constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
 constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
+constexpr int middleSignal = 88;
 static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
-              returnSignal + sizeof(uint64_t) <= signalStride);
+              middleSignal + sizeof(uint64_t) <= signalStride);
 
 __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
 {
@@ -108,30 +109,49 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     LIQUID_TRACE_MARK(12);
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
-    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (rows - head) * w.width, peer);
+    // Give short heads priority over bulk traffic on the shared link. Each
+    // peer posts its own head before waiting, including on empty edges.
+    auto* incoming = base + peer * signalStride + headSignal;
+    const bool headFirst = rows >= 128 && head <= rows / 4;
+    if (headFirst) MegaMoeUrma::WaitStartAtLeast(incoming, sequence);
+    LIQUID_TRACE_MARK(24);
+    const int middle = ReadGmBypassDCache(ends + begin + gmm::MiddleExperts(w.local) - 1) - first;
+    MegaMoeUrma::Put(base, target + head * w.width, codes + (first + head) * w.width, (middle - head) * w.width, peer);
+    PublishEpoch(base, w.rank, peer, middleSignal);
+    LIQUID_TRACE_MARK(20);
+    MegaMoeUrma::Put(base, target + middle * w.width, codes + (first + middle) * w.width, (rows - middle) * w.width, peer);
     LIQUID_TRACE_MARK(14);
     PublishEpoch(base, w.rank, peer, tailSignal);
     LIQUID_TRACE_MARK(3);
-    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + headSignal, sequence);
+    if (!headFirst) MegaMoeUrma::WaitStartAtLeast(incoming, sequence);
     LIQUID_TRACE_MARK(4);
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(timer.record + 15, static_cast<int64_t>(head));
     asc_store_dev(timer.record + 16, static_cast<int64_t>(rows - head));
+    asc_store_dev(timer.record + 25, static_cast<int64_t>(headFirst));
 #endif
 }
 
-__aicore__ inline void WaitDispatchTail(__gm__ uint8_t* base, Wire w, int owner LIQUID_TRACE_PARAM)
+__aicore__ inline void WaitDispatchCut(__gm__ uint8_t* base, Wire w, int owner, int offset,
+                                       __gm__ int32_t* received LIQUID_TRACE_PARAM)
 {
-    const int peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
-    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+    if (owner < 15) {
+        const int peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
+        const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
 #ifdef DEEPEP_LIQUID_TRACE
-    auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
-    asc_store_dev(record + 6, asc_get_system_cycle());
+        auto* record = trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + owner) * TraceSpan::words;
+        const int mark = offset == middleSignal ? 21 : 6;
+        asc_store_dev(record + mark, asc_get_system_cycle());
 #endif
-    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + tailSignal, sequence);
+        MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + offset, sequence);
 #ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(record + 8, asc_get_system_cycle());
+        asc_store_dev(record + mark + 2, asc_get_system_cycle());
 #endif
+        AtomicAdd(received, 1);
+    }
+    while (ReadGmBypassDCache(received) < 15) {}
+    SetFlag<HardEvent::S_MTE2>(0);
+    WaitFlag<HardEvent::S_MTE2>(0);
 }
 
 // The source buffers live through this MIX launch. Only incoming signals
@@ -306,11 +326,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
 // bits) and earlier stripes (high 16 bits) together. At most 4096 slots
 // can contribute, so neither half overflows even for a fully masked batch.
 constexpr int routeStripe = 80;
+constexpr int maxSlots = 512 * 8;
 constexpr int maxExperts = 640;
 constexpr int stripeUnit = 1 << 16;
 constexpr int countMask = stripeUnit - 1;
-static_assert(blocks * routeStripe >= 512 * 8);
-static_assert(512 * 8 < stripeUnit / 2);
+static_assert(blocks * routeStripe >= maxSlots && maxSlots % threads == 0);
+static_assert(maxSlots < stripeUnit / 2);
 
 template <typename Index>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
@@ -324,8 +345,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
     auto* keys = histogram + maxExperts + 1;
     for (int e = tid; e <= experts; e += threads) histogram[e] = 0;
     Simt::ThreadBarrier();
-    for (int j = tid; j < slots; j += threads) {
-        const Index id = ids[j];
+    // Issue independent GM reads before the histogram's serial UB atomics.
+    Index batch[maxSlots / threads];
+#pragma unroll
+    for (int i = 0; i < maxSlots / threads; ++i) {
+        const int j = tid + i * threads;
+        if (j < slots) batch[i] = ids[j];
+    }
+#pragma unroll
+    for (int i = 0; i < maxSlots / threads; ++i) {
+        const int j = tid + i * threads;
+        if (j >= slots) continue;
+        const Index id = batch[i];
         const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
         Simt::AtomicAdd(histogram + key, j < first ? stripeUnit + 1 : 1);
         if (j >= first && j < first + routeStripe) keys[j - first] = key;
@@ -1035,18 +1066,17 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #ifdef __DAV_C310_VEC__
     if (get_subblockid() == 1) {
         auto* received = completion + peerCounter * readyStride;
-        if (worker < 15) {
-            WaitDispatchTail(base, w, worker LIQUID_TRACE_ARG);
-            AscendC::AtomicAdd(received, 1);
-        }
-        while (AscendC::ReadGmBypassDCache(received) < 15) {}
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+        // The wire splits by expert, the compute waves by actual row count.
+        // Only release wave 0 early if every row it needs is in the middle cut.
+        const bool early = cuts[1].row <= ends[MiddleExperts(experts) - 1];
+        if (early) WaitDispatchCut(base, w, worker, middleSignal, received LIQUID_TRACE_ARG);
         auto* inbox = base + w.Inbox();
         auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
         auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
         int begin = HeadRows(ends, experts);
         for (int cut = 0; cut < 3; ++cut) {
+            if (cut == static_cast<int>(early))
+                WaitDispatchCut(base, w, worker, tailSignal, received + readyStride LIQUID_TRACE_ARG);
             const int end = cut == 2 ? cuts[parts].row : cuts[cut + 1].row;
 #ifdef DEEPEP_LIQUID_TRACE
             auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;

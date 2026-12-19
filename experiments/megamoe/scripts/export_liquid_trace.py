@@ -188,6 +188,13 @@ def decode(path, case, bs, rank):
                         names = ("Epoch", "Read prefix", "Submit prefix", "Submit scales",
                                  f"Submit head ({head_rows} rows)", "Submit head signal",
                                  f"Submit tail ({tail_rows} rows)", "Submit tail signal", "Wait head", "Exit")
+                        if rec[20]:
+                            ticks.insert(7, int(rec[20]))
+                            names = (*names[:6], "Submit middle + signal", "Submit tail", *names[7:])
+                            if rec[25]:
+                                ticks.insert(7, int(rec[24]))
+                                ticks.pop(-2)
+                                names = (*names[:6], "Wait head", *names[6:-2], "Exit")
                     resume, quiet, done = map(int, rec[6:9])
                     if rec[17]:
                         draining, drained = map(int, rec[17:19])
@@ -198,6 +205,11 @@ def decode(path, case, bs, rank):
                         if not valid:
                             raise ValueError(f"{path}: invalid deferred drain on peer {peer}")
                         tail = (("Wait tail", resume, done), ("Quiet", draining, drained))
+                        if waves and rec[21]:
+                            entered, ready = int(rec[21]), int(rec[23])
+                            if not stop <= entered <= ready <= resume:
+                                raise ValueError(f"{path}: invalid middle arrival on peer {peer}")
+                            tail = (("Wait middle", entered, ready), *tail)
                     else:
                         if not stop <= resume <= quiet <= done:
                             raise ValueError(f"{path}: invalid tail completion on peer {peer}")
