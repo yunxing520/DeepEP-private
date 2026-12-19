@@ -33,6 +33,8 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
+            self.lib.liquid_route_pack.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3
+            self.lib.liquid_route_pack.restype = None
             self.lib.liquid_pack_dispatch.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3
             self.lib.liquid_pack_dispatch.restype = None
             self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
@@ -43,7 +45,8 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_combine.restype = None
         if trace:
             for function in (
-                self.lib.liquid_route, self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
+                self.lib.liquid_route, self.lib.liquid_route_pack,
+                self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
                 self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
                 self.lib.liquid_gmm_activation, self.lib.liquid_combine,
             ):
@@ -89,14 +92,17 @@ class UrmaPlan:
 
         ids = buf.topk_idx[:self.bs].flatten()
         experts = local * 16
+        fuse_smooth = kernels.fused and x is not None
+        route_pack = fuse_smooth and ids.element_size() == 4 and self.bs >= 256
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
-            lib.liquid_route(
-                torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(),
-                ends.data_ptr(), experts, slots, ids.element_size(),
-                *trace_args,
-            )
+            if not route_pack:
+                lib.liquid_route(
+                    torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(),
+                    ends.data_ptr(), experts, slots, ids.element_size(),
+                    *trace_args,
+                )
         else:
             dest = torch.where((ids >= 0) & (ids < experts), ids, experts).int()
             # Unique FP32-exact keys order equal experts by token and original slot.
@@ -106,7 +112,6 @@ class UrmaPlan:
             ends = counts[:-1].cumsum(0, dtype=torch.int32)
         # The fused packer takes BF16 and channel multipliers. The other
         # paths take already quantized INT8 and one FP32 scale per token.
-        fuse_smooth = kernels.fused and x is not None
         if fuse_smooth:
             data, scales = x, weights.w1.smooth
         elif x is None:
@@ -115,13 +120,20 @@ class UrmaPlan:
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
             packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
-            pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
-            pack(
-                torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
-                inverse.data_ptr(), ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                experts, slots, width,
-                *trace_args,
-            )
+            if route_pack:
+                lib.liquid_route_pack(
+                    torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
+                    data.data_ptr(), scales.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                    experts, slots, width, *trace_args,
+                )
+            else:
+                pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
+                pack(
+                    torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
+                    inverse.data_ptr(), ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                    experts, slots, width,
+                    *trace_args,
+                )
         else:
             tokens = (permutation // 8).long()
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)

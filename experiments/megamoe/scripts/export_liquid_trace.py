@@ -384,6 +384,16 @@ def decode(path, case, bs, rank):
         drain = max(end, int(raw[STAGES.index("Return"), :15, 3].max()))
         bounds["Return quant"] = (begin, drain)
         bounds["Return"] = (drain, max(drain, bounds["Return"][1]))
+    if raw[STAGES.index("Route"), 0, 3] in (64, 80):
+        # Each AIV starts packing as soon as its own stripe is ready. Keep
+        # individual intervals in the lanes and count the overlap only once.
+        route = raw[STAGES.index("Route"), :56]
+        pack = raw[STAGES.index("Pack"), :56]
+        if (route[:, 1] > pack[:, 0]).any():
+            raise ValueError(f"{path}: packing started before the lane's route was ready")
+        _, route_end = bounds["Route"]
+        pack_start, pack_end = bounds["Pack"]
+        bounds["Pack"] = (max(route_end, pack_start), pack_end)
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):

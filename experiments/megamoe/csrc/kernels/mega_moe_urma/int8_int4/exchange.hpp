@@ -350,7 +350,8 @@ static_assert(maxSlots < stripeUnit / 2);
 // and the incoming IDs disjoint until all inverse indices are written.
 constexpr int countsOffset = 4096;
 constexpr int routeIdsOffset = 8192;
-static_assert((maxExperts + 1 + routeStripe + maxExperts / 32) * sizeof(int32_t) <= countsOffset);
+constexpr int mapOffset = 3072;
+static_assert((maxExperts + 1 + routeStripe + maxExperts / 32) * sizeof(int32_t) <= mapOffset);
 static_assert(countsOffset + 2 * maxExperts * sizeof(uint16_t) <= routeIdsOffset);
 
 #ifdef __DAV_C310_VEC__
@@ -410,7 +411,7 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
 }
 #endif
 
-template <typename Index>
+template <typename Index, int stripe = routeStripe, bool saveRows = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
     __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends,
     __ubuf__ int32_t* histogram, int experts, int slots, __ubuf__ uint16_t* counts)
@@ -418,7 +419,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
     const int tid = Simt::GetThreadIdx<0>();
     const int lane = tid % 32;
     const int warp = tid / 32;
-    const int first = Simt::GetBlockIdx() * routeStripe;
+    const int first = Simt::GetBlockIdx() * stripe;
     auto* keys = histogram + maxExperts + 1;
     if (counts) {
         const int aligned = first / 64 * 64;
@@ -435,7 +436,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
         if (!lane && validInWarp) Simt::AtomicAdd(histogram + experts, -validInWarp * stripeUnit);
         // Complete the partial vector preceding this stripe.
         const int j = aligned + tid;
-        if (j < slots && j < first + routeStripe) {
+        if (j < slots && j < first + stripe) {
             const Index id = ids[j];
             const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
             if (j < first) Simt::AtomicAdd(histogram + key, stripeUnit);
@@ -458,14 +459,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
             const Index id = batch[i];
             const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
             Simt::AtomicAdd(histogram + key, j < first ? stripeUnit + 1 : 1);
-            if (j >= first && j < first + routeStripe) keys[j - first] = key;
+            if (j >= first && j < first + stripe) keys[j - first] = key;
         }
     }
     Simt::ThreadBarrier();
     // Each warp scans a 32-expert bin. Keep the earlier-stripe count in
     // the upper half while replacing the lower half with an inclusive sum.
     constexpr int warps = threads / 32;
-    auto* bins = keys + routeStripe;
+    auto* bins = keys + stripe;
     const int binCount = experts / 32;
     for (int bin = warp; bin < binCount; bin += warps) {
         const int e = bin * 32 + lane;
@@ -491,7 +492,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
         const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
         ends[e] = (bin ? earlier : 0) + (histogram[e] & countMask);
     }
-    for (int i = warp; i < routeStripe && first + i < slots; i += warps) {
+    for (int i = warp; i < stripe && first + i < slots; i += warps) {
         const int key = keys[i];
         const int bin = key / 32;
         const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
@@ -499,7 +500,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
         int count = 0;
         for (int j = lane; j < i; j += 32) count += keys[j] == key;
         const int row = start + Simt::WarpReduceAddSync(count) + histogram[key] / stripeUnit;
-        if (lane == 0) inverse[first + i] = row;
+        if (lane == 0) {
+            inverse[first + i] = row;
+            if constexpr (saveRows) histogram[mapOffset / sizeof(int32_t) + i] = key < experts ? row : slots;
+        }
     }
 }
 
@@ -635,6 +639,116 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
     Encode(values, codes, reinterpret_cast<__ubuf__ float*>(codes + vectors * 64), maximum, mask, vectors);
 }
 #endif
+
+// Each AIV computes the inverse for a whole number of tokens and retains
+// the destinations in its own UB. The packer only reads this local stripe.
+extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
+    __gm__ int32_t* ends, __gm__ bfloat16_t* x, __gm__ float* smooth, __gm__ int8_t* packed,
+    __gm__ float* packedScale, int experts, int slots, int width LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    InitSocState();
+    const int block = get_block_idx();
+    // At most 448 tokens fit exactly in 56 vector-aligned stripes.
+    const int stripe = slots <= blocks * 64 ? 64 : routeStripe;
+    const int first = block * stripe;
+    static_assert(mapOffset + routeStripe * sizeof(int32_t) <= countsOffset);
+    static_assert(routeStripe % 8 == 0);
+    constexpr int maxWidth = 4096;
+    constexpr int inputBytes = maxWidth * sizeof(bfloat16_t);
+    constexpr int outputBytes = maxWidth + 32;
+    constexpr int inputOffset = routeIdsOffset + maxSlots * sizeof(uint32_t);
+    constexpr int smoothOffset = inputOffset + 2 * inputBytes;
+    constexpr int valueOffset = smoothOffset + maxWidth * sizeof(float);
+    constexpr int outputOffset = valueOffset + maxWidth * sizeof(float);
+    static_assert(outputOffset + 2 * outputBytes <= 248 * 1024);
+    LocalTensor<int32_t> targets(TPosition::VECCALC, mapOffset, routeStripe);
+    LocalTensor<uint32_t> data(TPosition::VECCALC, routeIdsOffset, maxSlots);
+    LocalTensor<float> factors(TPosition::VECCALC, smoothOffset, width);
+    GlobalTensor<uint32_t> source;
+    GlobalTensor<bfloat16_t> input;
+    GlobalTensor<float> multipliers, scales;
+    GlobalTensor<int8_t> codes;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ids));
+    input.SetGlobalBuffer(x);
+    multipliers.SetGlobalBuffer(smooth);
+    codes.SetGlobalBuffer(packed);
+    scales.SetGlobalBuffer(packedScale);
+    const int stop = first + stripe < slots ? first + stripe : slots;
+    const int tokens = first < stop ? (stop - first) / 8 : 0;
+    {
+        LIQUID_TRACE_SCOPE(TraceStage::Route, block);
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(timer.record + 2, static_cast<int64_t>(tokens));
+        asc_store_dev(timer.record + 3, static_cast<int64_t>(stripe));
+#endif
+        if (tokens) {
+            DataCopy(data, source, slots);
+            SetFlag<HardEvent::MTE2_V>(0);
+            // MTE2 loads the shared coefficients and first two BF16 rows
+            // while the vector pipe counts routes and assigns destinations.
+            DataCopy(factors, multipliers, width);
+            for (int i = 0; i < 2 && i < tokens; ++i) {
+                LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset + i * inputBytes, width);
+                DataCopy(row, input[(first / 8 + i) * width], width);
+                SetFlag<HardEvent::MTE2_V>(i + 1);
+            }
+            WaitFlag<HardEvent::MTE2_V>(0);
+            auto* counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
+            RouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, experts,
+                        slots, first / 64 * 64);
+            PipeBarrier<PIPE_V>();
+            auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
+            if (stripe == 64) {
+                Simt::VF_CALL<RouteLarge<int32_t, 64, true>>(Simt::Dim3{threads}, ids, inverse, ends,
+                    histogram, experts, slots, counts);
+            } else {
+                Simt::VF_CALL<RouteLarge<int32_t, routeStripe, true>>(Simt::Dim3{threads}, ids, inverse, ends,
+                    histogram, experts, slots, counts);
+            }
+            SetFlag<HardEvent::V_S>(0);
+            WaitFlag<HardEvent::V_S>(0);
+        }
+    }
+    LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
+    if (!tokens) return;
+    for (int bank = 0; bank < 2; ++bank) SetFlag<HardEvent::MTE3_V>(bank);
+    for (int i = 0; i < tokens; ++i) {
+        const int bank = i % 2;
+        LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset + bank * inputBytes, width);
+        LocalTensor<int8_t> out(TPosition::VECCALC, outputOffset + bank * outputBytes, width + 32);
+        WaitFlag<HardEvent::MTE2_V>(bank + 1);
+        WaitFlag<HardEvent::MTE3_V>(bank);
+        SmoothRow(reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr()),
+                  reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), reinterpret_cast<__ubuf__ float*>(valueOffset),
+                  reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()), width / 64);
+        if (i + 2 < tokens) {
+            SetFlag<HardEvent::V_MTE2>(bank);
+            WaitFlag<HardEvent::V_MTE2>(bank);
+            DataCopy(row, input[(first / 8 + i + 2) * width], width);
+            SetFlag<HardEvent::MTE2_V>(bank + 1);
+        }
+        SetFlag<HardEvent::V_MTE3>(bank);
+        WaitFlag<HardEvent::V_MTE3>(bank);
+        for (int slot = 0; slot < 8; ++slot) {
+            const int target = targets.GetValue(i * 8 + slot);
+            if (target >= slots) continue;
+            DataCopy(codes[target * width], out, width);
+            DataCopyPad(scales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+        }
+        SetFlag<HardEvent::MTE3_V>(bank);
+    }
+    for (int bank = 0; bank < 2; ++bank) WaitFlag<HardEvent::MTE3_V>(bank);
+#endif
+}
+
+extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
+    bfloat16_t* x, float* smooth, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
+{
+    LiquidRoutePack<<<blocks, nullptr, stream>>>(
+        ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width LIQUID_TRACE_ARG);
+}
 
 // The layer shares one Smooth vector. Quantize once per token and fan out
 // the same UB row and FP32 scale directly into all valid expert segments.
