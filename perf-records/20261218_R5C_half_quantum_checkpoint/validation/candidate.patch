@@ -1,0 +1,162 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+index 48bab400..cb6fc958 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+@@ -8,11 +8,17 @@
+ #define DEEPEP_LIQUID_DISPATCH_HALF_PRODUCER 0
+ #endif
+ 
++#ifndef DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM
++#define DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM 1
++#endif
++
+ // exchange.hpp and liquid_fragment.hpp precede this isolated opt-in entry.
+ namespace liquid256::dispatch_fragment {
+ using namespace AscendC;
+ using namespace fragment;
+ constexpr bool halfProducer = DEEPEP_LIQUID_DISPATCH_HALF_PRODUCER != 0;
++constexpr uint32_t halfQuantum = DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM;
++static_assert(halfQuantum == 1 || halfQuantum == 4 || halfQuantum == 16);
+ 
+ enum Plane { MetaRx, MetaTx, PacketRx, PacketTx, BaseRx, BaseTx };
+ template <uint32_t H, uint32_t L>
+@@ -259,20 +265,22 @@ struct Cooperative {
+         __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ uint8_t* w2, __gm__ uint8_t* p2,
+         __gm__ uint32_t* flags, uint32_t capacity)
+     {
+-        Fragment f;
+-        uint32_t column, tile;
+-        if (!weightCursor.Peek(ends, experts, f, column, tile)) return false;
+-        if (!checkedReady || readyFragment != f.id || readyPhase != weightCursor.phase) {
+-            for (uint32_t worker = 0; worker < cores && worker < f.rows; ++worker) {
+-                auto* flag = weightCursor.phase == 0 ? InputFlag(flags, capacity, f.id, worker) :
+-                                                      ActFlag(flags, capacity, f.id, worker);
+-                if (ReadGmBypassDCache(flag) != 1) return true;
++        for (uint32_t quantum = 0; quantum < halfQuantum; ++quantum) {
++            Fragment f;
++            uint32_t column, tile;
++            if (!weightCursor.Peek(ends, experts, f, column, tile)) return false;
++            if (!checkedReady || readyFragment != f.id || readyPhase != weightCursor.phase) {
++                for (uint32_t worker = 0; worker < cores && worker < f.rows; ++worker) {
++                    auto* flag = weightCursor.phase == 0 ? InputFlag(flags, capacity, f.id, worker) :
++                                                          ActFlag(flags, capacity, f.id, worker);
++                    if (ReadGmBypassDCache(flag) != 1) return true;
++                }
++                readyFragment = f.id; readyPhase = weightCursor.phase; checkedReady = true;
+             }
+-            readyFragment = f.id; readyPhase = weightCursor.phase; checkedReady = true;
++            weights.Produce(weightCursor.phase == 0 ? w1 : w2, weightCursor.phase == 0 ? p1 : p2,
++                            tile, weightCursor.sequence);
++            weightCursor.Advance();
+         }
+-        weights.Produce(weightCursor.phase == 0 ? w1 : w2, weightCursor.phase == 0 ? p1 : p2,
+-                        tile, weightCursor.sequence);
+-        weightCursor.Advance();
+         return true;
+     }
+     __aicore__ inline bool InputReady(__gm__ uint8_t* base, uint32_t mapped, Wire w)
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index b8249d65..d287fad3 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,7 +15,7 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False):
++             dispatch_half_producer=False,dispatch_half_quantum=1):
+     import deep_ep
+ 
+     if static_shape is not None:
+@@ -35,6 +35,9 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+     if type(dispatch_half_producer) is not bool or (dispatch_half_producer and
+             (not dispatch_overlap or dispatch_trace or fragment_trace)):
+         raise ValueError('Half producer requires streaming dispatch without scalar tracing')
++    if type(dispatch_half_quantum) is not int or dispatch_half_quantum not in (1,4,16) or \
++            (dispatch_half_quantum != 1 and not dispatch_half_producer):
++        raise ValueError('Half quantum requires 1, 4 or 16 and a half producer for nondefault values')
+     if type(dispatch_gather_rows) is not int or dispatch_gather_rows not in (1,8) or \
+             (dispatch_gather_rows != 1 and (not dispatch_overlap or dispatch_trace)):
+         raise ValueError('Gather rows requires 1 or 8 and streaming dispatch without scalar tracing')
+@@ -90,6 +93,7 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         flags.append('-DDEEPEP_LIQUID_DISPATCH_OVERLAP=1')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_GATHER_ROWS={dispatch_gather_rows}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer)}')
++        flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_QUANTUM={dispatch_half_quantum}')
+     generated = {}
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+@@ -258,16 +262,19 @@ class LiquidKernels:
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
++        self.dispatch_half_quantum = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM','1')) if self.dispatch_half_producer else 1
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+                             fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
+-                            dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer)
++                            dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
++                            dispatch_half_quantum=self.dispatch_half_quantum)
+ 
+     def with_static_shape(self,shape):
+         import copy
+         kernels = copy.copy(self)
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+                                static_shape=shape,dispatch_overlap=self.dispatch_overlap,
+-                               dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer)
++                               dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
++                               dispatch_half_quantum=self.dispatch_half_quantum)
+         for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                      'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
+             if name == 'fragment' and not self.fragment_overlap: continue
+diff --git a/experiments/megamoe/scripts/bench_fragment_acceptance.py b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+index c9507991..5984445d 100644
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -32,6 +32,7 @@ def main():
+     parser.add_argument('--dispatch-overlap',action='store_true',help='Candidate streams dispatch/gather inside fragment MIX')
+     parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--dispatch-half-producer',action='store_true',help='Two AIV K128 producers with cooperative readiness checks')
++    parser.add_argument('--dispatch-half-quantum',type=int,choices=(1,4,16),default=1,help='Maximum cooperative weight groups per scheduling turn')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -47,6 +48,8 @@ def main():
+         parser.error('Gather rows 8 requires streaming dispatch without scalar tracing')
+     if args.dispatch_half_producer and (not args.dispatch_overlap or args.trace):
+         parser.error('Half producer requires streaming dispatch without scalar tracing')
++    if args.dispatch_half_quantum != 1 and not args.dispatch_half_producer:
++        parser.error('Nondefault half quantum requires a half producer')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -86,11 +89,13 @@ def main():
+         candidate = copy.copy(baseline)
+         if args.arms != 'baseline':
+             candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap,
+-                                     dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer)
++                                     dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
++                                     dispatch_half_quantum=args.dispatch_half_quantum)
+             candidate.fragment_overlap = True
+             candidate.dispatch_overlap = args.dispatch_overlap
+             candidate.dispatch_gather_rows = args.dispatch_gather_rows
+             candidate.dispatch_half_producer = args.dispatch_half_producer
++            candidate.dispatch_half_quantum = args.dispatch_half_quantum
+             for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+@@ -112,6 +117,7 @@ def main():
+                 dispatch_overlap=args.dispatch_overlap,
+                 dispatch_gather_rows=args.dispatch_gather_rows,
+                 dispatch_half_producer=args.dispatch_half_producer,
++                dispatch_half_quantum=args.dispatch_half_quantum,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -228,6 +234,7 @@ def main():
+                             dispatch_overlap=on and args.dispatch_overlap,
+                             dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             dispatch_half_producer=on and args.dispatch_half_producer,
++                            dispatch_half_quantum=args.dispatch_half_quantum if on else 1,
+                             diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
+                             baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),

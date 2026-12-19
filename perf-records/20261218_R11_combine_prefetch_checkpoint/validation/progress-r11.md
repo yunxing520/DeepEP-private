@@ -1,0 +1,35 @@
+<!-- gpt-goal-overlap-1217 -->
+### GPT 跨阶段并行专项（持续到 2026-12-18 11:00）
+
+R3 已将 SHMEM dispatch/gather 接入 fragment MIX。AIV0不等输入先展开K256，AIC等待当前fragment输入，AIV1推进发送/gather/SwiGLU/返回；独立trace观察到16rank的dispatch WQE提交与实际展开有交集，但不代表网络利用率。四shape和两case Golden通过；BS448均衡case3回退31.93%/33.26%、case4回退29.27%/29.34%，P99回退case3 21.32%/22.30%、case4 18.01%/18.75%，失败证据已推送46594d2。
+
+R4改为8-row连续gather，同源且同128-row packet才合并DMA，gather先于Projector队列预留UB/事件。四shape、Golden1/448/1、ABBA/BAAB两case两load两BS通过；1024profile归档、8192rank/replay算子/准备流程、320保留A5组完整记录，max skew0.001µs。BS448均衡case3回退25.39%/25.99%、case4回退30.52%/30.57%，P99回退case3 24.52%/24.23%、case4 24.84%/24.40%，BS1亦全回退。真实Route到finalCombine的16rank最大span、丢前三后P50；正数为回退。完整失败记录已提交推送3b486658，远端已核对干净同步。
+
+R5候选已实现双AIV各K128，Cube恢复双PeerFlag。AIV1权重cursor独立于投影cursor，每次一个quantum，先非阻塞检查当前fragment的全部InputFlag/ActFlag，再提交半tile返回通信循环；首版没有GM credit，L1硬件empty等待仍存在，只依赖已生产且已检查就绪的本核较早任务，实际等待气泡尚待trace。producer99328B+Projector106560B+gather32800B共238688B，使用真实TBuf地址，双方独立drain。首版FetchEventID不保留事件占用位，双bank和Projector队列复用ID；首次case4 BS1全16rank报507014，失败记录已推送2b50e70c。
+
+R5B改用AllocEventID保留四类双bank和gather事件，在drain之后Release；依赖模板调用关键字的编译失败也完整记录。新增红绿测试及全部30项CPU回归通过；实际C++游标两个shape18组路由50,787任务此前通过。四shape主bisheng编译、两case BS1→448→1 Golden/ACLGraph均通过，96逐rank样本零误差，首次超时消除。修正检查点197cf5ae及完整冷缓存验证447081ee均已推送。8192真span/准备流程、320保留A5组和1024profile全部归档，max skew0.001µs。16点全退化：BS448均衡case3 +76.74%/+78.84%、case4 +120.41%/+125.33%；P99 case3 +87.25%/+89.28%、case4 +109.22%/+109.82%。正数为变慢，默认关闭。下一轮R5C优先减少AIV1每K-group返顶层的poll次数，尝试quantum4/16，仍保留新fragment/phase就绪和L1 empty；独立half trace随后补齐，均尚无收益结论。
+
+R5C检查点0dd000fb已推送：HALF_QUANTUM=1/4/16默认1，批量推进仍逐fragment/phase核对全部就绪且保留L1硬件empty。33CPU通过，实际C++54routing/quantum组合138510任务与oracle一致、pending不推进；quantum4/16各四shape隔离编译通过。两quantum主工作树Golden均两case BS1→448→1/ACLGraph通过，共192逐rank样本零误差、原始console gzip保留。quantum16完整冷缓存验证390694cc已推送：8192准备/真span、320 A5组、1024 profile无不完整；16点全退化。BS448均衡case3 +47.56%/+49.51%、case4 +61.93%/+62.93%，P99 case3 +50.19%/+52.05%、case4 +57.18%/+57.34%。正数为变慢，不能作为改善版本。quantum4完整冷缓存5b0de3cd也已推送：16点全退化；8192准备/真span、320 A5组、1024 profiler和96零误差Golden rank样本完整。BS448均衡case3 +46.78%/+46.01%、case4 +65.49%/+65.46%；P99 case3 +49.26%/+48.51%、case4 +57.22%/+57.72%。q4/q16均不能作为改善版本。
+
+双AIV half trace已在独立副本实现：AIV0用保留原gmm::Produce依赖的诊断helper，AIV1保留WeightCursor、原UB事件、quantum就绪和drain；计时终点在原V_MTE3完成之后、L1 empty等待之前。decoder只在half模式允许AIV1展开事件；36项相关CPU通过，quantum1/16包含两case的动态诊断bisheng编译通过。首次NPU启动因runtime包漏带liquid_ep16 reference模块失败，203b5d07已保存原始日志与修复；补带原reference后两case、BS1/448、两load均PASS，1024 rank/replay全部84lane完整，640个丢前三保留样本，32个rank archive中的1024原始replay文件SHA逐项核验；BS448 dispatch/decode观察交集P50 1.934～2.915µs，不同fragment的GMM1/SwiGLU、GMM2/SwiGLU和GMM1/GMM2也存在交集，3cb6eace已提交；不能把标量区间交集当成网络/引擎利用率，也不能替代验收性能。独立脚本沿用设备锁、原SHMEM拓扑和11:00截止。
+
+R7以Cube累计消费进度约束第二producer最多提前三L1槽；不足credit立即返回sender/gather/activation调度，仍保留硬件empty与禁用分支原就绪检查，默认关闭。独立35CPU和实际C++108组合277020任务通过，检查延迟消费、三槽上限和oracle序列；四shape隔离编译通过，case4 BS1→448→1 eager和ACLGraph通过，case3 BS1 eager16rank零误差，但变路由ACLGraph replay在liquid_ep16.py:211同步输出时507011模型执行失败，未执行后续BS；共64 eager样本原始console已提交729ca147，冷缓存性能未启动。设备随后16卡全部健康/空闲。R7B实际C++红测复现早于MTE1完成的credit发布，新增CANN可用MTE1_MTE2(3)→MTE2_S(3)依赖；不存在MTE1_S的首编译失败也保存。4096异步group、108组合277020任务、35回归和四shape编译通过，5127cbfc已推送/bundle/远端干净同步。NPU两case BS1→448→1/变路由ACLGraph全部通过，96 rank零误差，原case3失败本轮未复现；严格冷缓存ABBA/BAAB完成16/16点，8192准备/真实span、320保留A5组、1024 profiler完整，max skew0.001µs；16点全退化+23.25%～+68.25%。BS448均衡case3 +47.05%/+48.96%、case4 +67.53%/+68.25%，P99 case3 +49.88%/+49.82%、case4 +59.42%/+60.97%。代码与完整原始数据同提交b0a83e8e保存，已推送/bundle/容器干净同步。候选与原始证据已单独推送d95c8ca1；half trace检查点48547546、R6 metadata检查点1bd80392也已推送。动态trace未保留原临时源码，已明确标为同生成器重建，并单独保存实际二进制hash。
+
+R6 metadata已按差异集成到当前0dd000fb隔离副本，保留HALF_QUANTUM。c95ed7d9已推送候选完整文件/diff、30 pytest+5 metadata检查及四固定shape编译证据。正常主实现仍未应用；NPU Golden两case BS1→448→1/变路由ACLGraph全部通过，96 rank样本零误差；独立严格冷缓存ABBA/BAAB完成16/16点，8192准备/真span、320 A5保留组、1024 profiler完整，96 Golden零误差；整候选相对同场baseline全部回退+9.99%～30.93%，R4跨会话参考不能证明metadata独立收益。完整原始数据、汇总和逐项验收47fd3fc3已推送/bundle并同步到容器。metadata方案不混入双producer或trace。trace、R7失败和R7B完成credit检查点均已推送与干净同步；三项新检查点分别提交后一起推送，增量bundle已生成；容器主Git和本地HEAD已确认c96eeb43且干净；主实现仍0dd000fb，所有新候选隔离。
+
+小metadata SHMEM peer-pointer MTE方案作为独立R6预研，ryan参考faca048f：保持原握手，counts与packet base经MTE3完成后再发布序号，不混入R5。模型覆盖单写者、32B对齐、空边和BS收缩/增长；隔离5项模型及四shape编译通过；当前源码集成版R6的完整NPU结果见上段。78点看板已拆10批，每批≤8点，尚未执行。
+
+MARLIN/QQQ/QServe、cannbot和CostModel用于设计，950DT模型不冒充950PR校准预测。当前“未按范式验收”：快照SHA256 04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67重新读取；04:00在线再次3380004无权限，revision未知。CANN9.2官方定义为编译时shape已知、运行时不传shape，现有四套ASC符合静态结构条件，原始来源与分析已入447081ee。op_compiler消费API dump打包，该流程尚未为直接launch的自定义ASC执行，不改benchmark环境；客户对特定包流程的要求、BS1 P99离散和78点扫描仍待完成。
+R8完整冷缓存已完成16/16点、8192准备/真实span、320保留A5组、1024 profiler和96零误差Golden rank样本；16点全部退化。BS448均衡case3 +47.95%/+49.45%、case4 +61.91%/+62.96%，P99 case3 +50.75%/+51.45%、case4 +56.84%/+57.04%。完整候选/原始rank-replay/profiler/汇总与验收结论同提交2e02a447，已推送并生成bundle，容器已干净同步。小MTE未成为改善版本。
+
+R9按本次device Cursor只清实际Tile/Input/Act消费者flags和28 WorkerFlags，保留capacity plane与原SyncAll。单AIV全K256/gather8，metadata/prefetch关闭；实际C++两shape各102次跨empty/大小BS/变路由调用的启用/旧分支通过，模拟写次数减少84%～87%不是硬件收益；27 CPU和四shape通过。检查点38cc6cad已推送/bundle/干净同步。两case BS1→448→1/变路由Golden完整通过，96 rank零误差且原始console gzip保留；严格冷缓存两load BS1/448 ABBA/BAAB完成16/16点，8192准备/真实span、320保留A5组、1024 profiler完整。16点全退化，BS448 case3均衡+25.09%/+25.46%、P99+23.38%/+24.23%，case4均衡+31.12%/+31.32%、P99+24.80%/+25.02%。完整候选/原始数据/汇总和验收结论529a3eb4已推送/bundle/容器干净同步。
+
+R10已实现独立20计算AIC/40双K128 producer AIV/16服务AIV：服务组持续执行15peer SHMEM dispatch、gather、SwiGLU及return，不分配HalfWeightProducer UB或执行权重任务。实际Matmul任务mod/stride20、16消费者flags及capacity*88布局/单次SyncAll配套；原源码和trace锚点保持，生成变体默认关闭。两个shape的实际C++任务和sequence与20核oracle一致，16服务角色每行恰一次；1→448→1/单expert/变路由flags边界和单写通过。9项新测试+32项回归、四完整shape bisheng编译通过，候选/原始红绿/编译/generated source/二进制hash同提交c96eeb43，已推送/bundle/容器干净同步。AIV结束采用原LiquidGmm本地empty协议，源码核对撤销初稿的PeerFlag编码假设。R10两case BS1→448→1/变路由ACLGraph Golden通过，96 rank零误差且原始console gzip保留；严格冷缓存ABBA/BAAB两load BS1/448正在运行，尚无收益结论。20/28计算资源代价由实测判断。
+
+截至04:18，在线验收文档再次3380004无view权限，revision未知；快照SHA04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67核对一致。总体仍未按范式验收，客户StaticKernel特定API包、BS1 P99离散与78点看板待完成。
+
+R11独立测试固定形状串行URMA的最终Combine：已有SIMD4 ordered BF16数学与4个VECIN/meta银行，每次消费后补第4行后继，两个VECOUT保留自身MTE3生命周期；完整UB为36*width，H4096为144KiB。SHMEM UDMA QP0 PUT/Quiet、epoch、TopK路由和逐贡献BF16舍入不变。真实生成C++执行FIFO、1→448→1、masked/local/remote和列唯一写/bit oracle；相关35项CPU通过，动态+四完整shape bisheng通过。候选/原始红绿/编译/四原始generated source/五binary SHA检查点a2e7c2e0已推送/bundle/容器干净同步，7个runtime文件SHA核对；动态临时source未保存，明确区别于原始固定shape源码。R11收集器已加入candidate实际选择、selected binary source SHA和单Combine真实task时长，尚未NPU Golden/性能。
+
+78点扫描按10批（每批≤8）和独立case/order进程准备；先ABBA覆盖所有78点、两case、两load，再做BAAB，候选由当前快速点冻结。计划05:20前启动首轮，逐批归档/提交，尚无扫描数字。R9全记录已保存，R10仍测量；当前本地/容器主HEAD529a3eb4干净，主内核仍0dd000fb，所有新候选隔离。04:35在线文档再次3380004无view权限，revision未知；快照SHA04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67一致。总体未按范式验收，客户StaticKernel API/低BS离散P99/78点仍待完成。
+
+<!-- /gpt-goal-overlap-1217 -->

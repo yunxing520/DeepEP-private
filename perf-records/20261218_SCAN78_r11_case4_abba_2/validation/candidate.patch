@@ -1,0 +1,435 @@
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_combine_prefetch_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_combine_prefetch_source.py
+@@ -0,0 +1,41 @@
++"""Four input banks for the opt-in ordered SIMD4 return Combine."""
++
++
++def _replace(text, before, after, count=1):
++    if text.count(before) != count:
++        raise ValueError('Combine prefetch anchor changed: '+before[:80])
++    return text.replace(before, after)
++
++
++def prefetch_variant(text, depth=2):
++    if type(depth) is not int or depth not in (2,4):
++        raise ValueError('Combine prefetch requires two or four input banks')
++    if depth == 2:
++        return text
++    marker='__aicore__ inline void LoadContributions('
++    if text.count(marker) != 1 or text.count('__simd_callee__ inline void CombineFour(') != 1:
++        raise ValueError('Four-row Combine requires the SIMD4 source')
++    start=text.index(marker)
++    prefix,body=text[:start],text[start:]
++    body=_replace(body,'TQue<QuePosition::VECIN, 2>','TQue<QuePosition::VECIN, 4>',2)
++    body=_replace(body,'pipe.InitBuffer(inputs, 2, 8 * width);','pipe.InitBuffer(inputs, 4, 8 * width);')
++    body=_replace(body,'    TokenScales meta[2]{};\n','    TokenScales meta[4]{};\n')
++    before='''    LoadContributions(src, first, inputs, meta[0]);
++    for (int token = first; token < tokens; token += stride, bank ^= 1) {
++        if (token + stride < tokens) LoadContributions(src, token + stride, inputs, meta[bank ^ 1]);
++        auto codes = inputs.DeQue<int8_t>();
++'''
++    after='''    for (int lookahead = 0; lookahead < 4 && first + lookahead * stride < tokens; ++lookahead)
++        LoadContributions(src, first + lookahead * stride, inputs, meta[lookahead]);
++    for (int token = first; token < tokens; token += stride, bank = (bank + 1) % 4) {
++        auto codes = inputs.DeQue<int8_t>();
++'''
++    body=_replace(body,before,after)
++    body=_replace(body,'        outputs.FreeTensor(ready);\n',
++        '''        outputs.FreeTensor(ready);
++        if (token + 4 * stride < tokens)
++            LoadContributions(src, token + 4 * stride, inputs, meta[bank]);
++''')
++    body=_replace(body,'LiquidCombine<<<liquid256::blocks, 20 * width, stream>>>',
++                       'LiquidCombine<<<liquid256::blocks, 36 * width, stream>>>')
++    return prefix+body
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,14 +15,17 @@
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False,dispatch_half_quantum=1):
++             dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2):
+     import deep_ep
+ 
++    if type(combine_prefetch) is not int or combine_prefetch not in (2,4) or (combine_prefetch == 4 and
++            (combine_mode != 'simd4' or not (urma and fused) or fragment_overlap or trace)):
++        raise ValueError('Four-row Combine prefetch requires plain fused URMA SIMD4 without tracing')
+     if static_shape is not None:
+         from .int4_static_source import validate_shape
+         validate_shape(static_shape)
+         if not (urma and fused) or any((trace,fragment_trace,gmm_prefetch,gmm_activation_prefetch,decode_unroll)) or \
+-                gmm_stages != 3 or projection_mode != 'baseline' or combine_mode != 'baseline':
++                gmm_stages != 3 or projection_mode != 'baseline' or (combine_mode != 'baseline' and combine_mode != 'simd4'):
+             raise ValueError('Fixed-shape kernels require plain fused URMA or fragment overlap')
+     if type(fragment_trace) is not bool or (fragment_trace and not fragment_overlap):
+         raise ValueError('Fragment tracing requires fragment overlap')
+@@ -124,6 +127,11 @@
+             from .int4_combine_simd_source import simd_variant
+             inputs.append(Path(__file__).with_name('int4_combine_simd_source.py'))
+             generated['exchange.hpp'] = simd_variant(generated['exchange.hpp'], combine_mode)
++        flags.append(f'-DDEEPEP_LIQUID_COMBINE_PREFETCH={combine_prefetch}')
++        if combine_prefetch == 4:
++            from .int4_combine_prefetch_source import prefetch_variant
++            inputs.append(Path(__file__).with_name('int4_combine_prefetch_source.py'))
++            generated['exchange.hpp'] = prefetch_variant(generated['exchange.hpp'],combine_prefetch)
+     if trace:
+         if not urma or not fused or type(trace_cores) is not int or not 1 <= trace_cores <= 28:
+             raise ValueError("Pipeline tracing requires static URMA and 1..28 cores")
+@@ -255,7 +263,9 @@
+ 
+     def __init__(self, urma=False, *, fused=False):
+         self.fused = fused
+-        self.gmm_prefetch, self.combine_mode = False, 'baseline'
++        self.gmm_prefetch = False
++        self.combine_mode = os.getenv('DEEPEP_MEGAMOE_COMBINE_MODE','baseline') if urma and fused else 'baseline'
++        self.combine_prefetch = int(os.getenv('DEEPEP_MEGAMOE_COMBINE_PREFETCH','2')) if urma and fused else 2
+         self.gmm_activation_prefetch = False
+         self.projection_mode = os.getenv('DEEPEP_MEGAMOE_PROJECTION_MODE', 'baseline') if fused else 'baseline'
+         self.fragment_overlap = urma and fused and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0') == '1'
+@@ -266,7 +276,8 @@
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+                             fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                            dispatch_half_quantum=self.dispatch_half_quantum)
++                            dispatch_half_quantum=self.dispatch_half_quantum,
++                            combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+ 
+     def with_static_shape(self,shape):
+         import copy
+@@ -274,7 +285,8 @@
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+                                static_shape=shape,dispatch_overlap=self.dispatch_overlap,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                               dispatch_half_quantum=self.dispatch_half_quantum)
++                               dispatch_half_quantum=self.dispatch_half_quantum,
++                               combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+         for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                      'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
+             if name == 'fragment' and not self.fragment_overlap: continue
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -33,6 +33,8 @@
+     parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--dispatch-half-producer',action='store_true',help='Two AIV K128 producers with cooperative readiness checks')
+     parser.add_argument('--dispatch-half-quantum',type=int,choices=(1,4,16),default=1,help='Maximum cooperative weight groups per scheduling turn')
++    parser.add_argument('--combine-mode',choices=('baseline','simd4'),default='baseline',help='Candidate final Combine math; SIMD4 keeps serial GMM scheduling')
++    parser.add_argument('--combine-prefetch',type=int,choices=(2,4),default=2,help='Candidate Combine input banks')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -50,6 +52,10 @@
+         parser.error('Half producer requires streaming dispatch without scalar tracing')
+     if args.dispatch_half_quantum != 1 and not args.dispatch_half_producer:
+         parser.error('Nondefault half quantum requires a half producer')
++    if args.combine_mode != 'baseline' and (args.dispatch_overlap or args.trace):
++        parser.error('Combine candidate requires serial scheduling without scalar tracing')
++    if args.combine_prefetch == 4 and args.combine_mode != 'simd4':
++        parser.error('Four-row prefetch requires SIMD4 Combine')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -82,16 +88,20 @@
+             smooth1=m1.npu(),smooth2=m2.npu())
+         del w1,w2
+         os.environ['DEEPEP_MEGAMOE_FRAGMENT_OVERLAP'] = '0'
++        os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
++        os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+         buf = SymmBuffer(dist.group.WORLD,16*local,512,8,h,i,mma_type='int8xint4',
+                          quant_spec=weights.spec,schedule='static',control_group=control)
+         stream = buf._runtime.stream
+         baseline = buf._runtime.kernels
+         candidate = copy.copy(baseline)
+         if args.arms != 'baseline':
+-            candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap,
++            candidate.lib = _compile(True,fused=True,fragment_overlap=args.combine_mode == 'baseline',dispatch_overlap=args.dispatch_overlap,
+                                      dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+-                                     dispatch_half_quantum=args.dispatch_half_quantum)
+-            candidate.fragment_overlap = True
++                                     dispatch_half_quantum=args.dispatch_half_quantum,
++                                     combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
++            candidate.fragment_overlap = args.combine_mode == 'baseline'
++            candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+             candidate.dispatch_overlap = args.dispatch_overlap
+             candidate.dispatch_gather_rows = args.dispatch_gather_rows
+             candidate.dispatch_half_producer = args.dispatch_half_producer
+@@ -118,6 +128,7 @@
+                 dispatch_gather_rows=args.dispatch_gather_rows,
+                 dispatch_half_producer=args.dispatch_half_producer,
+                 dispatch_half_quantum=args.dispatch_half_quantum,
++                combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -230,7 +241,9 @@
+                             if rank == 0:
+                                 write(args.output/f'{bs}-{load}-trace-summary.json',all_overlap)
+                         samples = [[record['ranks'][peer]['release_to_completion_us'] for record in records] for peer in range(16)]
+-                        report = dict(bs=bs,load=load,arm=arm,fragment=on,profile=profile,
++                        report = dict(bs=bs,load=load,arm=arm,candidate=on,fragment=on and args.combine_mode == 'baseline',profile=profile,
++                            combine_mode=args.combine_mode if on else 'baseline',
++                            combine_prefetch=args.combine_prefetch if on else 2,
+                             dispatch_overlap=on and args.dispatch_overlap,
+                             dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             dispatch_half_producer=on and args.dispatch_half_producer,
+--- a/experiments/megamoe/tests/w4a8/test_combine_prefetch.py
++++ b/experiments/megamoe/tests/w4a8/test_combine_prefetch.py
+@@ -0,0 +1,233 @@
++"""Execute the selected C++ queue/math and check full-shape JIT propagation."""
++import ast
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import subprocess
++import sys
++import types
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADER = ROOT/'csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp'
++
++
++def load(name):
++    spec = importlib.util.spec_from_file_location(name, PY/(name+'.py'))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def selected():
++    path = PY/'int4_combine_prefetch_source.py'
++    text = load('int4_combine_source').combine_variant(HEADER.read_text(), 'simt')
++    text = load('int4_combine_simd_source').simd_variant(text, 'simd4')
++    return load('int4_combine_prefetch_source').prefetch_variant(text, 4) if path.exists() else text
++
++
++def body(text, marker):
++    start = text.index(marker)
++    opening = text.index('{', start)
++    end, depth = opening+1, 1
++    while depth:
++        depth += (text[end] == '{')-(text[end] == '}')
++        end += 1
++    return text[start:end]
++
++
++def constant(path, method, name):
++    tree = ast.parse(path.read_text())
++    function = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == method)
++    return next(ast.literal_eval(n.value) for n in ast.walk(function) if isinstance(n, ast.Assign)
++                and any(isinstance(t, ast.Name) and t.id == name for t in n.targets))
++
++
++def test_actual_cpp_prefetch_fifo_route_and_unique_writes(tmp_path):
++    text = selected()
++    assert 'TQue<QuePosition::VECIN, 4>' in text, 'Four-row input queue is missing'
++    assert 'pipe.InitBuffer(inputs, 4, 8 * width)' in text
++    assert 'TokenScales meta[4]{};' in text
++    assert '36 * width, stream' in text, 'Full four-input/two-output UB footprint is missing'
++    prefix = constant(ROOT/'tests/w4a8/test_register_combine.py',
++                      'test_actual_helper_matches_independent_bf16_reference', 'prefix')
++    shim = constant(ROOT/'tests/w4a8/test_register_combine_simd.py',
++                    'test_actual_simd_helper_uses_same_bf16_oracle', 'shim')
++    structures = body(text, 'struct ReturnRows {')+';\n'+body(text, 'struct TokenScales {')+';\n'
++    helpers = text[text.index('__simd_callee__ inline void CombineFour('):text.index('__aicore__ inline void LoadContributions(')]
++    helpers = helpers.replace('#endif', '')
++    load_cpp = body(text, '__aicore__ inline void LoadContributions(')
++    kernel = body(text, 'extern "C" __global__ __aicore__ void LiquidCombine(')
++    harness = r'''
++#include <algorithm>
++#include <deque>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __gm__
++#define __global__
++#define __DAV_C310_VEC__
++#define KERNEL_TASK_TYPE_DEFAULT(x)
++uint32_t currentBlock=0, maxInput=0;
++constexpr int blocks=56;
++int GetBlockIdx(){return currentBlock;} int GetBlockNum(){return blocks;}
++void InitSocState(){}
++enum class QuePosition {VECIN,VECOUT};
++void ensure(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
++struct Wire {int rank,slots,width,local;
++  int Experts()const{return 16*local;} int Inbox()const{return 4096+16*Experts()*4;}
++  int Return()const{return Inbox()+16*slots*(width+4);}};
++template<class T> struct LocalTensor {T* data;int id;
++  LocalTensor operator[](int offset)const{return {data+offset,id};}
++  T* GetPhyAddr()const{return data;}};
++template<class T> struct GlobalTensor {T* data;
++  void SetGlobalBuffer(T* p){data=p;} GlobalTensor operator[](int offset)const{return {data+offset};}};
++std::vector<int> writes; bfloat16_t* activeY=nullptr;
++template<class T> void DataCopy(LocalTensor<T> dst,GlobalTensor<T> src,int count){
++  std::copy(src.data,src.data+count,dst.data);}
++template<class T> void DataCopy(GlobalTensor<T> dst,LocalTensor<T> src,int count){
++  std::copy(src.data,src.data+count,dst.data);
++  for(int i=0;i<count;++i)++writes[dst.data-activeY+i];}
++template<QuePosition Position,int Depth> struct TQue {
++  std::vector<std::vector<uint8_t>> pool;std::vector<bool> busy;std::deque<int> fifo;
++  void Init(int buffers,int bytes){ensure(buffers==Depth,"buffer count/depth mismatch");
++    pool.assign(buffers,std::vector<uint8_t>(std::max(bytes,1)));busy.assign(buffers,false);}
++  template<class T> LocalTensor<T> AllocTensor(){for(int i=0;i<Depth;++i)if(!busy[i]){
++    busy[i]=true;return {reinterpret_cast<T*>(pool[i].data()),i};}
++    throw std::runtime_error("input/output bank reused before consumption");}
++  template<class T> void EnQue(LocalTensor<T> t){ensure(fifo.size()<Depth,"queue overflow");fifo.push_back(t.id);
++    if constexpr(Position==QuePosition::VECIN)maxInput=std::max(maxInput,uint32_t(fifo.size()));}
++  template<class T> LocalTensor<T> DeQue(){ensure(!fifo.empty(),"queue underflow");int i=fifo.front();fifo.pop_front();
++    return {reinterpret_cast<T*>(pool[i].data()),i};}
++  template<class T> void FreeTensor(LocalTensor<T> t){ensure(busy[t.id],"double bank retirement");busy[t.id]=false;}
++};
++struct TPipe {template<QuePosition P,int D>void InitBuffer(TQue<P,D>& q,int buffers,int bytes){q.Init(buffers,bytes);}};
++STRUCTURES
++HELPERS
++LOAD
++KERNEL
++int main(){for(int bs:{1,3,448,1})for(int width:{64,384,4096}){
++  if(bs==448&&width==4096)continue;
++  Wire w{7,bs*8,width,2};int valid=w.slots-std::max(1,w.slots/9),begin=valid*7/16,end=valid*8/16;
++  std::vector<uint8_t> base(w.Return()+w.slots*(width+4)+128);
++  auto* remoteQ=reinterpret_cast<int8_t*>(base.data()+w.Return());
++  auto* remoteS=reinterpret_cast<float*>(base.data()+w.Return()+w.slots*width);
++  std::vector<int8_t> ownQ(16*w.slots*width);std::vector<float> ownS(16*w.slots);
++  for(int row=0;row<w.slots;++row){remoteS[row]=0.01f*(1+row%7);
++    for(int col=0;col<width;++col)remoteQ[row*width+col]=int8_t((row*17+col*7)%255-128);}
++  int offset=w.rank*w.slots-begin;
++  for(int row=begin;row<end;++row){ownS[row+offset]=remoteS[row]*1.25f;
++    for(int col=0;col<width;++col)ownQ[(row+offset)*width+col]=int8_t((row*13+col*11)%255-128);}
++  std::vector<int32_t> inverse(w.slots),ends(w.Experts());std::vector<float> weights(w.slots);
++  for(int slot=0;slot<w.slots;++slot){inverse[slot]=(slot*37+17)%w.slots;weights[slot]=0.125f*((slot%9)-4);}
++  for(int e=0;e<w.Experts();++e)ends[e]=valid*(e+1)/w.Experts();
++  ends[w.rank*w.local-1]=begin;ends[(w.rank+1)*w.local-1]=end;ends.back()=valid;
++  std::vector<bfloat16_t> out(bs*width);activeY=out.data();writes.assign(bs*width,0);maxInput=0;
++  for(currentBlock=0;currentBlock<blocks;++currentBlock)
++    LiquidCombine(base.data(),ownQ.data(),ownS.data(),inverse.data(),ends.data(),weights.data(),out.data(),w);
++  if(bs==448)ensure(maxInput==4,"long invocation did not preload four rows");
++  for(int token=0;token<bs;++token)for(int col=0;col<width;++col){float total=0;
++    for(int slot=token*8;slot<token*8+8;++slot){int row=inverse[slot];if(row>=valid)continue;
++      bool own=row>=begin&&row<end;int source=own?row+offset:row;
++      float dequantized=float((own?ownQ.data():remoteQ)[source*width+col])*(own?ownS.data():remoteS)[source];
++      float rounded=float(Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(dequantized));
++      float term=rounded*weights[slot];total+=term;}
++    auto expected=Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(total);
++    ensure(out[token*width+col].bits==expected.bits,"FIFO/meta route or ordered BF16 mismatch");
++    ensure(writes[token*width+col]==1,"output column missing or written twice");}
++}std::cout<<"R11_CPP_QUEUE_PASS four banks / routes / 1-448-1 / BF16 / unique columns\n";}
++'''
++    for key, value in dict(STRUCTURES=structures,HELPERS=helpers,LOAD=load_cpp,KERNEL=kernel).items():
++        harness=harness.replace('\n'+key+'\n','\n'+value+'\n')
++    source=tmp_path/'combine-queue.cpp'
++    source.write_text(prefix+shim+harness)
++    executable=source.with_suffix('')
++    subprocess.run(['c++','-std=c++17','-O2','-ffp-contract=off',str(source),'-o',str(executable)],check=True)
++    subprocess.run([str(executable)],check=True)
++
++
++def test_prefetch_source_rejects_changed_anchor_and_bad_depth():
++    assert (PY/'int4_combine_prefetch_source.py').is_file(), 'Prefetch source generator is missing'
++    module=load('int4_combine_prefetch_source')
++    text=load('int4_combine_simd_source').simd_variant(load('int4_combine_source').combine_variant(HEADER.read_text(),'simt'),'simd4')
++    assert module.prefetch_variant(text,2)==text
++    for depth in (0,1,3,5,True,None):
++        with pytest.raises(ValueError):module.prefetch_variant(text,depth)
++    for anchor in ('TokenScales meta[2]{};','inputs.DeQue<int8_t>()','bank ^= 1'):
++        with pytest.raises(ValueError):module.prefetch_variant(text.replace(anchor,anchor+' /* changed */'),4)
++
++
++@pytest.fixture
++def native(tmp_path,monkeypatch):
++    package=types.ModuleType('r11_combine_pkg');package.__path__=[str(PY)]
++    monkeypatch.setitem(sys.modules,'r11_combine_pkg',package)
++    spec=importlib.util.spec_from_file_location('r11_combine_pkg.int4_native',PY/'int4_native.py')
++    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
++    sdk=tmp_path/'sdk';sdk.mkdir();(sdk/'_build_info.json').write_text('{}')
++    deep_ep=types.ModuleType('deep_ep');deep_ep.__file__=str(sdk/'__init__.py')
++    monkeypatch.setitem(sys.modules,'deep_ep',deep_ep)
++    monkeypatch.setenv('DEEPEP_MEGAMOE_INT4_CACHE',str(tmp_path/'cache'))
++    monkeypatch.setattr(module.shutil,'which',lambda _: '/opt/ascend/bisheng')
++    monkeypatch.setattr(module.subprocess,'check_output',lambda _: b'R11 compiler test')
++    calls=[]
++    def compile_library(arguments,*,cwd,check):
++        path=Path(cwd)/'exchange.hpp'
++        calls.append(dict(flags=arguments,source=(path if path.exists() else HEADER).read_text()))
++        Path(arguments[-1]).write_bytes(b'isolated full-shape candidate')
++    monkeypatch.setattr(module.subprocess,'run',compile_library)
++    class Library:
++        def __init__(self,path):self._name=path
++        def __getattr__(self,name):
++            value=types.SimpleNamespace(argtypes=None,restype=None);setattr(self,name,value);return value
++    monkeypatch.setattr(module.ctypes,'CDLL',Library)
++    return module,calls
++
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_full_shape_compilation_retains_prefetch_source_and_identity(native,shape):
++    module,calls=native
++    assert 'combine_prefetch' in inspect.signature(module._compile).parameters, 'Native prefetch selector is missing'
++    lib=module._compile(True,fused=True,combine_mode='simd4',combine_prefetch=4,static_shape=shape)
++    candidate=calls[-1]
++    assert 'TQue<QuePosition::VECIN, 4>' in candidate['source']
++    assert '-DDEEPEP_LIQUID_COMBINE_PREFETCH=4' in candidate['flags']
++    manifest=json.loads((Path(lib._name).with_suffix('.sources')/'manifest.json').read_text())
++    assert manifest['shape']==list(shape)
++    original=module._compile(True,fused=True,combine_mode='simd4',combine_prefetch=2,static_shape=shape)
++    assert original._name!=lib._name and 'TQue<QuePosition::VECIN, 2>' in calls[-1]['source']
++
++
++def test_environment_and_fixed_shape_use_same_candidate(native,monkeypatch):
++    module,calls=native
++    monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_MODE','simd4')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_PREFETCH','4')
++    kernels=module.LiquidKernels(True,fused=True)
++    assert kernels.combine_mode=='simd4', 'Runtime ignores selected Combine mode'
++    assert kernels.combine_prefetch==4
++    fixed=kernels.with_static_shape((4096,1536,40,448))
++    assert fixed.combine_prefetch==4 and 'TQue<QuePosition::VECIN, 4>' in calls[-1]['source']
++
++
++def test_invalid_prefetch_combinations_rejected_before_sdk(native):
++    module,_=native
++    assert 'combine_prefetch' in inspect.signature(module._compile).parameters, 'Native prefetch selector is missing'
++    for options in (dict(combine_prefetch=4),dict(combine_mode='simt',combine_prefetch=4),
++                    dict(combine_mode='simd4',combine_prefetch=True),dict(combine_mode='simd4',combine_prefetch=3),
++                    dict(combine_mode='simd4',combine_prefetch=4,fragment_overlap=True)):
++        with pytest.raises(ValueError):module._compile(True,fused=True,**options)
++
++
++def test_acceptance_selects_combine_without_fragment_and_reports_actual_mode():
++    text=(ROOT/'scripts/bench_fragment_acceptance.py').read_text()
++    assert "'--combine-mode'" in text, 'Cold-cache benchmark lacks Combine selector'
++    assert "'--combine-prefetch'" in text
++    assert "fragment_overlap=args.combine_mode == 'baseline'" in text
++    assert 'combine_mode=args.combine_mode' in text and 'combine_prefetch=args.combine_prefetch' in text
++    assert "candidate=on,fragment=on and args.combine_mode == 'baseline'" in text
++    assert "combine_mode=args.combine_mode if on else 'baseline'" in text
++    assert 'combine_prefetch=args.combine_prefetch if on else 2' in text
++    golden=(ROOT/'tests/w4a8/liquid_ep16.py').read_text()
++    assert 'LIQUID_COMBINE_PREFETCH' in golden and 'combine_prefetch=combine_prefetch' in golden
+--- a/experiments/megamoe/tests/w4a8/liquid_ep16.py
++++ b/experiments/megamoe/tests/w4a8/liquid_ep16.py
+@@ -142,12 +142,13 @@
+         gmm_prefetch = os.getenv('LIQUID_GMM_PREFETCH', '0') == '1'
+         gmm_activation_prefetch = os.getenv('LIQUID_GMM_ACTIVATION_PREFETCH', '0') == '1'
+         combine_mode = os.getenv('LIQUID_COMBINE_MODE', 'baseline')
++        combine_prefetch = int(os.getenv('LIQUID_COMBINE_PREFETCH', '2'))
+         if unroll or stages != 3 or projection_mode != 'baseline' or gmm_prefetch or gmm_activation_prefetch or combine_mode != 'baseline':
+             from deep_ep_experimental.megamoe.int4_native import _compile
+             original = buf._runtime.kernels.lib
+             library = _compile(True, fused=True, decode_unroll=unroll, gmm_stages=stages,
+                                projection_mode=projection_mode,gmm_prefetch=gmm_prefetch,combine_mode=combine_mode,
+-                               gmm_activation_prefetch=gmm_activation_prefetch)
++                               gmm_activation_prefetch=gmm_activation_prefetch,combine_prefetch=combine_prefetch)
+             for entry in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old = getattr(original, 'liquid_' + entry)
+@@ -156,6 +157,7 @@
+             buf._runtime.kernels.lib = library
+             buf._runtime.kernels.projection_mode = projection_mode
+             buf._runtime.kernels.gmm_prefetch, buf._runtime.kernels.combine_mode = gmm_prefetch, combine_mode
++            buf._runtime.kernels.combine_prefetch = combine_prefetch
+             buf._runtime.kernels.gmm_activation_prefetch = gmm_activation_prefetch
+         for bs in batches:
+             buf.prepare(bs)

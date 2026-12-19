@@ -1,0 +1,11 @@
+--- a/run-r23-acceptance.sh
++++ b/run-r23-acceptance.sh
+@@ -26,7 +26,7 @@
+     for order in abba baab; do
+         echo "R23_PROFILE_BEGIN $pair $case_id $order $(date -Is)"
+         bash /data03/rrh/code/improve/DeepEP-gpt/analysis/goal-20261217/r23-source/r23-runner.sh acceptance-moe "$case_id" --bs 1 448 --load both --arms "$order" --static-shape \
+-            --fragment-batch 4 --fragment-phase-split --fragment-ready-cache --fragment-phase0-cores "$cores" --fragment-route-shortcut "${control[@]}" --profile --replays 8 --clock-lead-us 1500000
++            --fragment-batch 4 --fragment-phase-split --fragment-ready-cache --fragment-phase0-cores "$cores" --fragment-route-adaptive --fragment-route-shortcut "${control[@]}" --profile --replays 8 --clock-lead-us 1500000
+         echo "R23_PROFILE_END $pair $case_id $order $(date -Is)"
+     done
+ done

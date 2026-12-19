@@ -1,0 +1,256 @@
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+@@ -10,6 +10,10 @@
+ 
+ #ifndef DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM
+ #define DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM 1
++#endif
++
++#ifndef DEEPEP_LIQUID_DISPATCH_HALF_PREFETCH
++#define DEEPEP_LIQUID_DISPATCH_HALF_PREFETCH 0
+ #endif
+ 
+ // exchange.hpp and liquid_fragment.hpp precede this isolated opt-in entry.
+@@ -18,7 +22,9 @@
+ using namespace fragment;
+ constexpr bool halfProducer = DEEPEP_LIQUID_DISPATCH_HALF_PRODUCER != 0;
+ constexpr uint32_t halfQuantum = DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM;
++constexpr bool halfPrefetch = DEEPEP_LIQUID_DISPATCH_HALF_PREFETCH != 0;
+ static_assert(halfQuantum == 1 || halfQuantum == 4 || halfQuantum == 16);
++static_assert(!halfPrefetch || halfProducer);
+ 
+ enum Plane { MetaRx, MetaTx, PacketRx, PacketTx, BaseRx, BaseTx };
+ template <uint32_t H, uint32_t L>
+@@ -247,7 +253,7 @@
+     Projector<H, I> projection;
+     HalfWeightProducer weights;
+     WeightCursor<H, I> weightCursor;
+-    uint32_t readyFragment = 0, readyPhase = 0;
++    uint32_t readyFragment = 0, readyPhase = 0, weightCredit = gmm::stages;
+     bool checkedReady = false;
+     TBuf<TPosition::VECCALC> gather;
+     TEventID copyEvent;
+@@ -269,7 +275,12 @@
+             Fragment f;
+             uint32_t column, tile;
+             if (!weightCursor.Peek(ends, experts, f, column, tile)) return false;
+-            if (!checkedReady || readyFragment != f.id || readyPhase != weightCursor.phase) {
++            if constexpr (halfPrefetch) {
++                if (weightCursor.sequence >= weightCredit) {
++                    weightCredit = ReadGmBypassDCache(ProgressFlag(flags, capacity, get_block_idx())) + gmm::stages;
++                    if (weightCursor.sequence >= weightCredit) return true;
++                }
++            } else if (!checkedReady || readyFragment != f.id || readyPhase != weightCursor.phase) {
+                 for (uint32_t worker = 0; worker < cores && worker < f.rows; ++worker) {
+                     auto* flag = weightCursor.phase == 0 ? InputFlag(flags, capacity, f.id, worker) :
+                                                           ActFlag(flags, capacity, f.id, worker);
+@@ -380,7 +391,7 @@
+ #ifdef __DAV_C310_VEC__
+     const bool cooperative = get_subblockid() == 1;
+     if (cooperative) {
+-        for (uint32_t line = get_block_idx(); line < capacity * 88 + cores; line += cores)
++        for (uint32_t line = get_block_idx(); line < capacity * 88 + cores * (halfPrefetch ? 2 : 1); line += cores)
+             WriteGmBypassDCache(flags + line * flagStride, uint32_t{0});
+     }
+ #endif
+@@ -440,15 +451,15 @@
+     Batch b1, b2;
+     uint32_t batch = 0, base1 = 0, base2 = 0, sequence = 0;
+     while (first.Next(ends, experts, b1)) {
+-        MatmulBatch<0, 2 * I, H, true, halfProducer>(b1, x, w1, p1, d1, flags, capacity, base1, sequence);
++        MatmulBatch<0, 2 * I, H, true, halfProducer, halfPrefetch>(b1, x, w1, p1, d1, flags, capacity, base1, sequence);
+         if (batch++) {
+             second.Next(ends, experts, b2);
+-            MatmulBatch<1, H, I, false, halfProducer>(b2, act, w2, p2, d2, flags, capacity, base2, sequence);
++            MatmulBatch<1, H, I, true, halfProducer, halfPrefetch>(b2, act, w2, p2, d2, flags, capacity, base2, sequence);
+         }
+     }
+     if (batch) {
+         second.Next(ends, experts, b2);
+-        MatmulBatch<1, H, I, false, halfProducer>(b2, act, w2, p2, d2, flags, capacity, base2, sequence);
++        MatmulBatch<1, H, I, true, halfProducer, halfPrefetch>(b2, act, w2, p2, d2, flags, capacity, base2, sequence);
+     }
+ #ifdef __DAV_C310_CUBE__
+     WaitFlag<HardEvent::FIX_M>(0);
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp
+@@ -37,6 +37,9 @@
+ 
+ __aicore__ inline __gm__ uint32_t* InputFlag(__gm__ uint32_t* flags, uint32_t capacity, uint32_t id, uint32_t worker)
+ { return flags + (capacity * 60 + id * cores + worker) * flagStride; }
++
++__aicore__ inline __gm__ uint32_t* ProgressFlag(__gm__ uint32_t* flags, uint32_t capacity, uint32_t worker)
++{ return flags + (capacity * 88 + cores + worker) * flagStride; }
+ 
+ __aicore__ inline void Wait(__gm__ uint32_t* flag)
+ { while (AscendC::ReadGmBypassDCache(flag) != 1) {} }
+@@ -141,7 +144,7 @@
+ #endif
+ 
+ #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+-template <uint32_t phase, uint32_t n, uint32_t k, bool streaming = false, bool halfProducer = false>
++template <uint32_t phase, uint32_t n, uint32_t k, bool streaming = false, bool halfProducer = false, bool creditPrefetch = false>
+ __aicore__ inline void MatmulBatch(const Batch& batch, __gm__ int8_t* x,
+     __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int32_t* dot,
+     __gm__ uint32_t* flags, uint32_t capacity, uint32_t& base, uint32_t& sequence)
+@@ -179,6 +182,10 @@
+                     x + f.row * k + g * 256, k, f.rows, sequence, g == 0);
+             else
+                 Consume(x + f.row * k + g * 256, k, f.rows, sequence, g == 0);
++            if constexpr (creditPrefetch) {
++                static_assert(streaming && halfProducer);
++                AscendC::WriteGmBypassDCache(ProgressFlag(flags, capacity, get_block_idx()), sequence + 1);
++            }
+ #endif
+         }
+ #ifdef __DAV_C310_CUBE__
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,7 +15,7 @@
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False,dispatch_half_quantum=1):
++             dispatch_half_producer=False,dispatch_half_quantum=1,dispatch_half_prefetch=False):
+     import deep_ep
+ 
+     if static_shape is not None:
+@@ -38,6 +38,8 @@
+     if type(dispatch_half_quantum) is not int or dispatch_half_quantum not in (1,4,16) or \
+             (dispatch_half_quantum != 1 and not dispatch_half_producer):
+         raise ValueError('Half quantum requires 1, 4 or 16 and a half producer for nondefault values')
++    if type(dispatch_half_prefetch) is not bool or (dispatch_half_prefetch and not dispatch_half_producer):
++        raise ValueError('Half prefetch requires a boolean and a half producer')
+     if type(dispatch_gather_rows) is not int or dispatch_gather_rows not in (1,8) or \
+             (dispatch_gather_rows != 1 and (not dispatch_overlap or dispatch_trace)):
+         raise ValueError('Gather rows requires 1 or 8 and streaming dispatch without scalar tracing')
+@@ -94,6 +96,7 @@
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_GATHER_ROWS={dispatch_gather_rows}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer)}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_QUANTUM={dispatch_half_quantum}')
++        flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PREFETCH={int(dispatch_half_prefetch)}')
+     generated = {}
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+@@ -263,10 +266,11 @@
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+         self.dispatch_half_quantum = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM','1')) if self.dispatch_half_producer else 1
++        self.dispatch_half_prefetch = self.dispatch_half_producer and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PREFETCH','0') == '1'
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+                             fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                            dispatch_half_quantum=self.dispatch_half_quantum)
++                            dispatch_half_quantum=self.dispatch_half_quantum,dispatch_half_prefetch=self.dispatch_half_prefetch)
+ 
+     def with_static_shape(self,shape):
+         import copy
+@@ -274,7 +278,7 @@
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+                                static_shape=shape,dispatch_overlap=self.dispatch_overlap,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                               dispatch_half_quantum=self.dispatch_half_quantum)
++                               dispatch_half_quantum=self.dispatch_half_quantum,dispatch_half_prefetch=self.dispatch_half_prefetch)
+         for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                      'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
+             if name == 'fragment' and not self.fragment_overlap: continue
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -157,7 +157,7 @@
+             act_scale = torch.empty_like(rx_s)
+             output = torch.empty_like(rx_q),torch.empty_like(rx_s)
+             capacity = (rows+255)//256+local
+-            flags = torch.empty((capacity*88+28)*32,device=self.device,dtype=torch.int32)
++            flags = torch.empty((capacity*88+56)*32,device=self.device,dtype=torch.int32)
+             lib.liquid_dispatch_mix(*context(),packed[0].data_ptr(),packed[1].data_ptr(),ends.data_ptr(),
+                 rx_q.data_ptr(),rx_s.data_ptr(),groups.data_ptr(),
+                 weights.w1.tiles.data_ptr(),weights.w1.params.data_ptr(),weights.w1.scales.data_ptr(),
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -33,6 +33,7 @@
+     parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--dispatch-half-producer',action='store_true',help='Two AIV K128 producers with cooperative readiness checks')
+     parser.add_argument('--dispatch-half-quantum',type=int,choices=(1,4,16),default=1,help='Maximum cooperative weight groups per scheduling turn')
++    parser.add_argument('--dispatch-half-prefetch',action='store_true',help='Bound second-producer lookahead by Cube consumption credits')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -50,6 +51,8 @@
+         parser.error('Half producer requires streaming dispatch without scalar tracing')
+     if args.dispatch_half_quantum != 1 and not args.dispatch_half_producer:
+         parser.error('Nondefault half quantum requires a half producer')
++    if args.dispatch_half_prefetch and (not args.dispatch_half_producer or args.trace):
++        parser.error('Half prefetch requires a half producer without scalar tracing')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -90,12 +93,13 @@
+         if args.arms != 'baseline':
+             candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap,
+                                      dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+-                                     dispatch_half_quantum=args.dispatch_half_quantum)
++                                     dispatch_half_quantum=args.dispatch_half_quantum,dispatch_half_prefetch=args.dispatch_half_prefetch)
+             candidate.fragment_overlap = True
+             candidate.dispatch_overlap = args.dispatch_overlap
+             candidate.dispatch_gather_rows = args.dispatch_gather_rows
+             candidate.dispatch_half_producer = args.dispatch_half_producer
+             candidate.dispatch_half_quantum = args.dispatch_half_quantum
++            candidate.dispatch_half_prefetch = args.dispatch_half_prefetch
+             for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+@@ -118,6 +122,7 @@
+                 dispatch_gather_rows=args.dispatch_gather_rows,
+                 dispatch_half_producer=args.dispatch_half_producer,
+                 dispatch_half_quantum=args.dispatch_half_quantum,
++                dispatch_half_prefetch=args.dispatch_half_prefetch,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -235,6 +240,7 @@
+                             dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             dispatch_half_producer=on and args.dispatch_half_producer,
+                             dispatch_half_quantum=args.dispatch_half_quantum if on else 1,
++                            dispatch_half_prefetch=on and args.dispatch_half_prefetch,
+                             diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
+                             baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),
+--- a/experiments/megamoe/tests/w4a8/test_dispatch_half_prefetch.py
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_half_prefetch.py
+@@ -0,0 +1,36 @@
++"""Credit prefetch is opt-in and cannot change unsupported kernel variants."""
++import importlib.util
++from pathlib import Path
++import sys
++import types
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[2]
++
++class HalfPrefetchTests(unittest.TestCase):
++    def native(self):
++        spec=importlib.util.spec_from_file_location('native',ROOT/'python/deep_ep_experimental/megamoe/int4_native.py')
++        module=importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_invalid_or_nonhalf_prefetch_is_rejected_before_compiler(self):
++        module=self.native()
++        with patch.dict(sys.modules,{'deep_ep':types.ModuleType('deep_ep')}), patch.object(module.shutil,'which') as compiler:
++            for value in (1,'1',None):
++                with self.assertRaisesRegex(ValueError,'[Pp]refetch'):
++                    module._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,
++                                    dispatch_half_producer=True,dispatch_half_prefetch=value)
++            with self.assertRaisesRegex(ValueError,'[Pp]refetch'):
++                module._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,dispatch_half_prefetch=True)
++            compiler.assert_not_called()
++
++    def test_supported_prefetch_reaches_compiler(self):
++        module=self.native()
++        with patch.dict(sys.modules,{'deep_ep':types.ModuleType('deep_ep')}), patch.object(module.shutil,'which',return_value=None):
++            with self.assertRaisesRegex(RuntimeError,'bisheng'):
++                module._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,
++                                dispatch_half_producer=True,dispatch_half_quantum=16,dispatch_half_prefetch=True)
++
++if __name__=='__main__': unittest.main()

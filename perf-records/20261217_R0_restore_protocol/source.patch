@@ -1,0 +1,711 @@
+diff --git a/.gitignore b/.gitignore
+index 969ef50..eb94656 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -38,6 +38,8 @@ compile_commands.json
+ .env.*
+ !.env.example
+ *.log
++# Per-round performance evidence is a user-required, versioned deliverable.
++!experiments/megamoe/perf-records/**/*.log
+ /benchmark-runs/
+ /outputs/python-cluster/
+ /benchmark-golden/
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/acceptance_clock.asc b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/acceptance_clock.asc
+new file mode 100644
+index 0000000..5dcb925
+--- /dev/null
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/acceptance_clock.asc
+@@ -0,0 +1,136 @@
++// Four-timestamp protocol adapted from DeepGEMM-Ascend-public clock_align.hpp,
++// revision 2b14c074b31b6da808688a21b03128c2db9690c8. Mailboxes use the existing
++// SHMEM mapping and an independent region after all capacity-sized payloads.
++#include <kernel_operator.h>
++#include <c_api/asc_simd.h>
++#if defined(__NPU_DEVICE__)
++#include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
++#endif
++
++namespace acceptance_clock {
++constexpr uint32_t samples = 64;
++constexpr uint32_t warmup = 8;
++constexpr uint64_t timeout = 10'000'000'000ULL;
++
++struct alignas(128) Mailbox {
++    uint64_t ready, request, received, replied;
++};
++static_assert(sizeof(Mailbox) == 128);
++
++#ifdef __DAV_C310_VEC__
++__aicore__ inline uint64_t Cycle() { return asc_get_system_cycle(); }
++
++__aicore__ inline uint64_t Poll(__gm__ uint64_t* address, uint64_t previous, uint64_t start)
++{
++    do {
++        const auto value = asc_load_dev(address);
++        if (value > previous) return value;
++    } while (Cycle() - start < timeout);
++    return 0;
++}
++#endif
++
++extern "C" __global__ __aicore__ void ResetClock(__gm__ uint8_t* base, uint64_t offset)
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++#ifdef __DAV_C310_VEC__
++    asc_init();
++    auto* slot = reinterpret_cast<__gm__ uint64_t*>(base + offset + get_block_idx()*128);
++    for (uint32_t word = 0; word < 16; ++word) asc_store_dev(slot + word,uint64_t{0});
++#endif
++}
++
++extern "C" __global__ __aicore__ void SampleClock(
++    __gm__ uint8_t* base, uint64_t offset, __gm__ int64_t* output, uint32_t rank, uint32_t world)
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++#ifdef __DAV_C310_VEC__
++    AscendC::InitSocState();
++    asc_init();
++    auto* mailboxes = reinterpret_cast<__gm__ Mailbox*>(base + offset);
++    auto* local = mailboxes + rank;
++    const auto start = Cycle();
++    __ubuf__ uint64_t lastRequests[16];
++    for (uint32_t peer = 1; rank == 0 && peer < world; ++peer) lastRequests[peer] = 0;
++    uint64_t lastT1 = 0, lastT2 = 0;
++    for (uint32_t round = 0; round < warmup + samples; ++round) {
++        uint64_t t0, t1, t2, t3;
++        if (rank == 0) {
++            for (uint32_t peer = 1; peer < world; ++peer) {
++                auto* remote = reinterpret_cast<__gm__ Mailbox*>(aclshmem_ptr(base + offset + peer*128,peer));
++                asc_store_dev(&remote->ready,uint64_t{round+1});
++                const auto request = Poll(&mailboxes[peer].request,lastRequests[peer],start);
++                if (!request) return;
++                const auto received = Cycle();
++                lastRequests[peer] = request;
++                asc_store_dev(&remote->received,received);
++                asc_store_dev(&remote->replied,Cycle());
++            }
++            t0 = t1 = t2 = t3 = Cycle();
++        } else {
++            if (!Poll(&local->ready,round,start)) return;
++            auto* remote = reinterpret_cast<__gm__ Mailbox*>(aclshmem_ptr(base + offset + rank*128,0));
++            t0 = Cycle();
++            asc_store_dev(&remote->request,t0);
++            t2 = Poll(&local->replied,lastT2,start);
++            t3 = Cycle();
++            t1 = Poll(&local->received,lastT1,start);
++            if (!t1 || !t2) return;
++            lastT1 = t1;
++            lastT2 = t2;
++        }
++        if (round >= warmup) {
++            auto* row = output + (round-warmup)*4;
++            asc_store_dev(row,static_cast<int64_t>(t0));
++            asc_store_dev(row+1,static_cast<int64_t>(t1));
++            asc_store_dev(row+2,static_cast<int64_t>(t2));
++            asc_store_dev(row+3,static_cast<int64_t>(t3));
++        }
++    }
++#endif
++}
++
++extern "C" __global__ __aicore__ void SleepClock(__gm__ int64_t* deadline, __gm__ int64_t* release)
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++#ifdef __DAV_C310_VEC__
++    asc_init();
++    const auto entered = Cycle();
++    const auto target = static_cast<uint64_t>(asc_load_dev(deadline));
++    auto now = entered;
++    if (target > entered && target-entered <= timeout) {
++        while (now < target) now = Cycle();
++    }
++    asc_store_dev(release,static_cast<int64_t>(entered));
++    asc_store_dev(release+1,static_cast<int64_t>(now));
++#endif
++}
++
++extern "C" __global__ __aicore__ void FinishClock(__gm__ int64_t* completion)
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++#ifdef __DAV_C310_VEC__
++    asc_init();
++    asc_store_dev(completion,static_cast<int64_t>(Cycle()));
++#endif
++}
++
++extern "C" __global__ __aicore__ void FlushICache()
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
++#if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
++    __asm__ __volatile__(".rept 16384\n" "nop\n" ".endr\n");
++#endif
++}
++}
++
++extern "C" void acceptance_reset(void* stream,uint8_t* base,uint64_t offset)
++{ acceptance_clock::ResetClock<<<16,nullptr,stream>>>(base,offset); }
++extern "C" void acceptance_sample(void* stream,uint8_t* base,uint64_t offset,int64_t* output,int rank,int world)
++{ acceptance_clock::SampleClock<<<1,nullptr,stream>>>(base,offset,output,rank,world); }
++extern "C" void acceptance_sleep(void* stream,int64_t* deadline,int64_t* release)
++{ acceptance_clock::SleepClock<<<1,nullptr,stream>>>(deadline,release); }
++extern "C" void acceptance_finish(void* stream,int64_t* completion)
++{ acceptance_clock::FinishClock<<<1,nullptr,stream>>>(completion); }
++extern "C" void acceptance_icache(void* stream)
++{ acceptance_clock::FlushICache<<<28,nullptr,stream>>>(); }
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_acceptance.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_acceptance.py
+new file mode 100644
+index 0000000..2fb80ca
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_acceptance.py
+@@ -0,0 +1,103 @@
++"""Reproducible acceptance routes and summaries, independent of NPU timing."""
++
++import heapq
++import math
++import random
++import statistics
++
++SCAN_BATCHES = tuple(range(1,17)) + tuple(range(24,513,8))
++
++
++def _apportion(weights, total):
++    divisor = sum(weights)
++    counts = [total*w//divisor for w in weights]
++    order = sorted(range(len(weights)), key=lambda i: (-(total*weights[i] % divisor),i))
++    for i in order[:total-sum(counts)]:
++        counts[i] += 1
++    return counts
++
++
++def make_routes(bs, local, mode, *, seed=20261217):
++    """Synthetic P99 uses integer quotas and reports rounding at small BS."""
++    if type(bs) is not int or not 1 <= bs <= 512 or type(local) is not int or local < 8:
++        raise ValueError('Expected BS 1..512 and at least eight experts per rank')
++    if mode not in ('balanced','p99') or type(seed) is not int:
++        raise ValueError('Expected balanced/p99 workload and an integer seed')
++    world, topk = 16, 8
++    rng = random.Random(seed)
++    tokens = world*bs
++    total = tokens*topk
++    rank_counts = _apportion([1]*world if mode == 'balanced' else [255]+[143]*15,total)
++    hot_slots = math.ceil(world*local/5)
++    counts = []
++    for rank, rows in enumerate(rank_counts):
++        if mode == 'balanced':
++            expert_counts = _apportion([1]*local,rows)
++            rng.shuffle(expert_counts)
++        else:
++            hot = hot_slots//world + int(rank < hot_slots%world)
++            cold = local-hot
++            weights = [514*(hot-1)*cold] + [361*cold]*(hot-1) + [125*(hot-1)]*cold
++            expert_counts = _apportion(weights,rows)
++        counts.extend(expert_counts)
++    if sum(counts) != total or max(counts) > tokens:
++        raise ValueError('Expert degree cannot fit unique TopK token slots')
++    # For each expert, choose different least-filled tokens before returning
++    # them to the heap. This balances token degrees without duplicate experts.
++    priorities = list(range(tokens))
++    rng.shuffle(priorities)
++    queue = [(0,priorities[t],t) for t in range(tokens)]
++    heapq.heapify(queue)
++    bins = [[] for _ in range(tokens)]
++    experts = list(range(world*local))
++    rng.shuffle(experts)
++    experts.sort(key=lambda e:-counts[e])
++    for expert in experts:
++        selected = [heapq.heappop(queue) for _ in range(counts[expert])]
++        for degree, priority, token in selected:
++            bins[token].append(expert)
++            heapq.heappush(queue,(degree+1,priority,token))
++    if any(len(row) != topk for row in bins):
++        raise RuntimeError('Synthetic routing did not fill all unique TopK slots')
++    for row in bins:
++        rng.shuffle(row)
++    return [bins[rank*bs:(rank+1)*bs] for rank in range(world)]
++
++
++def route_profile(routes, local):
++    if len(routes) != 16 or type(local) is not int or local <= 0:
++        raise ValueError('Expected sixteen ranks and positive expert count')
++    counts = [0]*(16*local)
++    for rank in routes:
++        for token in rank:
++            active = [e for e in token if e != -1]
++            if len(token) != 8 or len(set(active)) != len(active):
++                raise ValueError('Each token requires eight unique active expert slots')
++            for expert in active:
++                if type(expert) is not int or not 0 <= expert < len(counts):
++                    raise ValueError('Expert ID is outside the EP16 domain')
++                counts[expert] += 1
++    rank_rows = [sum(counts[r*local:(r+1)*local]) for r in range(16)]
++    total = sum(rank_rows)
++    hottest = [max(counts[r*local:(r+1)*local])/rows if rows else 0.0
++               for r,rows in enumerate(rank_rows)]
++    top_slots = math.ceil(len(counts)/5)
++    return dict(rank_rows=rank_rows,expert_rows=counts,rank_hot_share=hottest,
++                peak_mean=max(rank_rows)*16/total if total else 0.0,
++                top20_slots=top_slots,top20_share=sum(sorted(counts,reverse=True)[:top_slots])/total if total else 0.0,
++                total_active_rows=total)
++
++
++def summarize(per_rank_us):
++    if len(per_rank_us) != 16 or not per_rank_us or len(per_rank_us[0]) < 5:
++        raise ValueError('Require sixteen ranks and at least five replay samples')
++    size = len(per_rank_us[0])
++    if any(len(row) != size for row in per_rank_us):
++        raise ValueError('Rank/replay sample matrix is incomplete')
++    if any(type(t) not in (int,float) or not math.isfinite(t) or t <= 0 for row in per_rank_us for t in row):
++        raise ValueError('Every replay duration must be positive and finite')
++    maxima = [max(row[i] for row in per_rank_us) for i in range(size)]
++    retained = maxima[3:]
++    return dict(discarded_indices=[0,1,2],rank_max_us=maxima,retained_count=len(retained),
++                p50_us=statistics.median(retained),
++                p95_us=statistics.quantiles(retained,n=100,method='inclusive')[94])
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_acceptance_clock.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_acceptance_clock.py
+new file mode 100644
+index 0000000..bea75e5
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_acceptance_clock.py
+@@ -0,0 +1,166 @@
++"""A5 calibration and mutable same-stream graph deadlines for acceptance."""
++
++import ctypes
++import hashlib
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++
++REFERENCE_REVISION = '2b14c074b31b6da808688a21b03128c2db9690c8'
++
++
++def estimate_offset(rows):
++    """Return rank-zero minus local cycles and the minimum-RTT error bound."""
++    candidates = []
++    for t0,t1,t2,t3 in rows:
++        if min(t0,t1,t2,t3) <= 0 or t3 < t0 or t2 < t1:
++            continue
++        rtt = (t3-t0)-(t2-t1)
++        if rtt >= 0:
++            candidates.append((rtt,(t1-t0)+(t2-t3)))
++    if not rows or min(rows[-1]) <= 0 or len(candidates)*4 < len(rows)*3:
++        return None
++    rtt, twice_offset = min(candidates,key=lambda item:item[0])
++    return (twice_offset//2 if twice_offset >= 0 else -(-twice_offset//2)),(rtt+1)//2
++
++
++def clock_region(capacity,width,experts):
++    live = 4096+16*experts*4+17*capacity*8*(width+4)
++    allocated = (live+(2<<20)-1)//(2<<20)*(2<<20)
++    offset = allocated-8192
++    if offset < live:
++        raise ValueError('Symmetric allocation has no disjoint calibration region')
++    return offset
++
++
++def compile_clock():
++    import deep_ep
++    import fcntl
++
++    source = Path(__file__).resolve().parents[3]/'csrc/kernels/mega_moe_urma/int8_int4/acceptance_clock.asc'
++    sdk = Path(deep_ep.__file__).resolve().parent
++    shmem = sdk/'_kernel_src/shmem'
++    compiler = shutil.which('bisheng')
++    if compiler is None:
++        raise RuntimeError('A5 acceptance clock requires bisheng')
++    include = [source.parents[3],shmem/'include',shmem/'src',shmem/'src/device',shmem/'src/device_simt']
++    flags = ['--npu-arch=dav-3510','-O2','-ffp-contract=off','-fPIC','-shared','-std=c++17',
++             '-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1','-DDEEPEP_MEGAMOE_URMA=1',
++             *(f'-I{folder}' for folder in include)]
++    inputs = [source,sdk/'_build_info.json',*sorted((source.parent.parent/'common').glob('*.hpp'))]
++    version = subprocess.check_output([compiler,'--version'])
++    key = hashlib.sha256(b''.join(p.read_bytes() for p in inputs)+version+repr(flags).encode()).hexdigest()
++    cache = Path(os.environ['DEEPEP_MEGAMOE_ACCEPTANCE_CACHE']).resolve()
++    cache.mkdir(parents=True,exist_ok=True)
++    target = cache/f'acceptance-clock-{key}.so'
++    with (cache/f'{key}.lock').open('a') as lock:
++        fcntl.flock(lock,fcntl.LOCK_EX)
++        if not target.is_file():
++            with tempfile.TemporaryDirectory(dir=cache) as scratch:
++                result = Path(scratch)/'clock.so'
++                subprocess.run([compiler,*flags,str(source),'-o',str(result)],check=True,cwd=scratch)
++                result.replace(target)
++    library = ctypes.CDLL(str(target))
++    signatures = {
++        'reset':[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_uint64],
++        'sample':[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int,ctypes.c_int],
++        'sleep':[ctypes.c_void_p]*3,
++        'finish':[ctypes.c_void_p]*2,
++        'icache':[ctypes.c_void_p],
++    }
++    for name,args in signatures.items():
++        function = getattr(library,'acceptance_'+name)
++        function.argtypes,function.restype = args,None
++    return library
++
++
++class ClockAlign:
++    def __init__(self,buf,control_group,*,lead_us=200_000):
++        import torch
++        from deep_ep._native import require_native
++
++        if not 1000 <= lead_us <= 10_000_000:
++            raise ValueError('Clock lead must be 1000..10000000 us')
++        self.buf,self.control,self.lead_us = buf,control_group,lead_us
++        self.rank,self.world = buf.group.rank(),buf.group.size()
++        self.library = compile_clock()
++        self.base = require_native('A5 acceptance clock').megamoe_workspace_address(buf._runtime.native)
++        self.offset_address = clock_region(buf.num_max_tokens_per_rank,buf.hidden,buf.num_experts)
++        self.samples = torch.zeros((64,4),device=buf._device,dtype=torch.int64)
++        self.deadline = torch.zeros(1,device=buf._device,dtype=torch.int64)
++        self.zero = torch.zeros_like(self.deadline)
++        self.release = torch.empty(2,device=buf._device,dtype=torch.int64)
++        self.probe = torch.empty_like(self.release)
++        self.completion = torch.empty(1,device=buf._device,dtype=torch.int64)
++        self.host_deadline = torch.empty(1,dtype=torch.int64)
++        self.offset = None
++
++    def stream(self):
++        import torch
++        return torch.npu.current_stream(self.buf._device).npu_stream
++
++    def gather(self,value):
++        import torch.distributed as dist
++        peers = [None]*self.world
++        dist.all_gather_object(peers,value,group=self.control)
++        return peers
++
++    def calibrate(self):
++        import torch
++        import torch.distributed as dist
++
++        self.samples.zero_()
++        self.library.acceptance_reset(self.stream(),self.base,self.offset_address)
++        torch.npu.current_stream(self.buf._device).synchronize()
++        dist.barrier(group=self.control)
++        self.library.acceptance_sample(self.stream(),self.base,self.offset_address,self.samples.data_ptr(),self.rank,self.world)
++        torch.npu.current_stream(self.buf._device).synchronize()
++        rows = self.samples.cpu().tolist()
++        model = estimate_offset(rows)
++        models = self.gather(model)
++        if any(m is None for m in models):
++            raise RuntimeError('A5 four-timestamp calibration failed: '+repr(models))
++        self.offset,self.error_bound = model
++        self.calibration = dict(reference_revision=REFERENCE_REVISION,sample_count=64,warmup_count=8,
++                                per_rank_models=models,rows=rows,clock_region_offset=self.offset_address,
++                                mailbox_stride=128,cycles_per_second=1_000_000_000,
++                                library=self.library._name,
++                                library_sha256=hashlib.sha256(Path(self.library._name).read_bytes()).hexdigest())
++        return self.calibration
++
++    def next_deadline(self):
++        import torch
++
++        if self.offset is None:
++            raise RuntimeError('Calibrate A5 clocks before selecting deadlines')
++        self.library.acceptance_sleep(self.stream(),self.zero.data_ptr(),self.probe.data_ptr())
++        torch.npu.current_stream(self.buf._device).synchronize()
++        cycles = self.gather(int(self.probe.cpu()[1])+self.offset)
++        tick = 1_000_000
++        reference = (cycles[0]+self.lead_us*1000+tick-1)//tick*tick
++        self.host_deadline[0] = reference-self.offset
++        self.deadline.copy_(self.host_deadline)
++        return reference
++
++    def sleep(self):
++        self.library.acceptance_sleep(self.stream(),self.deadline.data_ptr(),self.release.data_ptr())
++
++    def icache(self):
++        self.library.acceptance_icache(self.stream())
++
++    def finish(self):
++        self.library.acceptance_finish(self.stream(),self.completion.data_ptr())
++
++    def read_iteration(self,reference):
++        entered,released = self.release.cpu().tolist()
++        completed = int(self.completion.cpu()[0])
++        local = dict(rank=self.rank,reference_cycle=reference,offset_cycles=self.offset,
++                     entered_cycle=entered,released_cycle=released,completed_cycle=completed,
++                     release_to_completion_us=(completed-released)/1000.0)
++        peers = self.gather(local)
++        if any(p['reference_cycle'] != reference or not p['entered_cycle']+p['offset_cycles'] < reference <= p['released_cycle']+p['offset_cycles']
++               or p['completed_cycle'] <= p['released_cycle'] for p in peers):
++            raise RuntimeError('A5 graph missed its common deadline or completion: '+repr(peers))
++        return peers
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_runtime.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_runtime.py
+index 54213c7..44c2108 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_runtime.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_runtime.py
+@@ -18,12 +18,12 @@ if TYPE_CHECKING:
+ 
+ SHAPES = {"case3": (3840, 1280, 24), "case4": (4096, 1536, 40)}
+ SMALL_BATCHES = range(1, 11)
+-LARGE_BATCHES = range(448, 513)
++LARGE_BATCHES = range(11, 513)
+ 
+ 
+ def check_batch(bs, capacity):
+     if type(bs) is not int or bs > capacity or (bs not in SMALL_BATCHES and bs not in LARGE_BATCHES):
+-        raise ValueError(f"Expected integer BS in [1, 10] or [448, 512] within capacity {capacity}, got {bs}")
++        raise ValueError(f"Expected integer BS in [1, 512] within capacity {capacity}, got {bs}")
+ 
+ 
+ def check_config(group, experts, capacity, topk, hidden, intermediate, spec, schedule):
+diff --git a/experiments/megamoe/scripts/verify_acceptance_clock.py b/experiments/megamoe/scripts/verify_acceptance_clock.py
+new file mode 100644
+index 0000000..2156f8b
+--- /dev/null
++++ b/experiments/megamoe/scripts/verify_acceptance_clock.py
+@@ -0,0 +1,91 @@
++"""EP16 cache/clock protocol check; no MegaMoE performance acceptance claim."""
++import argparse
++import ctypes
++import hashlib
++import json
++from pathlib import Path
++import os
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--output',type=Path,required=True)
++    parser.add_argument('--replays',type=int,default=8)
++    args = parser.parse_args()
++    import torch
++    import torch_npu
++    import torch.distributed as dist
++    from deep_ep_experimental.megamoe import IntWeightSpec,SymmBuffer
++    from deep_ep_experimental.megamoe.int4_acceptance_clock import ClockAlign
++    from moe_comm_bench.cache.l2 import L2CacheFlusher
++
++    rank = int(os.environ['LOCAL_RANK'])
++    torch.set_num_threads(1)
++    torch.npu.set_device(rank)
++    dist.init_process_group('hccl')
++    control = dist.new_group(backend='gloo')
++    buf = None
++    try:
++        specs = (IntWeightSpec.liquid256(0,'fc1'),IntWeightSpec.liquid256(0,'fc2'))
++        buf = SymmBuffer(dist.group.WORLD,384,512,8,3840,1280,mma_type='int8xint4',
++                         quant_spec=specs,schedule='static',control_group=control)
++        stream = buf._runtime.stream
++        device = torch.device(f'npu:{rank}')
++        local_out = args.output/f'rank_{rank:02d}'
++        local_out.mkdir(parents=True,exist_ok=False)
++        with torch.npu.stream(stream):
++            x = torch.zeros((1,3840),device=device,dtype=torch.bfloat16)
++            x.add_(1)
++            stream.synchronize()
++            align = ClockAlign(buf,control)
++            calibration = align.calibrate()
++            props = torch.npu.get_device_properties(rank)
++            l2 = L2CacheFlusher('/data03/rrh/code/rrh-alt-ep32-20261210/moe-comm-bench/kernels/cache_flush/build/libspot_cache_flush.so',
++                                device,l2_bytes=props.L2_cache_size,aic_count=props.cube_core_num)
++            def reload_input():
++                rc = l2._cmo_fn(ctypes.c_void_p(x.data_ptr()),ctypes.c_size_t(x.numel()*x.element_size()),
++                                0,ctypes.c_void_p(torch.npu.current_stream(device).npu_stream))
++                if rc:
++                    raise RuntimeError(f'Activation CMO failed: {rc}')
++            graph = torch.npu.NPUGraph()
++            with torch.npu.graph(graph,stream=stream):
++                l2()
++                reload_input()
++                align.icache()
++                align.sleep()
++                x.add_(1)
++                align.finish()
++            records = []
++            previous = x.cpu()
++            for replay in range(args.replays):
++                reference = align.next_deadline()
++                graph.replay()
++                stream.synchronize()
++                records.append(dict(replay=replay,ranks=align.read_iteration(reference)))
++                observed = x.cpu()
++                if not torch.equal(observed,previous+1):
++                    raise AssertionError('Captured toy operator did not execute exactly once')
++                previous = observed
++            del graph
++        metadata = dict(rank=rank,torch=torch.__version__,torch_npu=torch_npu.__version__,
++                        device=torch.npu.get_device_name(rank),stream=stream.npu_stream,
++                        l2=l2.metadata(),l2_addresses=[t.data_ptr() for t in (l2.source,l2.destination,l2.cmo)],
++                        activation=dict(address=x.data_ptr(),bytes=x.numel()*x.element_size()),
++                        standard_sha256=hashlib.sha256((Path(__file__).parents[1]/'docs/acceptance-standard-snapshot.md').read_bytes()).hexdigest(),
++                        preparation=['L2 full read','D2D independent copy','CMO unrelated buffer','CMO activation only','16384 NOPs','A5 deadline','toy add','completion endpoint'],
++                        calibration=calibration,records=records,
++                        conclusion='Clock/cache protocol smoke only; 未按 MegaMoE 性能范式验收')
++        (local_out/'clock-smoke.json').write_text(json.dumps(metadata,indent=2,ensure_ascii=False)+'\n')
++        dist.barrier(group=control)
++        if rank == 0:
++            print(json.dumps(dict(status='PASS',replays=args.replays,output=str(args.output),
++                                  conclusion=metadata['conclusion']),ensure_ascii=False),flush=True)
++    finally:
++        if buf is not None:
++            buf.destroy()
++        dist.destroy_process_group(control)
++        dist.destroy_process_group()
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/experiments/megamoe/tests/w4a8/test_acceptance_clock.py b/experiments/megamoe/tests/w4a8/test_acceptance_clock.py
+new file mode 100644
+index 0000000..3752550
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_acceptance_clock.py
+@@ -0,0 +1,44 @@
++"""Check reference/local time mapping and disjoint SHMEM calibration storage."""
++import importlib.util
++from pathlib import Path
++import unittest
++
++SOURCE = Path(__file__).resolve().parents[2] / 'python/deep_ep_experimental/megamoe/int4_acceptance_clock.py'
++
++
++class AcceptanceClockTests(unittest.TestCase):
++    def module(self):
++        self.assertTrue(SOURCE.is_file(), 'Graph-safe A5 acceptance clock implementation is missing')
++        spec = importlib.util.spec_from_file_location('acceptance_clock',SOURCE)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_offset_maps_local_clock_into_rank_zero_reference(self):
++        m = self.module()
++        self.assertEqual(m.estimate_offset([[1000,1035,1037,1022]]*64),(25,10))
++        self.assertEqual(m.estimate_offset([[1000,984,986,1022]]*64),(-26,10))
++        self.assertEqual(m.estimate_offset([[1000,1035,1037,1022]]*63+[[2000,2029,2031,2010]]),(25,4))
++
++    def test_failed_or_insufficient_calibration_is_rejected(self):
++        m = self.module()
++        good = [[1000,1035,1037,1022]]
++        self.assertIsNone(m.estimate_offset([]))
++        self.assertIsNone(m.estimate_offset(good*47+[[0,0,0,0]]*17))
++        self.assertIsNone(m.estimate_offset(good*63+[[0,0,0,0]]))
++        self.assertIsNone(m.estimate_offset([[1000,1035,2037,1022]]*64))
++
++    def test_clock_mailboxes_fit_after_maximum_active_dispatch_and_return(self):
++        m = self.module()
++        for capacity in (1,10,448,512):
++            for width, experts in ((3840,384),(4096,640)):
++                live = 4096+16*experts*4+17*capacity*8*(width+4)
++                allocated = (live+(2<<20)-1)//(2<<20)*(2<<20)
++                offset = m.clock_region(capacity,width,experts)
++                self.assertGreaterEqual(offset,live)
++                self.assertEqual(offset%128,0)
++                self.assertLessEqual(offset+8192,allocated)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/experiments/megamoe/tests/w4a8/test_acceptance_workload.py b/experiments/megamoe/tests/w4a8/test_acceptance_workload.py
+new file mode 100644
+index 0000000..5dbcd25
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_acceptance_workload.py
+@@ -0,0 +1,84 @@
++"""Acceptance workloads must preserve actual TopK and rank/replay semantics."""
++import ast
++import importlib.util
++from pathlib import Path
++import unittest
++
++SOURCE = Path(__file__).resolve().parents[2] / 'python/deep_ep_experimental/megamoe/int4_acceptance.py'
++
++
++class AcceptanceWorkloadTests(unittest.TestCase):
++    def module(self):
++        self.assertTrue(SOURCE.is_file(), 'Acceptance workload and sample summary implementation is missing')
++        spec = importlib.util.spec_from_file_location('acceptance_workload', SOURCE)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_scan_has_all_78_standard_points(self):
++        m = self.module()
++        self.assertEqual(m.SCAN_BATCHES, tuple(range(1,17)) + tuple(range(24,513,8)))
++        self.assertEqual(len(m.SCAN_BATCHES), 78)
++
++    def test_runtime_accepts_every_standard_scan_point(self):
++        source = SOURCE.with_name('int4_runtime.py')
++        tree = ast.parse(source.read_text())
++        selected = [node for node in tree.body if
++                    isinstance(node,ast.FunctionDef) and node.name == 'check_batch' or
++                    isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ('SMALL_BATCHES','LARGE_BATCHES') for t in node.targets)]
++        namespace = {}
++        exec(compile(ast.Module(body=selected,type_ignores=[]),str(source),'exec'),namespace)
++        check = namespace['check_batch']
++        for bs in self.module().SCAN_BATCHES:
++            try:
++                check(bs,512)
++            except ValueError as error:
++                self.fail(f'Acceptance scan point BS={bs} is rejected: {error}')
++        for invalid in (None,True,1.0,0,513):
++            with self.assertRaises(ValueError): check(invalid,512)
++        with self.assertRaises(ValueError): check(448,447)
++
++    def test_balanced_routes_have_unique_topk_and_equal_rank_load(self):
++        m = self.module()
++        for bs, local in ((1,24),(11,24),(448,40)):
++            routes = m.make_routes(bs, local, 'balanced', seed=918)
++            self.assertEqual(routes, m.make_routes(bs,local,'balanced',seed=918))
++            self.assertEqual(len(routes),16)
++            for rank in routes:
++                self.assertEqual(len(rank),bs)
++                for token in rank:
++                    self.assertEqual(len(token),8)
++                    self.assertEqual(len(set(token)),8)
++                    self.assertTrue(all(0 <= e < 16*local for e in token))
++            profile = m.route_profile(routes,local)
++            self.assertEqual(profile['rank_rows'],[bs*8]*16)
++            self.assertEqual(profile['peak_mean'],1.0)
++
++    def test_p99_reports_three_actual_metrics_without_duplicate_experts(self):
++        m = self.module()
++        for local in (24,40):
++            routes = m.make_routes(448,local,'p99',seed=20261217)
++            profile = m.route_profile(routes,local)
++            self.assertAlmostEqual(profile['peak_mean'],1.7,delta=0.001)
++            self.assertAlmostEqual(profile['top20_share'],0.875,delta=0.001)
++            self.assertAlmostEqual(profile['rank_hot_share'][0],0.514,delta=0.001)
++            self.assertEqual(sum(profile['rank_rows']),16*448*8)
++            self.assertTrue(all(len(set(token)) == 8 for rank in routes for token in rank))
++
++    def test_discard_is_only_applied_to_summary_and_all_16_ranks_are_required(self):
++        m = self.module()
++        samples = [[1000+rank,2000+rank,3000+rank,1+rank,2+rank,3+rank,4+rank] for rank in range(16)]
++        original = [row[:] for row in samples]
++        report = m.summarize(samples)
++        self.assertEqual(samples,original)
++        self.assertEqual(report['discarded_indices'],[0,1,2])
++        self.assertEqual(report['rank_max_us'],[1015,2015,3015,16,17,18,19])
++        self.assertEqual(report['p50_us'],17.5)
++        self.assertAlmostEqual(report['p95_us'],18.85)
++        for invalid in (samples[:15], samples[:-1]+[[1]], [[float('nan')]*7]*16):
++            with self.assertRaises(ValueError):
++                m.summarize(invalid)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/experiments/megamoe/tests/w4a8/test_liquid256.py b/experiments/megamoe/tests/w4a8/test_liquid256.py
+index 7c6071e..64d7913 100644
+--- a/experiments/megamoe/tests/w4a8/test_liquid256.py
++++ b/experiments/megamoe/tests/w4a8/test_liquid256.py
+@@ -11,12 +11,12 @@ from deep_ep_experimental.megamoe.int4_runtime import Routes, check_batch
+ 
+ 
+ def test_batch_ranges_and_capacity():
+-    for bs in (*range(1, 11), *range(448, 513)):
++    for bs in range(1, 513):
+         check_batch(bs, bs)
+         check_batch(bs, 512)
+         with pytest.raises(ValueError, match="capacity"):
+             check_batch(bs, bs - 1)
+-    for invalid in (None, True, 1.0, 0, 11, 447, 513):
++    for invalid in (None, True, 1.0, 0, 513):
+         with pytest.raises(ValueError, match="BS"):
+             check_batch(invalid, 512)
+ 

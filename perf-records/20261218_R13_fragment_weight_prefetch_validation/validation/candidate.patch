@@ -1,0 +1,430 @@
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_prefetch_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_prefetch_source.py
+@@ -0,0 +1,51 @@
++"""Issue one next-K weight DMA ahead of the plain fragment K256 producer."""
++
++
++def _replace(text, old, new):
++    if text.count(old) != 1:
++        raise ValueError('Unknown fragment weight prefetch anchor: ' + old[:80])
++    return text.replace(old, new)
++
++
++def fragment_prefetch_variant(text, enabled=False):
++    if type(enabled) is not bool:
++        raise ValueError('Fragment weight prefetch requires a boolean selector')
++    if not enabled:
++        return text
++    text = _replace(text, 'constexpr uint32_t batchSize = 4;\n', 'constexpr uint32_t batchSize = 4;\n')
++    signature = '__aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params, uint32_t tile, uint32_t sequence)\n'
++    load = '''    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
++    copy_gm_to_ubuf_align_v2(input, packed + tile * (gmm::tileBytes / 2),
++                            0, 1, gmm::tileBytes / 2, 0, 0, false, 0, 0, 0);
++    copy_gm_to_ubuf_align_v2(input + gmm::tileBytes / 2, params + tile * gmm::metaBytes,
++                            0, 1, gmm::metaBytes, 0, 0, false, 0, 0, 0);
++    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
++'''
++    helper = '''// Only the input bank is reserved here. Produce keeps output and L1 events.
++// The next tile occupies the other bank while the current ExpandK256 runs.
++__aicore__ inline void PrefetchWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params, uint32_t tile, uint32_t sequence)
++{
++    const uint32_t bank = sequence % 2;
++    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * fullInputBytes);
++''' + load + '''}
++
++'''
++    text = _replace(text, load, '')
++    text = _replace(text, signature, helper + signature)
++    loop = '        for (uint32_t g = 0; g < groups; ++g, ++sequence) {\n'
++    prologue = '''#ifdef __DAV_C310_VEC__
++        if constexpr (!halfProducer && groups != 0)
++            PrefetchWeight(packed, params, (f.expert * columns + col) * groups, sequence);
++#endif
++'''
++    text = _replace(text, loop, prologue + loop)
++    current = '''            else
++                Produce(packed, params, (f.expert * columns + col) * groups + g, sequence);
++'''
++    text = _replace(text, current, '''            else {
++                if (g + 1 < groups)
++                    PrefetchWeight(packed, params, (f.expert * columns + col) * groups + g + 1, sequence + 1);
++                Produce(packed, params, (f.expert * columns + col) * groups + g, sequence);
++            }
++''')
++    return text
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,9 +15,13 @@
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2):
++             dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_prefetch=False):
+     import deep_ep
+ 
++    if type(fragment_prefetch) is not bool or (fragment_prefetch and
++            (not (urma and fused and fragment_overlap) or any((trace,fragment_trace,dispatch_overlap,dispatch_trace))
++             or combine_mode != 'baseline' or projection_mode != 'baseline')):
++        raise ValueError('Fragment weight prefetch requires plain fused URMA fragment without tracing')
+     if type(combine_prefetch) is not int or combine_prefetch not in (2,4) or (combine_prefetch == 4 and
+             (combine_mode != 'simd4' or not (urma and fused) or fragment_overlap or trace)):
+         raise ValueError('Four-row Combine prefetch requires plain fused URMA SIMD4 without tracing')
+@@ -98,6 +102,11 @@
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer)}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_QUANTUM={dispatch_half_quantum}')
+     generated = {}
++    if fragment_prefetch:
++        from .int4_fragment_prefetch_source import fragment_prefetch_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_prefetch_source.py'))
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_PREFETCH=1')
++        generated['liquid_fragment.hpp'] = fragment_prefetch_variant(header.with_name('liquid_fragment.hpp').read_text(),True)
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -190,7 +199,7 @@
+         generated = static_sources({item.name:generated.get(item.name,item.read_text()) for item in source_headers},static_shape)
+     version = subprocess.check_output([compiler, "--version"])
+     identity = (os.path.realpath(compiler), flags, os.getenv("ASCEND_HOME_PATH"))
+-    if static_shape is not None:
++    if static_shape is not None or fragment_prefetch:
+         identity += (static_shape,hashlib.sha256(repr(sorted(generated.items())).encode()).hexdigest())
+     key = hashlib.sha256(b"".join(path.read_bytes() for path in inputs) + version + repr(identity).encode()).hexdigest()
+     cache = Path(os.getenv("DEEPEP_MEGAMOE_INT4_CACHE", "~/.cache/deep_ep/int4")).expanduser().resolve()
+@@ -269,12 +278,13 @@
+         self.gmm_activation_prefetch = False
+         self.projection_mode = os.getenv('DEEPEP_MEGAMOE_PROJECTION_MODE', 'baseline') if fused else 'baseline'
+         self.fragment_overlap = urma and fused and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0') == '1'
++        self.fragment_prefetch = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_PREFETCH','0') == '1'
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+         self.dispatch_half_quantum = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM','1')) if self.dispatch_half_producer else 1
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+-                            fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
++                            fragment_overlap=self.fragment_overlap,fragment_prefetch=self.fragment_prefetch,dispatch_overlap=self.dispatch_overlap,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -283,7 +293,7 @@
+         import copy
+         kernels = copy.copy(self)
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+-                               static_shape=shape,dispatch_overlap=self.dispatch_overlap,
++                               fragment_prefetch=self.fragment_prefetch,static_shape=shape,dispatch_overlap=self.dispatch_overlap,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -29,6 +29,7 @@
+     parser.add_argument('--trace',action='store_true',help='Independent instrumented fragment diagnostic only')
+     parser.add_argument('--static-shape',action='store_true',help='Compile both arms for each complete case/BS shape')
+     parser.add_argument('--profile',action='store_true',help='Collect an independent NPU task timeline for every arm')
++    parser.add_argument('--fragment-prefetch',action='store_true',help='Candidate issues next-K packed weight and metadata DMA before current K256 decode')
+     parser.add_argument('--dispatch-overlap',action='store_true',help='Candidate streams dispatch/gather inside fragment MIX')
+     parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--dispatch-half-producer',action='store_true',help='Two AIV K128 producers with cooperative readiness checks')
+@@ -56,6 +57,8 @@
+         parser.error('Combine candidate requires serial scheduling without scalar tracing')
+     if args.combine_prefetch == 4 and args.combine_mode != 'simd4':
+         parser.error('Four-row prefetch requires SIMD4 Combine')
++    if args.fragment_prefetch and (args.dispatch_overlap or args.trace or args.combine_mode != 'baseline'):
++        parser.error('Fragment weight prefetch requires plain fragment without scalar tracing')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -88,6 +91,7 @@
+             smooth1=m1.npu(),smooth2=m2.npu())
+         del w1,w2
+         os.environ['DEEPEP_MEGAMOE_FRAGMENT_OVERLAP'] = '0'
++        os.environ['DEEPEP_MEGAMOE_FRAGMENT_PREFETCH'] = '0'
+         os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+         os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+         buf = SymmBuffer(dist.group.WORLD,16*local,512,8,h,i,mma_type='int8xint4',
+@@ -97,10 +101,12 @@
+         candidate = copy.copy(baseline)
+         if args.arms != 'baseline':
+             candidate.lib = _compile(True,fused=True,fragment_overlap=args.combine_mode == 'baseline',dispatch_overlap=args.dispatch_overlap,
++                                     fragment_prefetch=args.fragment_prefetch,
+                                      dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+                                      dispatch_half_quantum=args.dispatch_half_quantum,
+                                      combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+             candidate.fragment_overlap = args.combine_mode == 'baseline'
++            candidate.fragment_prefetch = args.fragment_prefetch
+             candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+             candidate.dispatch_overlap = args.dispatch_overlap
+             candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -124,6 +130,7 @@
+                 l2_addresses=[t.data_ptr() for t in (l2.source,l2.destination,l2.cmo)],calibration=calibration,
+                 standard_sha256=hashlib.sha256((Path(__file__).parents[1]/'docs/acceptance-standard-snapshot.md').read_bytes()).hexdigest(),
+                 baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
++                fragment_prefetch=args.fragment_prefetch,
+                 dispatch_overlap=args.dispatch_overlap,
+                 dispatch_gather_rows=args.dispatch_gather_rows,
+                 dispatch_half_producer=args.dispatch_half_producer,
+@@ -242,6 +249,7 @@
+                                 write(args.output/f'{bs}-{load}-trace-summary.json',all_overlap)
+                         samples = [[record['ranks'][peer]['release_to_completion_us'] for record in records] for peer in range(16)]
+                         report = dict(bs=bs,load=load,arm=arm,candidate=on,fragment=on and args.combine_mode == 'baseline',profile=profile,
++                            fragment_prefetch=on and args.fragment_prefetch,
+                             combine_mode=args.combine_mode if on else 'baseline',
+                             combine_prefetch=args.combine_prefetch if on else 2,
+                             dispatch_overlap=on and args.dispatch_overlap,
+--- a/experiments/megamoe/tests/w4a8/test_fragment_prefetch.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_prefetch.py
+@@ -0,0 +1,255 @@
++"""Execute the actual K256 producer against asynchronous DMA ownership checks."""
++import ast
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import re
++import subprocess
++
++import pytest
++
++support_spec = importlib.util.spec_from_file_location('r13_support', Path(__file__).with_name('test_combine_prefetch.py'))
++support = importlib.util.module_from_spec(support_spec)
++support_spec.loader.exec_module(support)
++native, load, body = support.native, support.load, support.body
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADER = ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp'
++
++
++def selected(enabled=True):
++    assert (PY/'int4_fragment_prefetch_source.py').is_file(), 'Fragment weight prefetch generator is missing'
++    return load('int4_fragment_prefetch_source').fragment_prefetch_variant(HEADER.read_text(), enabled)
++
++
++@pytest.mark.parametrize('h,i', [(256,256),(1280,1536),(3840,1280),(4096,1536)])
++def test_actual_producer_and_matmul_preserve_async_banks_and_task_coverage(tmp_path,h,i):
++    text = selected()
++    structs = text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    helper = body(text,'__aicore__ inline void PrefetchWeight(')
++    producer = body(text,'__aicore__ inline void Produce(')
++    matmul = body(text,'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    matmul = matmul.replace('const uint32_t col = task % columns;',
++        'const uint32_t col = task % columns; current={phase,f.expert,f.row,f.rows,col,base+task,0,0}; currentGroups=groups;')
++    mix = body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    start = mix.index('    Cursor first, second;')
++    schedule = mix[start:mix.index('\n#ifdef __DAV_C310_CUBE__',start)]
++    constants = '\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize) = \d+;',text))
++    cpp = r'''
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++#define __ubuf__
++#define __cbuf__
++#define __DAV_C310_VEC__
++#define PIPE_MTE3 3
++namespace gmm{constexpr uint32_t tileBytes=65536,metaBytes=512,stages=3,emptyFlag=4;}
++constexpr uint32_t fullInputBytes=gmm::tileBytes/2+gmm::metaBytes;
++uint32_t block=0,currentGroups=0;uint32_t get_block_idx(){return block;}
++void ensure(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
++struct Task{uint32_t phase,expert,row,rows,col,global,group,sequence;
++bool operator==(const Task& b)const{return phase==b.phase&&expert==b.expert&&row==b.row&&rows==b.rows&&
++col==b.col&&global==b.global&&group==b.group&&sequence==b.sequence;}};
++Task current;std::vector<Task> actual;
++struct Input{bool reserved=false,ready=false;uint32_t phase=999,tile=999,meta=999,copies=0;};
++struct Output{bool pending=false,expanded=false,retired=true;Task value{};};
++struct Copy{uint32_t bank,phase,tile;bool metadata;};
++std::array<Input,2> inputs;std::array<Output,2> outputs;std::vector<Copy> dma;
++std::array<bool,3> empty{{true,true,true}};uint32_t expandedSequence=0,waitingSlot=999,maxPending=0,lookaheads=0;
++uint64_t gmPacked[2]={0x100000000ULL,0x200000000ULL},gmMeta[2]={0x300000000ULL,0x400000000ULL};
++namespace AscendC{
++enum class HardEvent{V_MTE2,MTE2_V,MTE3_V,V_MTE3};
++std::array<std::array<bool,2>,4> flags;
++template<class T>T ReadGmBypassDCache(T* p){return *p;}
++template<HardEvent E>void SetFlag(uint32_t bank){
++ensure(bank<2&&!flags[uint32_t(E)][bank],"event overwritten before wait");
++if constexpr(E==HardEvent::MTE2_V)ensure(inputs[bank].copies==2,"weight metadata or packed DMA missing");
++if constexpr(E==HardEvent::V_MTE2){ensure(inputs[bank].ready,"input released before expand");inputs[bank]=Input{};}
++flags[uint32_t(E)][bank]=true;
++}
++template<HardEvent E>void WaitFlag(uint32_t bank){
++ensure(bank<2&&flags[uint32_t(E)][bank],"wait without event arrival");flags[uint32_t(E)][bank]=false;
++if constexpr(E==HardEvent::V_MTE2){ensure(!inputs[bank].reserved,"input bank reused before retirement");inputs[bank].reserved=true;}
++if constexpr(E==HardEvent::MTE2_V){
++ensure(inputs[bank].reserved&&inputs[bank].copies==2,"DMA completion without bank ownership");
++for(auto it=dma.begin();it!=dma.end();){if(it->bank!=bank){++it;continue;}
++if(it->metadata){inputs[bank].meta=it->tile;ensure(inputs[bank].phase==it->phase,"metadata phase mismatch");}
++else{inputs[bank].tile=it->tile;inputs[bank].phase=it->phase;}it=dma.erase(it);}
++inputs[bank].ready=true;}
++if constexpr(E==HardEvent::MTE3_V){outputs[bank].pending=false;outputs[bank].retired=true;}
++}
++}
++void copy_gm_to_ubuf_align_v2(uint8_t* destination,uint8_t* source,int,int,uint32_t bytes,int,int,bool,int,int,int){
++uint64_t target=reinterpret_cast<uintptr_t>(destination),address=reinterpret_cast<uintptr_t>(source);
++uint32_t bank=target/fullInputBytes;bool metadata=target%fullInputBytes!=0;
++ensure(bank<2&&inputs[bank].reserved&&!inputs[bank].ready,"copy targets an unowned or completed bank");
++ensure(target%fullInputBytes==(metadata?gmm::tileBytes/2:0),"wrong UB packed/metadata offset");
++ensure(bytes==(metadata?gmm::metaBytes:gmm::tileBytes/2),"wrong DMA size");
++uint32_t phase=address>=(metadata?gmMeta[1]:gmPacked[1]);uint64_t base=metadata?gmMeta[phase]:gmPacked[phase];
++ensure(address>=base&&(address-base)%bytes==0,"wrong GM tile address");
++dma.push_back({bank,phase,uint32_t((address-base)/bytes),metadata});++inputs[bank].copies;
++uint32_t pending=0;for(auto& input:inputs)pending+=input.copies>0&&!input.ready;
++maxPending=std::max(maxPending,pending);ensure(pending<=2,"more than two pending DMA banks");
++}
++void ExpandK256(uint8_t* input,uint8_t* output){
++uint32_t bank=reinterpret_cast<uintptr_t>(input)/fullInputBytes;
++uint64_t address=reinterpret_cast<uintptr_t>(output);
++ensure(bank==expandedSequence%2&&address==2*fullInputBytes+uint64_t(bank)*gmm::tileBytes,"wrong input/output bank");
++ensure(inputs[bank].ready&&inputs[bank].tile==inputs[bank].meta,"read before DMA or metadata tile mismatch");
++uint32_t columns=current.phase==0?2*I_VALUE/256:H_VALUE/256;
++uint32_t group=inputs[bank].tile%currentGroups;
++ensure(inputs[bank].phase==current.phase&&inputs[bank].tile==(current.expert*columns+current.col)*currentGroups+group,
++"wrong expert/column/phase tile");
++ensure(!outputs[bank].pending&&outputs[bank].retired,"output overwritten before MTE3 retirement");
++if(group+1<currentGroups){auto& next=inputs[bank^1];
++ensure(next.reserved&&!next.ready&&next.copies==2,"next K packed/metadata DMA not issued before Expand");
++ensure(std::any_of(dma.begin(),dma.end(),[&](const Copy& c){return c.bank==(bank^1)&&!c.metadata&&
++c.phase==current.phase&&c.tile==inputs[bank].tile+1;}),"next K tile lookahead differs");++lookaheads;}
++auto task=current;task.group=group;task.sequence=expandedSequence++;
++outputs[bank].value=task;outputs[bank].expanded=true;outputs[bank].retired=false;
++}
++void asc_sync_intra_wait(int pipe,uint32_t id){
++ensure(pipe==PIPE_MTE3&&id>=gmm::emptyFlag&&id<gmm::emptyFlag+3,"wrong L1 empty event");
++waitingSlot=id-gmm::emptyFlag;ensure(empty[waitingSlot],"L1 reused before consumer retirement");empty[waitingSlot]=false;}
++void copy_ubuf_to_cbuf(uint8_t* destination,uint8_t* source,int,int,uint32_t blocks,int,int){
++uint32_t slot=reinterpret_cast<uintptr_t>(destination)/gmm::tileBytes;
++uint32_t bank=(reinterpret_cast<uintptr_t>(source)-2*fullInputBytes)/gmm::tileBytes;
++ensure(slot==waitingSlot&&slot==outputs[bank].value.sequence%3&&blocks==gmm::tileBytes/32,"wrong L1 slot/size");
++ensure(outputs[bank].expanded&&!outputs[bank].pending,"MTE3 lacks expanded output");
++outputs[bank].pending=true;outputs[bank].expanded=false;
++}
++void asc_sync_intra_arrive(int pipe,uint32_t slot){
++ensure(pipe==PIPE_MTE3&&slot==waitingSlot&&!empty[slot],"wrong L1 ready event");
++auto bank=(expandedSequence-1)%2;ensure(outputs[bank].pending,"ready published before output transfer");
++actual.push_back(outputs[bank].value);empty[slot]=true;waitingSlot=999;
++}
++namespace gmm{void Produce(uint8_t*,uint8_t*,uint32_t,uint32_t){throw std::runtime_error("half producer selected");}}
++CONSTANTS
++STRUCTS
++HELPER
++PRODUCER
++MATMUL
++struct ProjectorStub{template<uint32_t phase,uint32_t N,uint32_t W,class... Args>void Run(Args...) {}};
++template<uint32_t H,uint32_t I>void run(int64_t* ends,uint32_t experts){
++int8_t *x=nullptr,*act=nullptr;uint8_t *w1=reinterpret_cast<uint8_t*>(gmPacked[0]),*p1=reinterpret_cast<uint8_t*>(gmMeta[0]);
++uint8_t *w2=reinterpret_cast<uint8_t*>(gmPacked[1]),*p2=reinterpret_cast<uint8_t*>(gmMeta[1]);
++int32_t *d1=nullptr,*d2=nullptr;uint32_t *flags=nullptr;uint32_t capacity=9999;
++float *s1=nullptr,*s2=nullptr,*xs=nullptr,*actScale=nullptr,*outputScale=nullptr;
++int8_t* output=nullptr;int32_t* destinations=nullptr;ProjectorStub projection;const bool projector=false;
++SCHEDULE
++}
++void reset(){actual.clear();dma.clear();inputs={};outputs={};empty={true,true,true};expandedSequence=0;waitingSlot=999;
++AscendC::flags={};for(uint32_t bank=0;bank<2;++bank){
++AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);}}
++int main(){ensure(batchSize==4,"candidate changed batch");
++for(auto counts:std::vector<std::vector<uint32_t>>{{},{0,0,0},{1,0,8,128,256,257},{3584,0,1,90,511},
++{57344},{1},{57344},{1}}){std::vector<int64_t> ends;uint32_t sum=0;for(auto n:counts){sum+=n;ends.push_back(sum);}
++for(block=0;block<28;++block){reset();run<H_VALUE,I_VALUE>(ends.data(),ends.size());
++ensure(dma.empty(),"invocation left pending input DMA");for(uint32_t bank=0;bank<2;++bank){
++ensure(!inputs[bank].reserved&&!inputs[bank].ready,"invocation leaked input bank");
++AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);}
++std::vector<Task> fragments,expected;uint32_t row=0,sequence=0,bases[2]={0,0};
++for(uint32_t expert=0;expert<counts.size();++expert){uint32_t left=counts[expert];while(left){auto rows=std::min(left,256U);
++fragments.push_back({0,expert,row,rows,0,0,0,0});row+=rows;left-=rows;}}
++auto add=[&](uint32_t phase,uint32_t begin,uint32_t end){uint32_t columns=phase==0?2*I_VALUE/256:H_VALUE/256;
++uint32_t groups=phase==0?H_VALUE/256:I_VALUE/256;
++for(uint32_t index=begin;index<end;++index)for(uint32_t col=0;col<columns;++col){
++uint32_t global=bases[phase]+(index-begin)*columns+col;if(global%28!=block)continue;
++for(uint32_t g=0;g<groups;++g){auto task=fragments[index];task.phase=phase;task.col=col;task.global=global;
++task.group=g;task.sequence=sequence++;expected.push_back(task);}}
++bases[phase]+=(end-begin)*columns;};
++for(uint32_t begin=0;begin<fragments.size();begin+=4){add(0,begin,std::min(begin+4U,uint32_t(fragments.size())));
++if(begin)add(1,begin-4,begin);}
++if(!fragments.empty())add(1,(fragments.size()-1)/4*4,fragments.size());
++ensure(actual==expected,"fragment/phase/column/group skipped or sequence differs");
++}}
++if(H_VALUE/256>1||I_VALUE/256>1)ensure(maxPending==2&&lookaheads>0,"test never observed two-bank asynchronous lookahead");
++std::cout<<"R13_CPP_DMA_PASS actual producer / metadata / two banks / L1 slots / 28 cores / 1-448-1\n";
++}
++'''
++    # Initial arrivals do not release an active bank; the shim checks releases thereafter.
++    cpp = cpp.replace('ensure(inputs[bank].ready,"input released before expand");inputs[bank]=Input{};',
++        'ensure(inputs[bank].ready||(!inputs[bank].reserved&&inputs[bank].copies==0),"input released before expand");inputs[bank]=Input{};')
++    for key,value in dict(CONSTANTS=constants,STRUCTS=structs,HELPER=helper,PRODUCER=producer,MATMUL=matmul,
++                          SCHEDULE=schedule,H_VALUE=str(h),I_VALUE=str(i)).items():
++        cpp = cpp.replace(key,value)
++    source = tmp_path/'fragment-prefetch.cpp';source.write_text(cpp)
++    executable = source.with_suffix('')
++    subprocess.run(['c++','-std=c++17','-O2',str(source),'-o',str(executable)],check=True)
++    subprocess.run([str(executable)],check=True)
++
++
++def test_disabled_and_unknown_sources_fail_closed():
++    assert selected(False)==HEADER.read_text()
++    module = load('int4_fragment_prefetch_source')
++    for value in (None,0,1,'1'):
++        with pytest.raises(ValueError):module.fragment_prefetch_variant(HEADER.read_text(),value)
++    for anchor in ('constexpr uint32_t batchSize = 4;','for (uint32_t g = 0; g < groups; ++g, ++sequence) {',
++                   'copy_gm_to_ubuf_align_v2(input, packed +',
++                   'Produce(packed, params, (f.expert * columns + col) * groups + g, sequence);'):
++        with pytest.raises(ValueError):module.fragment_prefetch_variant(HEADER.read_text().replace(anchor,anchor+' /* drift */'),True)
++    with pytest.raises(ValueError):module.fragment_prefetch_variant(selected(),True)
++
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_native_full_shape_preserves_prefetch_and_cache_identity(native,shape):
++    module,_ = native
++    assert 'fragment_prefetch' in inspect.signature(module._compile).parameters, 'Native fragment prefetch selector is missing'
++    library = module._compile(True,fused=True,fragment_overlap=True,fragment_prefetch=True,static_shape=shape)
++    generated = Path(library._name).with_suffix('.sources')
++    assert '__aicore__ inline void PrefetchWeight(' in (generated/'liquid_fragment.hpp').read_text()
++    manifest = json.loads((generated/'manifest.json').read_text())
++    assert '-DDEEPEP_LIQUID_FRAGMENT_PREFETCH=1' in manifest['flags'] and manifest['shape']==list(shape)
++    original = module._compile(True,fused=True,fragment_overlap=True,static_shape=shape)
++    assert original._name != library._name
++    source = PY/'int4_fragment_prefetch_source.py'
++    original_text = source.read_text()
++    try:
++        source.write_text(original_text+'\n# test cache generator identity\n')
++        changed = module._compile(True,fused=True,fragment_overlap=True,fragment_prefetch=True,static_shape=shape)
++        assert changed._name != library._name
++    finally:source.write_text(original_text)
++
++
++def test_runtime_full_shape_and_nonfragment_environment(native,monkeypatch):
++    module,_ = native
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','1')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_PREFETCH','1')
++    kernels = module.LiquidKernels(True,fused=True)
++    assert getattr(kernels,'fragment_prefetch',None) is True, 'Runtime lost fragment weight prefetch'
++    fixed = kernels.with_static_shape((4096,1536,40,448))
++    assert fixed.fragment_prefetch is True
++    assert 'PrefetchWeight(' in (Path(fixed.lib._name).with_suffix('.sources')/'liquid_fragment.hpp').read_text()
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0')
++    serial = module.LiquidKernels(True,fused=True)
++    assert serial.fragment_prefetch is False
++
++
++def test_native_rejects_other_schedules_before_sdk(native):
++    module,_ = native
++    assert 'fragment_prefetch' in inspect.signature(module._compile).parameters, 'Native fragment prefetch selector is missing'
++    for options in (dict(fragment_prefetch=True),dict(fragment_overlap=True,fragment_prefetch=1),
++                    dict(fragment_overlap=True,fragment_prefetch=True,dispatch_overlap=True),
++                    dict(fragment_overlap=True,fragment_prefetch=True,fragment_trace=True),
++                    dict(fragment_overlap=True,fragment_prefetch=True,trace=True),
++                    dict(fragment_overlap=True,fragment_prefetch=True,combine_mode='simd4')):
++        with pytest.raises(ValueError):module._compile(True,fused=True,**options)
++
++
++def test_benchmark_selects_candidate_attribute_and_reports_active_arm():
++    text = (ROOT/'scripts/bench_fragment_acceptance.py').read_text()
++    assert "'--fragment-prefetch'" in text, 'Cold benchmark lacks fragment weight prefetch selector'
++    assert 'fragment_prefetch=args.fragment_prefetch' in text
++    assert 'candidate.fragment_prefetch = args.fragment_prefetch' in text
++    assert 'fragment_prefetch=on and args.fragment_prefetch' in text
++    tree = ast.parse(text)
++    main = next(item for item in tree.body if isinstance(item,ast.FunctionDef) and item.name=='main')
++    before_torch = ast.Module(body=main.body[:next(index for index,item in enumerate(main.body)
++        if isinstance(item,ast.Import) and item.names[0].name=='torch')],type_ignores=[])
++    assert 'args.fragment_prefetch' in ast.unparse(before_torch), 'Invalid benchmark options reach hardware imports'

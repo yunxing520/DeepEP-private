@@ -1,0 +1,21 @@
+# R10：独立通信/激活 AIV，恢复计算侧双 K128 producer
+
+R3/R4的单AIV全K256与R5～R8的AIV1合作调度均比同场串行基线退化。R8快速点16/16退化，BS448约48%～63%；R9正在独立测试入口初始化。下一轮继续最高优先级阶段并行，改变角色分配，避免每个计算核的第二producer同时承担sender/gather/SwiGLU/return。
+
+从R6-current隔离源创建R10，不混入R7～R9候选。新增独立服务kernel入口，默认关闭。28物理核中先用20个AIC和对应40个AIV作为计算组，两个AIV持续展开K128并依照原gmm::PeerFlag/L1 empty事件合作；余下8物理核的两个AIV组成16个服务worker，分别完成15个peer的SHMEM/URMA dispatch、gather、逐fragment SwiGLU和return。服务组不占计算producer的UB。所有角色只在调用入口做原单次SyncAll。
+
+依赖保持：计算Cube对本fragment的16个服务InputFlag/ActFlag等待；FIX_S完成后发布TileFlag。服务按16-worker分配gather stripe和投影行，所有worker<min(rows,16)都发布Input/Act，包括无gather stripe者。每次调用28个WorkerFlag仍初始化；只等待16个服务完成标志后15个sender owner Quiet/epoch2。地址capacity*88布局保留，不复用未完成调用的planes。
+
+Matmul任务在20个计算核上按全局phase base循环分配，两phase的AIC及两个producer必须同序列。service worker=(block-20)*2+subblock，compute worker=block。新服务逻辑单独header，既有dispatch kernel、trace生成锚点与默认行为保持。首轮只支持固定20/16几何，参数布尔opt-in；动态/完整shape编译、环境与benchmark报告都传播，无scalar trace。
+
+测试先行：提取真实C++任务/role/flag循环，逐任务核对phase/expert/fragment/column/K-group、三个L1槽sequence、双producer消费一致；16服务worker覆盖每行恰一次、15peer恰一个owner；读写flags均单写并覆盖empty、全128行单expert、跨1→448→1与变路由。角色映射和consumer阈值红测通过后实现；四完整shape编译，两个case Golden与变路由ACLGraph通过后才能严格冷缓存ABBA/BAAB、两load、BS1/448、8replay丢前三，保留rank-max真实span和全量profiler。
+
+源头依据沿用R2论文记录与r3-knowledge-map.json中cannbot/CostModel关于减少pipeline竞争、显式真实依赖、跨tile分工的条目；它们不是Ascend950PR校准性能预测。20/28计算核减少可能导致算力退化，必须实测，不能由更大阶段交集推断收益。后续仅当本轮Golden/实测支持，再探索24/8或其他角色几何。
+
+实现接入选择：新增`int4_service_source.py`生成独立编译变体，改写现有fragment/dispatch两header的角色与循环，但保留`LiquidDispatchMix`签名和C ABI，沿用已验证完整StaticKernel生成器。默认源文件和trace锚点不受影响。native新增`dispatch_service`布尔，要求streaming/gather8、无half/metadata/trace选择；服务内部编译HALF_PRODUCER=1并在report明确20个计算核和16个服务worker。generator和两个输入header都入JIT哈希。
+
+生成变体在fragment命名空间新增`computeCores=20, serviceWorkers=16, ServiceWorker()`，其中ServiceWorker=(block-20)*2+subblock。只改MatmulBatch的任务mod/stride为computeCores和Input/Act等待阈值为serviceWorkers，不改flags plane的cores28。Projector的worker/行stride改为ServiceWorker/16。Sender和Cooperative内部worker/owner映射改为ServiceWorker，Metadata/Reset入口的block index保持原样。
+
+MIX入口所有block仍参与原SyncAll；cooperative改为block>=20（两个subblock均服务），初始化full flag planes由ServiceWorker起步、步长16。SyncAll后cube block>=20立即return。service组删去HalfWeightProducer.Init/WeightStep/Drain，仅推进sender/gather/project两phase；完成WorkerFlag以ServiceWorker索引，只等16个服务完成后原15owner Quiet/epoch2。compute组两个AIV都走原MatmulBatch的gmm::Produce，cube保持两个PeerFlag初始化；AIV末尾drain沿用已验证LiquidGmm的本地empty+slot。源码确认PeerFlag的bit4仅在Cube侧选择目标AIV，gmm::Produce及原双producer结束均在AIV侧等待本地未编码ID；撤销初稿对AIV drain编码PeerFlag的假设。保留原V/MTE双bank和每核三L1槽。Cube对输入等待期间双producer可以等待L1 empty，但独立服务AIV仍可发送和gather。
+
+每轮候选代码、红绿/编译/Golden/完整原始rank-replay和profiler、汇总与验收结论进入正式perf-records目录并同次Git提交/推送/bundle。范式快照SHA04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67；在线revision、客户StaticKernel特定API包、BS1 P99整数离散和78点看板仍待验收。

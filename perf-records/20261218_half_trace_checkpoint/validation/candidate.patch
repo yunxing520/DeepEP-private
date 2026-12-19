@@ -1,0 +1,292 @@
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -33,13 +33,13 @@
+     if type(dispatch_trace) is not bool or (dispatch_trace and (not dispatch_overlap or static_shape is not None)):
+         raise ValueError('Dispatch tracing requires a separate dynamic streaming diagnostic')
+     if type(dispatch_half_producer) is not bool or (dispatch_half_producer and
+-            (not dispatch_overlap or dispatch_trace or fragment_trace)):
+-        raise ValueError('Half producer requires streaming dispatch without scalar tracing')
++            (not dispatch_overlap or fragment_trace)):
++        raise ValueError('Half producer requires streaming dispatch without fragment tracing')
+     if type(dispatch_half_quantum) is not int or dispatch_half_quantum not in (1,4,16) or \
+             (dispatch_half_quantum != 1 and not dispatch_half_producer):
+         raise ValueError('Half quantum requires 1, 4 or 16 and a half producer for nondefault values')
+     if type(dispatch_gather_rows) is not int or dispatch_gather_rows not in (1,8) or \
+-            (dispatch_gather_rows != 1 and (not dispatch_overlap or dispatch_trace)):
++            (dispatch_gather_rows != 1 and (not dispatch_overlap or (dispatch_trace and not dispatch_half_producer))):
+         raise ValueError('Gather rows requires 1 or 8 and streaming dispatch without scalar tracing')
+     if fragment_overlap and (trace or gmm_prefetch or gmm_activation_prefetch or decode_unroll or gmm_stages != 3):
+         raise ValueError('Fragment overlap uses its own producer and tracing path')
+@@ -107,7 +107,8 @@
+         inputs.extend((Path(__file__).with_name('int4_dispatch_trace_source.py'),
+                        Path(__file__).with_name('int4_fragment_source.py'),header.with_name('liquid_fragment_timer.hpp')))
+         generated.update(instrument_dispatch({name:header.with_name(name).read_text()
+-            for name in ('liquid_fragment.hpp','liquid_dispatch_fragment.hpp')}))
++            for name in ('liquid_fragment.hpp','liquid_dispatch_fragment.hpp','liquid_gmm.hpp')},
++            half_producer=dispatch_half_producer))
+         source_headers.extend(header.with_name(name) for name in ('liquid_dispatch_compute_trace.hpp','liquid_dispatch_trace.hpp'))
+         flags.append('-DDEEPEP_LIQUID_DISPATCH_TRACE=1')
+     if projection_mode != 'baseline':
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace.py
+@@ -31,8 +31,10 @@
+     return dict(per_rank=result,cycle_hz=1_000_000_000,cross_rank_clock_aligned=False,semantics=SEMANTICS)
+ 
+ 
+-def decode_lane(data,rank,lane):
++def decode_lane(data,rank,lane,*,half_producer=False):
+     from .int4_fragment_trace import CAPACITY,LANES,LANE_WORDS
++    if type(half_producer) is not bool:
++        raise ValueError('Half trace selector must be boolean')
+     if len(data)!=LANE_WORDS or not 0<=lane<LANES or data[0]!=1 or not 0<=data[1]<=CAPACITY:
+         raise ValueError('Incomplete or overflowing dispatch trace lane')
+     records = []
+@@ -42,7 +44,8 @@
+         if min(start,end,event,tag)<0 or end<start or event>=len(EVENTS):
+             raise ValueError('Invalid dispatch trace interval')
+         if ((event in (1,2,8,9) and role!=0) or
+-            (event in (3,4,10,11) and role!=1) or
++            (event in (3,4) and role!=1) or
++            (event in (10,11) and role not in ((1,2) if half_producer else (1,))) or
+             (event in (5,6,7,12,13) and role!=2)):
+             raise ValueError('Dispatch trace event has incorrect lane role')
+         phase=tag>>56
+@@ -64,8 +67,13 @@
+         if buf.schedule!='static' or buf.mma_type!='int8xint4' or buf._plan is None or buf._stream_is_capturing():
+             raise ValueError('Prepare a static integer plan before creating dispatch trace')
+         result=cls()
++        result.half_producer=bool(getattr(buf._plan.kernels,'dispatch_half_producer',False))
++        result.half_quantum=getattr(buf._plan.kernels,'dispatch_half_quantum',1) if result.half_producer else 1
++        gather_rows=getattr(buf._plan.kernels,'dispatch_gather_rows',1) if result.half_producer else 1
+         result.data=torch.full((LANES,LANE_WORDS),-1,dtype=torch.int64,device=buf._device)
+-        result.lib=_compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,dispatch_trace=True)
++        result.lib=_compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,dispatch_trace=True,
++                            dispatch_half_producer=result.half_producer,dispatch_half_quantum=result.half_quantum,
++                            dispatch_gather_rows=gather_rows)
+         result.kernels=copy.copy(buf._plan.kernels)
+         result.kernels.fragment_overlap=result.kernels.dispatch_overlap=True
+         class Proxy:
+@@ -81,4 +89,5 @@
+     def reset(self): self.data.fill_(-1)
+ 
+     def read(self,rank):
+-        return [record for lane,data in enumerate(self.data.cpu().tolist()) for record in decode_lane(data,rank,lane)]
++        return [record for lane,data in enumerate(self.data.cpu().tolist())
++                for record in decode_lane(data,rank,lane,half_producer=self.half_producer)]
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
+@@ -1,9 +1,12 @@
+ """Isolated streaming diagnostic, preserving production synchronization."""
+ import importlib.util
+ from pathlib import Path
++import re
+ 
+ 
+-def instrument(headers):
++def instrument(headers, *, half_producer=False):
++    if type(half_producer) is not bool:
++        raise ValueError('Half trace selector must be boolean')
+     spec = importlib.util.spec_from_file_location('fragment_instrument',Path(__file__).with_name('int4_fragment_source.py'))
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+@@ -22,22 +25,61 @@
+         '    asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);')
+     compute = replace(compute,'Produce(packed, params, (f.expert * columns + col) * groups + g, sequence);',
+         'Produce(packed, params, (f.expert * columns + col) * groups + g, sequence, phase, timer, tag);')
++    if half_producer:
++        gmm = headers['liquid_gmm.hpp']
++        begin = gmm.index('__aicore__ inline void Produce(')
++        end = gmm.index('\n}\n#endif',begin) + 2
++        helper = gmm[begin:end]
++        helper = replace(helper, 'void Produce(', 'void ProduceHalf(')
++        helper = replace(helper, 'uint32_t weightTile, uint32_t sequence)',
++            'uint32_t weightTile, uint32_t sequence, uint32_t phase, Timer& timer, uint64_t tag)')
++        for symbol in ('inputBytes','halfBytes','tileBytes','packedBytes','metaBytes','stages','emptyFlag','ExpandK128','PeerFlag'):
++            helper = re.sub(r'\b'+symbol+r'\b', 'gmm::'+symbol, helper)
++        helper = replace(helper, '    gmm::ExpandK128(input, output);',
++            '    const auto expandStart = timer.cycle();\n    gmm::ExpandK128(input, output);')
++        helper = replace(helper, '    asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);',
++            '    timer.record(10 + phase, expandStart, timer.cycle(), tag);\n'
++            '    asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);')
++        compute = replace(compute, 'constexpr uint32_t batchSize = 4;',
++            '#ifdef __DAV_C310_VEC__\n'+helper+'\n#endif\nconstexpr uint32_t batchSize = 4;')
++        compute = replace(compute, 'gmm::Produce(\n'
++            '                    packed, params, (f.expert * columns + col) * groups + g, sequence);',
++            'ProduceHalf(\n'
++            '                    packed, params, (f.expert * columns + col) * groups + g, sequence, phase, timer, tag);')
+     dispatch = headers['liquid_dispatch_fragment.hpp']
+-    # This diagnostic is explicitly rejected for the half-producer selector.
+-    # Remove its unused helpers so generic trace signature anchors stay unique.
+-    start = dispatch.index('// This cursor is independent of the activation/return cursors.')
+-    stop = dispatch.index('template <uint32_t H, uint32_t L>\nstruct Sender', start)
+-    dispatch = dispatch[:start] + dispatch[stop:]
+-    start = dispatch.index('    HalfWeightProducer weights;')
+-    stop = dispatch.index('    TBuf<TPosition::VECCALC> gather;', start)
+-    dispatch = dispatch[:start] + dispatch[stop:]
+-    dispatch = replace(dispatch, '        if constexpr (halfProducer) weights.Init(projection.pipe);\n', '')
+-    start = dispatch.index('    __aicore__ inline bool WeightStep(')
+-    stop = dispatch.index('    __aicore__ inline bool InputReady(', start)
+-    dispatch = dispatch[:start] + dispatch[stop:]
+-    dispatch = replace(dispatch, '            if constexpr (halfProducer)\n'
+-        '                if (producing) producing = work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity);\n', '')
+-    dispatch = replace(dispatch, '        if constexpr (halfProducer) work.weights.Drain(work.projection.pipe);\n', '')
++    if half_producer:
++        dispatch = replace(dispatch, 'uint32_t tile, uint32_t sequence)',
++            'uint32_t tile, uint32_t sequence, uint32_t phase, Timer& timer, uint64_t tag)')
++        dispatch = replace(dispatch, '        gmm::ExpandK128(input, output);',
++            '        const auto expandStart = timer.cycle();\n        gmm::ExpandK128(input, output);')
++        dispatch = replace(dispatch, '        asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);\n        copy_ubuf_to_cbuf(l1, output,',
++            '        timer.record(10 + phase, expandStart, timer.cycle(), tag);\n'
++            '        asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);\n        copy_ubuf_to_cbuf(l1, output,')
++        begin = dispatch.index('    __aicore__ inline bool WeightStep(')
++        end = dispatch.index('    __aicore__ inline bool InputReady(',begin)
++        weight = dispatch[begin:end]
++        weight = replace(weight, '__gm__ uint32_t* flags, uint32_t capacity)',
++            '__gm__ uint32_t* flags, uint32_t capacity, Timer& timer)')
++        weight = replace(weight, 'tile, weightCursor.sequence);',
++            'tile, weightCursor.sequence, weightCursor.phase, timer, fragment_profile::Tag(weightCursor.phase, f.id, f.expert, column));')
++        dispatch = dispatch[:begin] + weight + dispatch[end:]
++        dispatch = replace(dispatch, 'work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity);',
++            'work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity, timer);')
++    else:
++        # The old full-K256 diagnostic still drops unused half helpers.
++        start = dispatch.index('// This cursor is independent of the activation/return cursors.')
++        stop = dispatch.index('template <uint32_t H, uint32_t L>\nstruct Sender', start)
++        dispatch = dispatch[:start] + dispatch[stop:]
++        start = dispatch.index('    HalfWeightProducer weights;')
++        stop = dispatch.index('    TBuf<TPosition::VECCALC> gather;', start)
++        dispatch = dispatch[:start] + dispatch[stop:]
++        dispatch = replace(dispatch, '        if constexpr (halfProducer) weights.Init(projection.pipe);\n', '')
++        start = dispatch.index('    __aicore__ inline bool WeightStep(')
++        stop = dispatch.index('    __aicore__ inline bool InputReady(', start)
++        dispatch = dispatch[:start] + dispatch[stop:]
++        dispatch = replace(dispatch, '            if constexpr (halfProducer)\n'
++            '                if (producing) producing = work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity);\n', '')
++        dispatch = replace(dispatch, '        if constexpr (halfProducer) work.weights.Drain(work.projection.pipe);\n', '')
+     dispatch = dispatch.replace('dispatch_fragment','dispatch_fragment_trace')
+     dispatch = replace(dispatch,'using namespace fragment;',
+         'using namespace dispatch_compute_trace;\nusing fragment_profile::Timer;')
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -44,9 +44,9 @@
+         parser.error('Profiler is a separate diagnostic without fragment timers')
+     if args.static_shape and args.trace:
+         parser.error('Fragment scalar tracing and full fixed-shape generation are separate variants')
+-    if args.dispatch_gather_rows != 1 and (not args.dispatch_overlap or args.trace):
++    if args.dispatch_gather_rows != 1 and (not args.dispatch_overlap or (args.trace and not args.dispatch_half_producer)):
+         parser.error('Gather rows 8 requires streaming dispatch without scalar tracing')
+-    if args.dispatch_half_producer and (not args.dispatch_overlap or args.trace):
++    if args.dispatch_half_producer and not args.dispatch_overlap:
+         parser.error('Half producer requires streaming dispatch without scalar tracing')
+     if args.dispatch_half_quantum != 1 and not args.dispatch_half_producer:
+         parser.error('Nondefault half quantum requires a half producer')
+@@ -160,7 +160,10 @@
+                             buf._plan.kernels = trace.kernels
+                             trace.reset()
+                             write(local_out/f'{bs}-{load}-trace-environment.json',dict(
+-                                library=trace.lib._name,shape=list(trace.data.shape),diagnostic_only=True))
++                                library=trace.lib._name,shape=list(trace.data.shape),diagnostic_only=True,
++                                half_producer=getattr(trace,'half_producer',False),
++                                half_quantum=getattr(trace,'half_quantum',1),
++                                semantics='Scalar observations through existing V completion before L1 empty wait'))
+                         buf.topk_idx[:bs].copy_(ids)
+                         buf.topk_weights[:bs].copy_(probs)
+                         stats.zero_()
+@@ -222,7 +225,9 @@
+                             write(local_out/f'{bs}-{load}-trace-chrome.json',chrome_trace(events))
+                             if args.dispatch_overlap:
+                                 from deep_ep_experimental.megamoe.int4_dispatch_trace import dispatch_overlaps
+-                                overlap = dispatch_overlaps(events)
++                                overlap = dict(dispatch_decode=dispatch_overlaps(events),stages=overlaps(events),
++                                               diagnostic_only=True,half_producer=getattr(trace,'half_producer',False),
++                                               half_quantum=getattr(trace,'half_quantum',1))
+                             else:
+                                 overlap = overlaps(events)
+                             write(local_out/f'{bs}-{load}-trace-overlap.json',overlap)
+--- a/experiments/megamoe/tests/w4a8/test_dispatch_half_producer.py
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_half_producer.py
+@@ -85,8 +85,7 @@
+                 with self.assertRaisesRegex(ValueError, 'Half'):
+                     m._compile(True, fused=True, fragment_overlap=True, dispatch_overlap=True,
+                                dispatch_half_producer=value)
+-            for options in ({}, {'fragment_overlap': True},
+-                            {'fragment_overlap': True, 'dispatch_overlap': True, 'dispatch_trace': True}):
++            for options in ({}, {'fragment_overlap': True}):
+                 with self.assertRaisesRegex(ValueError, 'Half'):
+                     m._compile(True, fused=True, dispatch_half_producer=True, **options)
+ 
+--- a/experiments/megamoe/tests/w4a8/test_dispatch_half_trace.py
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_half_trace.py
+@@ -0,0 +1,72 @@
++"""Half traces retain synchronization and distinguish the second AIV producer."""
++import importlib.util
++from pathlib import Path
++import sys
++import types
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[2]
++HEADERS = ROOT/'csrc/kernels/mega_moe_urma/int8_int4'
++
++def module(name):
++    spec = importlib.util.spec_from_file_location('trace_fixture.'+name, ROOT/f'python/deep_ep_experimental/megamoe/{name}.py')
++    result = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(result)
++    return result
++
++class HalfTraceTests(unittest.TestCase):
++    def test_half_generator_preserves_producer_and_drains(self):
++        texts = {name:(HEADERS/name).read_text() for name in ('liquid_fragment.hpp','liquid_dispatch_fragment.hpp','liquid_gmm.hpp')}
++        generated = module('int4_dispatch_trace_source').instrument(texts, half_producer=True)
++        dispatch = generated['liquid_dispatch_trace.hpp']
++        self.assertIn('struct HalfWeightProducer', dispatch)
++        self.assertIn('work.weights.Drain(work.projection.pipe);', dispatch)
++        self.assertIn('weights.Init(projection.pipe);', dispatch)
++        self.assertIn('quantum < halfQuantum', dispatch)
++        self.assertIn('readyFragment != f.id', dispatch)
++        self.assertIn('weightCursor.phase, timer, fragment_profile::Tag', dispatch)
++        self.assertIn('flags, capacity, timer);', dispatch)
++        compute = generated['liquid_dispatch_compute_trace.hpp']
++        self.assertIn('ProduceHalf(', compute)
++        self.assertNotIn('gmm::Produce(\n', compute)
++        for text, expand_name, wait_name in ((dispatch, 'gmm::ExpandK128(input, output);', 'WaitFlag<HardEvent::V_MTE3>(outputReady[bank]);'),
++                (compute, 'gmm::ExpandK128(input, output);', 'WaitFlag<AscendC::HardEvent::V_MTE3>(bank);')):
++            start = text.index('const auto expandStart = timer.cycle();', text.index('void Produce'))
++            expand = text.index(expand_name, start)
++            complete = text.index(wait_name, expand)
++            stop = text.index('timer.record(10 + phase', complete)
++            l1 = text.index('asc_sync_intra_wait(PIPE_MTE3', stop)
++            self.assertLess(start, expand)
++            self.assertLess(complete, stop)
++            self.assertLess(stop, l1)
++
++    def test_half_decoder_accepts_second_producer_only_in_half_mode(self):
++        m = module('int4_dispatch_trace')
++        m.__package__ = 'trace_fixture'
++        constants = types.ModuleType('trace_fixture.int4_fragment_trace')
++        constants.CAPACITY, constants.LANES, constants.LANE_WORDS = 2, 84, 12
++        data = [1,1,0,0,10,20,10,1 << 56,0,0,0,0]
++        with patch.dict(sys.modules, {'trace_fixture.int4_fragment_trace':constants}):
++            with self.assertRaisesRegex(ValueError, 'lane role'):
++                m.decode_lane(data,0,2)
++            records = m.decode_lane(data,0,2,half_producer=True)
++            self.assertEqual(records[0]['event'], 'decode_gmm1_complete')
++            with self.assertRaisesRegex(ValueError, 'lane role'):
++                m.decode_lane(data,0,0,half_producer=True)
++            data[6] = 3
++            with self.assertRaisesRegex(ValueError, 'lane role'):
++                m.decode_lane(data,0,2,half_producer=True)
++
++    def test_native_half_trace_selector_reaches_compiler_without_npu(self):
++        m = module('int4_native')
++        static = module('int4_static_source')
++        with patch.dict(sys.modules, {'deep_ep':types.ModuleType('deep_ep'), 'trace_fixture.int4_static_source':static}), patch.object(m.shutil,'which',return_value=None):
++            with self.assertRaisesRegex(RuntimeError, 'bisheng'):
++                m._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,
++                           dispatch_trace=True,dispatch_half_producer=True,dispatch_half_quantum=16)
++            with self.assertRaisesRegex(ValueError, 'separate dynamic'):
++                m._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,
++                           dispatch_trace=True,dispatch_half_producer=True,static_shape=(4096,1536,40,1))
++
++if __name__ == '__main__': unittest.main()

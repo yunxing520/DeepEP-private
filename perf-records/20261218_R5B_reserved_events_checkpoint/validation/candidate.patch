@@ -1,0 +1,115 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+index 2e6569e8..48bab400 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+@@ -150,10 +150,10 @@ struct HalfWeightProducer {
+         pipe.InitBuffer(storage, bytes);
+         // Reserve before Projector's automatic queues and use the actual arena.
+         for (uint32_t bank = 0; bank < 2; ++bank) {
+-            inputEmpty[bank] = pipe.FetchEventID(HardEvent::V_MTE2);
+-            inputReady[bank] = pipe.FetchEventID(HardEvent::MTE2_V);
+-            outputEmpty[bank] = pipe.FetchEventID(HardEvent::MTE3_V);
+-            outputReady[bank] = pipe.FetchEventID(HardEvent::V_MTE3);
++            inputEmpty[bank] = pipe.AllocEventID<HardEvent::V_MTE2>();
++            inputReady[bank] = pipe.AllocEventID<HardEvent::MTE2_V>();
++            outputEmpty[bank] = pipe.AllocEventID<HardEvent::MTE3_V>();
++            outputReady[bank] = pipe.AllocEventID<HardEvent::V_MTE3>();
+             SetFlag<HardEvent::V_MTE2>(inputEmpty[bank]);
+             SetFlag<HardEvent::MTE3_V>(outputEmpty[bank]);
+         }
+@@ -185,7 +185,7 @@ struct HalfWeightProducer {
+         SetFlag<HardEvent::MTE3_V>(outputEmpty[bank]);
+         asc_sync_intra_arrive(PIPE_MTE3, gmm::PeerFlag(1, slot));
+     }
+-    __aicore__ inline void Drain()
++    __aicore__ inline void Drain(TPipe& pipe)
+     {
+         for (uint32_t bank = 0; bank < 2; ++bank) {
+             WaitFlag<HardEvent::V_MTE2>(inputEmpty[bank]);
+@@ -193,6 +193,12 @@ struct HalfWeightProducer {
+         }
+         for (uint32_t slot = 0; slot < gmm::stages; ++slot)
+             asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);
++        for (uint32_t bank = 0; bank < 2; ++bank) {
++            pipe.ReleaseEventID<HardEvent::V_MTE2>(inputEmpty[bank]);
++            pipe.ReleaseEventID<HardEvent::MTE2_V>(inputReady[bank]);
++            pipe.ReleaseEventID<HardEvent::MTE3_V>(outputEmpty[bank]);
++            pipe.ReleaseEventID<HardEvent::V_MTE3>(outputReady[bank]);
++        }
+     }
+ };
+ 
+@@ -246,7 +252,7 @@ struct Cooperative {
+         // Allocate the gather bank before TQue arenas. Reserve the manual event from
+         // the same TPipe so automatic queues cannot reuse its event ID.
+         projection.pipe.InitBuffer(gather, H * gatherRows + (gatherRows * 4 + 31) / 32 * 32);
+-        copyEvent = projection.pipe.FetchEventID(HardEvent::MTE2_MTE3);
++        copyEvent = projection.pipe.template AllocEventID<HardEvent::MTE2_MTE3>();
+         projection.Init(smooth);
+     }
+     __aicore__ inline bool WeightStep(__gm__ int64_t* ends, uint32_t experts,
+@@ -403,7 +409,8 @@ __global__ __aicore__ void LiquidDispatchMix(__gm__ uint8_t* symmetric,
+             if constexpr (halfProducer)
+                 if (producing) producing = work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity);
+         }
+-        if constexpr (halfProducer) work.weights.Drain();
++        if constexpr (halfProducer) work.weights.Drain(work.projection.pipe);
++        work.projection.pipe.template ReleaseEventID<HardEvent::MTE2_MTE3>(work.copyEvent);
+         WriteGmBypassDCache(WorkerFlag(flags, capacity, get_block_idx()), uint32_t{1});
+         if (sender.owner) {
+             // No worker may be stranded in a completion wait before its gather
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
+index 2d2a9de3..76919cab 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
+@@ -37,7 +37,7 @@ def instrument(headers):
+     dispatch = dispatch[:start] + dispatch[stop:]
+     dispatch = replace(dispatch, '            if constexpr (halfProducer)\n'
+         '                if (producing) producing = work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity);\n', '')
+-    dispatch = replace(dispatch, '        if constexpr (halfProducer) work.weights.Drain();\n', '')
++    dispatch = replace(dispatch, '        if constexpr (halfProducer) work.weights.Drain(work.projection.pipe);\n', '')
+     dispatch = dispatch.replace('dispatch_fragment','dispatch_fragment_trace')
+     dispatch = replace(dispatch,'using namespace fragment;',
+         'using namespace dispatch_compute_trace;\nusing fragment_profile::Timer;')
+diff --git a/experiments/megamoe/tests/w4a8/test_dispatch_half_producer.py b/experiments/megamoe/tests/w4a8/test_dispatch_half_producer.py
+index 2a17058c..dec02fb7 100644
+--- a/experiments/megamoe/tests/w4a8/test_dispatch_half_producer.py
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_half_producer.py
+@@ -2,6 +2,7 @@
+ import importlib.util
+ from pathlib import Path
+ import random
++import re
+ import sys
+ import types
+ import unittest
+@@ -19,6 +20,29 @@ def load(name):
+ 
+ 
+ class DispatchHalfProducerTests(unittest.TestCase):
++    def test_producer_banks_and_queues_never_share_a_reserved_hardware_event(self):
++        text = (ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp').read_text()
++        start = text.index('struct HalfWeightProducer {')
++        stop = text.index('    __aicore__ inline void Produce(',start)
++        init = text[start:stop]
++        calls = re.findall(r'(inputEmpty|inputReady|outputEmpty|outputReady)\[bank\] = pipe\.'
++                           r'(FetchEventID|AllocEventID)(?:<HardEvent::(\w+)>\(\)|\(HardEvent::(\w+)\));',init)
++        self.assertEqual(len(calls),4)
++        occupied, assigned = {}, {}
++        # CANN9.2 kernel_tpipe_impl.h: Fetch only sff0; Alloc also sbitset1.
++        for bank in range(2):
++            for field,method,template,event in calls:
++                event = template or event
++                pool = occupied.setdefault(event,set())
++                identity = next(value for value in range(8) if value not in pool)
++                assigned[field,bank] = identity
++                if method=='AllocEventID': pool.add(identity)
++        for field,_,template,event in calls:
++            event = template or event
++            self.assertNotEqual(assigned[field,0],assigned[field,1],'FetchEventID does not reserve a bank event')
++            queue = next(value for value in range(8) if value not in occupied[event])
++            self.assertNotIn(queue,[assigned[field,0],assigned[field,1]],'TQue would reuse producer event')
++
+     def test_independent_cursor_matches_cube_for_empty_experts_and_tail_batches(self):
+         m = load('int4_half_producer')
+         rng = random.Random(20261218)

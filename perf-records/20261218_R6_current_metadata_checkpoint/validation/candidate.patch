@@ -1,0 +1,245 @@
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+@@ -10,6 +10,10 @@
+ 
+ #ifndef DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM
+ #define DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM 1
++#endif
++
++#ifndef DEEPEP_LIQUID_METADATA_MTE
++#define DEEPEP_LIQUID_METADATA_MTE 0
+ #endif
+ 
+ // exchange.hpp and liquid_fragment.hpp precede this isolated opt-in entry.
+@@ -19,6 +23,7 @@
+ constexpr bool halfProducer = DEEPEP_LIQUID_DISPATCH_HALF_PRODUCER != 0;
+ constexpr uint32_t halfQuantum = DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM;
+ static_assert(halfQuantum == 1 || halfQuantum == 4 || halfQuantum == 16);
++constexpr bool metadataMte = DEEPEP_LIQUID_METADATA_MTE != 0;
+ 
+ enum Plane { MetaRx, MetaTx, PacketRx, PacketTx, BaseRx, BaseTx };
+ template <uint32_t H, uint32_t L>
+@@ -64,13 +69,47 @@
+     WriteGmBypassDCache(T::Flag(base, BaseTx, peer), packets);
+     const uint32_t begin = peer * L;
+     const uint32_t start = begin ? (begin - 1) / 8 * 8 : 0;
+-    MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
+-        reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + L - start) * 4, peer);
+-    MegaMoeUrma::Put(base, T::Offset(BaseRx, w.rank),
+-        reinterpret_cast<__gm__ uint8_t*>(T::Flag(base, BaseTx, peer)), 8, peer);
+-    // SO is an add. Metadata carries the separate cumulative packet base.
+-    MegaMoeUrma::PublishOrdered(base, T::Offset(MetaRx, w.rank), peer, 1);
+-    MegaMoeUrma::Quiet(peer);
++    if constexpr (metadataMte) {
++        // One owner writes each source/peer slot. The old handshake above
++        // protects prior Combine and every active batch-size layout.
++        TBuf<TPosition::VECCALC> frameStorage;
++        pipe.InitBuffer(frameStorage, (L + 8) * 4 + 32);
++        auto counts = frameStorage.Get<int32_t>();
++        auto packetBase = frameStorage.Get<uint64_t>()[(L + 8) / 2];
++        const uint32_t countBytes = (begin + L - start) * 4;
++        GlobalTensor<int32_t> sourceCounts, remoteCounts;
++        GlobalTensor<uint64_t> remoteBase;
++        sourceCounts.SetGlobalBuffer(ends + start);
++        DataCopy(counts, sourceCounts, countBytes / 4);
++        packetBase.SetValue(0, packets);
++        packetBase.SetValue(1, 0);
++        packetBase.SetValue(2, 0);
++        packetBase.SetValue(3, 0);
++        SetFlag<HardEvent::S_MTE3>(0);
++        WaitFlag<HardEvent::S_MTE3>(0);
++        SetFlag<HardEvent::MTE2_MTE3>(0);
++        WaitFlag<HardEvent::MTE2_MTE3>(0);
++        auto* remote = reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(base, peer));
++        remoteCounts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
++            remote + 4096 + (w.rank * w.Experts() + start) * 4));
++        remoteBase.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(remote + T::Offset(BaseRx, w.rank)));
++        remoteCounts.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
++        remoteBase.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
++        DataCopy(remoteCounts, counts, countBytes / 4);
++        DataCopy(remoteBase, packetBase, 4);
++        // Complete both payloads before the separate signal can be observed.
++        SetFlag<HardEvent::MTE3_S>(0);
++        WaitFlag<HardEvent::MTE3_S>(0);
++        MegaMoeUrma::PublishDone(base, T::Offset(MetaRx, w.rank), peer, sequence, signal, 0);
++    } else {
++        MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
++            reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + L - start) * 4, peer);
++        MegaMoeUrma::Put(base, T::Offset(BaseRx, w.rank),
++            reinterpret_cast<__gm__ uint8_t*>(T::Flag(base, BaseTx, peer)), 8, peer);
++        // SO is an add. Metadata carries the separate cumulative packet base.
++        MegaMoeUrma::PublishOrdered(base, T::Offset(MetaRx, w.rank), peer, 1);
++        MegaMoeUrma::Quiet(peer);
++    }
+     while (ReadGmBypassDCache(T::Flag(base, MetaRx, peer)) < sequence) {}
+ #endif
+ }
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,7 +15,7 @@
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False,dispatch_half_quantum=1):
++             dispatch_half_producer=False,dispatch_half_quantum=1,dispatch_metadata_mte=False):
+     import deep_ep
+ 
+     if static_shape is not None:
+@@ -38,6 +38,9 @@
+     if type(dispatch_half_quantum) is not int or dispatch_half_quantum not in (1,4,16) or \
+             (dispatch_half_quantum != 1 and not dispatch_half_producer):
+         raise ValueError('Half quantum requires 1, 4 or 16 and a half producer for nondefault values')
++    if type(dispatch_metadata_mte) is not bool or (dispatch_metadata_mte and
++            (not dispatch_overlap or dispatch_trace or fragment_trace)):
++        raise ValueError('Metadata MTE requires streaming dispatch without scalar tracing')
+     if type(dispatch_gather_rows) is not int or dispatch_gather_rows not in (1,8) or \
+             (dispatch_gather_rows != 1 and (not dispatch_overlap or dispatch_trace)):
+         raise ValueError('Gather rows requires 1 or 8 and streaming dispatch without scalar tracing')
+@@ -94,6 +97,7 @@
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_GATHER_ROWS={dispatch_gather_rows}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer)}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_QUANTUM={dispatch_half_quantum}')
++        flags.append(f'-DDEEPEP_LIQUID_METADATA_MTE={int(dispatch_metadata_mte)}')
+     generated = {}
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+@@ -263,10 +267,11 @@
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+         self.dispatch_half_quantum = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM','1')) if self.dispatch_half_producer else 1
++        self.dispatch_metadata_mte = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_METADATA_MTE','0') == '1'
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+                             fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                            dispatch_half_quantum=self.dispatch_half_quantum)
++                            dispatch_half_quantum=self.dispatch_half_quantum,dispatch_metadata_mte=self.dispatch_metadata_mte)
+ 
+     def with_static_shape(self,shape):
+         import copy
+@@ -274,7 +279,7 @@
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+                                static_shape=shape,dispatch_overlap=self.dispatch_overlap,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                               dispatch_half_quantum=self.dispatch_half_quantum)
++                               dispatch_half_quantum=self.dispatch_half_quantum,dispatch_metadata_mte=self.dispatch_metadata_mte)
+         for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                      'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
+             if name == 'fragment' and not self.fragment_overlap: continue
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -33,6 +33,7 @@
+     parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--dispatch-half-producer',action='store_true',help='Two AIV K128 producers with cooperative readiness checks')
+     parser.add_argument('--dispatch-half-quantum',type=int,choices=(1,4,16),default=1,help='Maximum cooperative weight groups per scheduling turn')
++    parser.add_argument('--dispatch-metadata-mte',action='store_true',help='Use SHMEM peer-pointer MTE for counts/base publication')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -50,6 +51,8 @@
+         parser.error('Half producer requires streaming dispatch without scalar tracing')
+     if args.dispatch_half_quantum != 1 and not args.dispatch_half_producer:
+         parser.error('Nondefault half quantum requires a half producer')
++    if args.dispatch_metadata_mte and (not args.dispatch_overlap or args.trace):
++        parser.error('Metadata MTE requires streaming dispatch without scalar tracing')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -90,12 +93,13 @@
+         if args.arms != 'baseline':
+             candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap,
+                                      dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+-                                     dispatch_half_quantum=args.dispatch_half_quantum)
++                                     dispatch_half_quantum=args.dispatch_half_quantum,dispatch_metadata_mte=args.dispatch_metadata_mte)
+             candidate.fragment_overlap = True
+             candidate.dispatch_overlap = args.dispatch_overlap
+             candidate.dispatch_gather_rows = args.dispatch_gather_rows
+             candidate.dispatch_half_producer = args.dispatch_half_producer
+             candidate.dispatch_half_quantum = args.dispatch_half_quantum
++            candidate.dispatch_metadata_mte = args.dispatch_metadata_mte
+             for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+@@ -118,6 +122,7 @@
+                 dispatch_gather_rows=args.dispatch_gather_rows,
+                 dispatch_half_producer=args.dispatch_half_producer,
+                 dispatch_half_quantum=args.dispatch_half_quantum,
++                dispatch_metadata_mte=args.dispatch_metadata_mte,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -235,6 +240,7 @@
+                             dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             dispatch_half_producer=on and args.dispatch_half_producer,
+                             dispatch_half_quantum=args.dispatch_half_quantum if on else 1,
++                            dispatch_metadata_mte=on and args.dispatch_metadata_mte,
+                             diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
+                             baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),
+--- a/experiments/megamoe/tests/w4a8/test_dispatch_metadata_mte.py
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_metadata_mte.py
+@@ -0,0 +1,65 @@
++"""Metadata selection must survive runtime and full-shape specialization."""
++import importlib.util
++import os
++from pathlib import Path
++import sys
++import types
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[2]
++
++def native():
++    spec = importlib.util.spec_from_file_location('native', ROOT/'python/deep_ep_experimental/megamoe/int4_native.py')
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++def library():
++    result = types.SimpleNamespace()
++    for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
++                 'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment',
++                 'dispatch_reset','dispatch_metadata','dispatch_mix'):
++        setattr(result, 'liquid_'+name, types.SimpleNamespace(argtypes=[], restype=None))
++    return result
++
++class MetadataSelectionTests(unittest.TestCase):
++    def test_invalid_metadata_combinations_fail_before_compiler_access(self):
++        module = native()
++        with patch.dict(sys.modules, {'deep_ep':types.ModuleType('deep_ep')}), patch.object(module.shutil,'which') as compiler:
++            for value in (1, '1', None):
++                with self.assertRaisesRegex(ValueError, 'Metadata MTE'):
++                    module._compile(True, fused=True, fragment_overlap=True, dispatch_overlap=True, dispatch_metadata_mte=value)
++            for extra in ({}, {'fragment_overlap':True},
++                          {'fragment_overlap':True,'dispatch_overlap':True,'dispatch_trace':True}):
++                with self.assertRaisesRegex(ValueError, 'Metadata MTE'):
++                    module._compile(True, fused=True, dispatch_metadata_mte=True, **extra)
++            compiler.assert_not_called()
++
++    def test_metadata_and_quantum_are_preserved_when_shape_is_specialized(self):
++        module = native()
++        env = {'DEEPEP_MEGAMOE_FRAGMENT_OVERLAP':'1','DEEPEP_MEGAMOE_DISPATCH_OVERLAP':'1',
++               'DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER':'1','DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM':'4',
++               'DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS':'8','DEEPEP_MEGAMOE_DISPATCH_METADATA_MTE':'1'}
++        with patch.dict(os.environ, env), patch.object(module, '_compile', side_effect=lambda *args, **kwargs: library()) as compiler:
++            kernels = module.LiquidKernels(True, fused=True)
++            fixed = kernels.with_static_shape((4096,1536,40,448))
++            self.assertTrue(kernels.dispatch_metadata_mte)
++            self.assertTrue(fixed.dispatch_metadata_mte)
++            self.assertEqual(len(compiler.call_args_list), 2)
++            for call in compiler.call_args_list:
++                self.assertTrue(call.kwargs['dispatch_metadata_mte'])
++                self.assertEqual(call.kwargs['dispatch_half_quantum'], 4)
++                self.assertEqual(call.kwargs['dispatch_gather_rows'], 8)
++            self.assertEqual(compiler.call_args.kwargs['static_shape'], (4096,1536,40,448))
++
++    def test_legacy_runtime_does_not_enable_metadata_mte(self):
++        module = native()
++        with patch.dict(os.environ, {'DEEPEP_MEGAMOE_FRAGMENT_OVERLAP':'0','DEEPEP_MEGAMOE_DISPATCH_METADATA_MTE':'1'}), \
++                patch.object(module, '_compile', return_value=library()) as compiler:
++            kernels = module.LiquidKernels(True, fused=True)
++            self.assertFalse(kernels.dispatch_metadata_mte)
++            self.assertFalse(compiler.call_args.kwargs['dispatch_metadata_mte'])
++
++if __name__ == '__main__':
++    unittest.main()

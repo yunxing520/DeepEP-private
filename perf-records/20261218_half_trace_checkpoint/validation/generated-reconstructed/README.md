@@ -1,0 +1,1 @@
+Dynamic compile did not save its temporary source arena. These headers are reconstructed by the same recorded generator and input headers; actual binary hashes are retained separately. This is not an original compiler source archive.

@@ -1,0 +1,5 @@
+# R13 两case BS1→448→1 Golden
+
+独立CPU参考、每rank完整输出hash、ACLGraph replay原始日志保留。核对96/96个rank报告，失败=0；四full-shape候选manifest、16个generated header SHA核对。候选plain fragment batch4、28 AIC、K256权重提前输入DMA。
+
+**未按范式验收。** 本记录判断正确性，冷缓存性能尚未执行；在线revision/客户StaticKernel/P99离散/full78待完成。原始日志、patch和标准字节保留，diff --check排除原件。

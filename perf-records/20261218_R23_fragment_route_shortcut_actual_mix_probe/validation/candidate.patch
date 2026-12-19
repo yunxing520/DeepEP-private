@@ -1,0 +1,317 @@
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_route_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_route_source.py
+@@ -74,6 +74,29 @@
+     return source
+ 
+ 
++def route_shortcut_variant(source, enabled):
++    """Check the first slot before the full scan; stable monotonic ends only."""
++    if type(enabled) is not bool:
++        raise ValueError('Route shortcut requires a boolean selector')
++    if not enabled:
++        return source
++    anchor='''__aicore__ inline bool UseSplit(__gm__ int64_t* ends, uint32_t experts)
++{
++    uint64_t previous = 0, maximum = 0;'''
++    if source.count(anchor) != 1:
++        raise ValueError('Route shortcut requires one frozen adaptive predicate')
++    shortcut='''__aicore__ inline bool UseSplit(__gm__ int64_t* ends, uint32_t experts)
++{
++    if (experts > 0) {
++        const int64_t total = AscendC::ReadGmBypassDCache(ends + experts - 1);
++        const int64_t first = AscendC::ReadGmBypassDCache(ends);
++        if (total > 0 && first >= 0 && first <= total &&
++            5 * static_cast<uint64_t>(first) >= 2 * static_cast<uint64_t>(total)) return true;
++    }
++    uint64_t previous = 0, maximum = 0;'''
++    return source.replace(anchor,shortcut)
++
++
+ def route_trace_source(source):
+     """Clone the actual MIX only for a separate instrumented diagnostic library."""
+     marker='template <uint32_t H, uint32_t I>\n__global__ __aicore__ void LiquidFragment('
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -17,9 +17,11 @@
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+              fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,
+-             fragment_route_adaptive=False,fragment_route_trace=False):
++             fragment_route_adaptive=False,fragment_route_trace=False,fragment_route_shortcut=False):
+     import deep_ep
+ 
++    if type(fragment_route_shortcut) is not bool or (fragment_route_shortcut and not fragment_route_adaptive):
++        raise ValueError('Route shortcut requires the isolated adaptive fragment')
+     if type(fragment_route_trace) is not bool or (fragment_route_trace and
+             (not fragment_route_adaptive or static_shape is not None)):
+         raise ValueError('Route trace requires a separate dynamic adaptive fragment')
+@@ -148,6 +150,10 @@
+         generated['liquid_fragment.hpp'] = route_variant(header.with_name('liquid_fragment.hpp').read_text(),
+                                                         generated['liquid_fragment.hpp'],True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1')
++    if fragment_route_shortcut:
++        from .int4_fragment_route_source import route_shortcut_variant
++        generated['liquid_fragment.hpp'] = route_shortcut_variant(generated['liquid_fragment.hpp'],True)
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1')
+     if fragment_route_trace:
+         from .int4_fragment_route_source import route_trace_source
+         generated['liquid_fragment_route_trace.hpp'] = route_trace_source(generated['liquid_fragment.hpp'])
+@@ -348,6 +354,10 @@
+         if route_adaptive not in ('0','1'):
+             raise ValueError('Route adaptive environment requires 0 or 1')
+         self.fragment_route_adaptive = route_adaptive == '1'
++        route_shortcut = os.getenv('DEEPEP_MEGAMOE_FRAGMENT_ROUTE_SHORTCUT','0')
++        if route_shortcut not in ('0','1'):
++            raise ValueError('Route shortcut environment requires 0 or 1')
++        self.fragment_route_shortcut = route_shortcut == '1'
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+@@ -358,6 +368,7 @@
+                             fragment_ready_cache=self.fragment_ready_cache,
+                             fragment_phase0_cores=self.fragment_phase0_cores,
+                             fragment_route_adaptive=self.fragment_route_adaptive,
++                            fragment_route_shortcut=self.fragment_route_shortcut,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -371,6 +382,7 @@
+                                fragment_ready_cache=self.fragment_ready_cache,
+                                fragment_phase0_cores=self.fragment_phase0_cores,
+                                fragment_route_adaptive=self.fragment_route_adaptive,
++                               fragment_route_shortcut=self.fragment_route_shortcut,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -26,7 +26,8 @@
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT'] = '1' if getattr(args,'baseline_phase_split',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE'] = '1' if getattr(args,'baseline_ready_cache',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE0_CORES'] = str(getattr(args,'baseline_phase0_cores',19))
+-    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_ADAPTIVE'] = '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_ADAPTIVE'] = '1' if getattr(args,'baseline_route_adaptive',False) else '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_SHORTCUT'] = '0'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+ 
+@@ -41,6 +42,7 @@
+                                  fragment_ready_cache=getattr(args,'fragment_ready_cache',False),
+                                  fragment_phase0_cores=getattr(args,'fragment_phase0_cores',19),
+                                  fragment_route_adaptive=getattr(args,'fragment_route_adaptive',False),
++                                 fragment_route_shortcut=getattr(args,'fragment_route_shortcut',False),
+                                  combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+         candidate.fragment_overlap = args.combine_mode == 'baseline'
+         candidate.fragment_batch = args.fragment_batch
+@@ -48,6 +50,7 @@
+         candidate.fragment_ready_cache = getattr(args,'fragment_ready_cache',False)
+         candidate.fragment_phase0_cores = getattr(args,'fragment_phase0_cores',19)
+         candidate.fragment_route_adaptive = getattr(args,'fragment_route_adaptive',False)
++        candidate.fragment_route_shortcut = getattr(args,'fragment_route_shortcut',False)
+         candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+         candidate.dispatch_overlap = args.dispatch_overlap
+         candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -69,6 +72,7 @@
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_phase0_cores=getattr(selected,'fragment_phase0_cores',19),
+                 fragment_route_adaptive=getattr(selected,'fragment_route_adaptive',False),
++                fragment_route_shortcut=getattr(selected,'fragment_route_shortcut',False),
+                 phase_cores_options=[[28,28],[17,11]] if getattr(selected,'fragment_route_adaptive',False) else
+                     [[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores]] if selected.fragment_phase_split else [[28,28]],
+                 phase_cores=[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores] if selected.fragment_phase_split else [28,28],
+@@ -96,6 +100,8 @@
+     parser.add_argument('--fragment-phase0-cores',type=int,choices=(17,19),default=19,help='GMM1 cores; GMM2 uses the remainder of 28')
+     parser.add_argument('--fragment-ready-cache',action='store_true',help='Reuse successful fragment activation readiness on each AIC')
+     parser.add_argument('--fragment-route-adaptive',action='store_true',help='Choose plain28 or cached17/11 from stable rank-local slot counts')
++    parser.add_argument('--fragment-route-shortcut',action='store_true',help='Check the first stable slot before full adaptive scan')
++    parser.add_argument('--baseline-route-adaptive',action='store_true',help='Use frozen R22 full-scan adaptive routing as A control')
+     parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
+     parser.add_argument('--baseline-phase-split',action='store_true',help='Use original 19/9 fragment with ready cache disabled as A control')
+     parser.add_argument('--baseline-ready-cache',action='store_true',help='Use R17 cached 19/9 as A control')
+@@ -106,6 +112,11 @@
+     args = parser.parse_args()
+     if not 1000 <= args.clock_lead_us <= 10_000_000:
+         parser.error('Clock lead must be 1000..10000000 us')
++    if args.fragment_route_shortcut and not args.fragment_route_adaptive:
++        parser.error('Route shortcut requires adaptive fragments')
++    if args.baseline_route_adaptive and not (args.baseline_fragment and args.baseline_phase_split and
++            args.baseline_ready_cache and args.baseline_phase0_cores == 17):
++        parser.error('Adaptive control requires cached17/11 baseline fragments')
+     if args.fragment_route_adaptive and not (args.fragment_phase_split and args.fragment_ready_cache and
+             args.fragment_phase0_cores == 17 and args.fragment_batch == 4 and not args.dispatch_overlap and not args.trace):
+         parser.error('Route adaptive requires isolated cached17/11 batch4 fragments')
+@@ -205,6 +216,8 @@
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_phase0_cores=candidate.fragment_phase0_cores,
+                 fragment_route_adaptive=getattr(candidate,'fragment_route_adaptive',False),
++                fragment_route_shortcut=getattr(candidate,'fragment_route_shortcut',False),
++                baseline_route_adaptive=getattr(baseline,'fragment_route_adaptive',False),
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+                 candidate_phase_cores=[candidate.fragment_phase0_cores,28-candidate.fragment_phase0_cores] if candidate.fragment_phase_split else [28,28],
+                 diagnostic_only=args.trace or args.profile,
+--- a/experiments/megamoe/scripts/probe_fragment_route.py
++++ b/experiments/megamoe/scripts/probe_fragment_route.py
+@@ -31,7 +31,8 @@
+     weights=prepare_int8_int4_weights(w1,w2,spec1=IntWeightSpec.liquid256(0,'fc1'),
+         spec2=IntWeightSpec.liquid256(0,'fc2'),smooth1=torch.ones(h,device='npu'),smooth2=torch.ones(i,device='npu'))
+     options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,
+-                 fragment_ready_cache=True,fragment_phase0_cores=17,fragment_route_adaptive=True)
++                 fragment_ready_cache=True,fragment_phase0_cores=17,fragment_route_adaptive=True,
++                 fragment_route_shortcut=True)
+     library=_compile(True,fragment_route_trace=True,**options)
+     candidate=LiquidKernels(True,fused=True)
+     sentinel=0x5a17ee00;guard=torch.full((86,),sentinel,dtype=torch.int32,device='npu')
+@@ -40,7 +41,7 @@
+         def __getattr__(self,name):return getattr(library,name)
+         def liquid_fragment(self,*values):library.liquid_fragment_route_trace(*values,trace.data_ptr())
+     candidate.lib=TraceLibrary()
+-    cached=copy.copy(candidate);cached.lib=_compile(True,**{**options,'fragment_route_adaptive':False})
++    cached=copy.copy(candidate);cached.lib=_compile(True,**{**options,'fragment_route_adaptive':False,'fragment_route_shortcut':False})
+     plain=copy.copy(candidate);plain.lib=_compile(True,fused=True,fragment_overlap=True)
+     folder=args.output/f'rank_{rank:02d}';folder.mkdir(parents=True,exist_ok=False)
+     results=[]
+--- /dev/null
++++ b/experiments/megamoe/docs/fragment-route-shortcut-plan-20261218.md
+@@ -0,0 +1,15 @@
++# R23 可选：稳定ends下的热点首slot快速判定
++
++状态：仅计划与归档输入读数分析，没有实现、编译或NPU性能。先取得R22实际分支证据与串行同场测量，再决定是否开始；剩余不足75分钟不开始新实现。
++
++09:40决策：R22串行同场16/16点、8192rank/replay与准备、320A5、96Golden完整，16ba214f已推送/bundle/clean同步。BS448 P99四点改善3.54%～5.16%，BS1 P99回退0.80%～1.92%，均衡回退5.47%～16.62%，不作为默认。当前剩余约80分钟，满足启动门槛，开始隔离R23。优先只与冻结R22完整扫描自适应调度同场对照，两arm均保持adaptive/plain28/cached17-11，B仅启用首slot shortcut；额外baseline-route-adaptive参数显式选择原R22控制，正常默认仍不变。先保存RED/GREEN，再隔离编译、Golden/实际MIX换路由诊断、16点冷准备pair；不把P99改善推广到均衡，不把两次读取当作收益。若时间无法保证完整pair和最终备份，保留失败或未完成证据，优先完成已编译R11批次。准备余量两arm均1500000us，原raw A5 guard保持。
++
++动机：R22每个MIX worker完整读取24/40个稳定ends。R18实际16点、256rank归档路由中，128个P99 rank的最热slot均位于0且达到40%，另外128个balanced rank都未达阈值。这支持评估一个普遍有效的首slot检查，不把特定构造或读取次数当作NPU收益。正常控制保持原完整扫描及所有binary身份。
++
++候选在明确已通过integer-buffer合同、内部构建的稳定单调ends下读取last总数与first行数；first非负、不超过total且5*first>=2*total时直接split，否则退回原完整UseSplit。全部数学/调度/flags/SHMEM/source默认不变。不读取load标签，不缓存历史路由。对未知或非单调ends不扩展接口合同，严格原扫描仍可显式选择；原接口并未支持将任意非法ends送入分组算子。
++
++RED：实际C++执行完整/快速predicate，在多种随机有效分布、热点位置变动、空输入、40%阈值两侧、64位、1→57344→1及同一ends数组换路由逐点等价；GM stub记录首热点2次读取、非首热点退回原扫描，证明fallback无遗漏。动态/四完整shape/env/CLI/report、无效组合前置拒绝。Matmul、Projector单UB、原初始化清零join/drain保持byte-identical。独立MIX trace使用同一predicate，正常性能入口不写诊断。
++
++GREEN后隔离编译候选与R22完整扫描控制，generated headers/flags/binary SHA核对默认控制；仅NPU空闲时编译。独立Golden及实际MIX换路由诊断；先与R22完整扫描同场快速16点对照，必要时serial独立pair。继续显式1.5秒host准备余量但原A5 guard不变，raw所有迟到组拒绝。ICache或balanced多两次读可能回退，失败也记录。
++
++代码、所有失败/CPU原始读数/NPU逐rank-replay/profiler/标准快照与验收结论同次Git；如只到计划或CPU阶段，以未按范式验收保留，不声称优化收益。优先完成现有R22测量，随后R11已编译full78扩充覆盖。
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_fragment_route_shortcut.py
+@@ -0,0 +1,124 @@
++"""Execute the actual shortcut against the frozen full scan on valid stable ends."""
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import types
++
++import pytest
++
++spec=importlib.util.spec_from_file_location('shortcut_common',Path(__file__).with_name('test_fragment_route_adaptive.py'))
++common=importlib.util.module_from_spec(spec);spec.loader.exec_module(common)
++native=common.native
++
++
++def selected(enabled=True):
++    module=common.load('int4_fragment_route_source')
++    assert hasattr(module,'route_shortcut_variant'), 'Shortcut generator is missing'
++    return module.route_shortcut_variant(common.selected(),enabled)
++
++
++def test_actual_cpp_equivalence_fresh_routes_and_read_counts(tmp_path):
++    original=common.body(common.selected(),'__aicore__ inline bool UseSplit(').replace('UseSplit(','FullScan(')
++    candidate=common.body(selected(),'__aicore__ inline bool UseSplit(')
++    cpp=r'''
++#include <cstdint>
++#include <stdexcept>
++#include <vector>
++#include <random>
++#include <iostream>
++#define __aicore__
++#define __gm__
++uint32_t reads=0;
++namespace AscendC {template<class T>T ReadGmBypassDCache(T* p){++reads;return *p;}}
++ORIGINAL
++CANDIDATE
++void check(std::vector<int64_t>& ends){
++bool expected=FullScan(ends.data(),ends.size());reads=0;
++bool actual=UseSplit(ends.data(),ends.size());
++if(actual!=expected)throw std::runtime_error("valid stable route changed");
++if(ends.empty()){if(reads)throw std::runtime_error("empty reads");return;}
++bool firstHot=ends.back()>0&&ends[0]>=0&&ends[0]<=ends.back()&&5*uint64_t(ends[0])>=2*uint64_t(ends.back());
++if(reads!=(firstHot?2:ends.size()+2))throw std::runtime_error("shortcut/fallback reads mismatch");}
++int main(){std::vector<int64_t> ends;check(ends);
++for(auto rows:std::vector<std::vector<int64_t>>{{0,0,0},{39,31,30},{40,30,30},{41,29,30},{30,40,30},
++{1},{2147483647,2147483647,2147483647},{2147483647,1},{29475,27869}}){
++ends.clear();int64_t sum=0;for(auto n:rows){sum+=n;ends.push_back(sum);}check(ends);}
++std::mt19937_64 rng(20261218);
++for(uint32_t trial=0;trial<10000;++trial){uint32_t count=1+rng()%40;ends.assign(count,0);int64_t sum=0;
++for(auto& e:ends){sum+=rng()%10000000;e=sum;}check(ends);
++uint32_t hot=rng()%count;sum=0;for(uint32_t j=0;j<count;++j){sum+=(j==hot?1000000000:1);ends[j]=sum;}check(ends);}
++for(auto total:{1LL,57344LL,1LL}){ends.assign(16,0);for(uint32_t j=0;j<16;++j)ends[j]=total*(j+1)/16;
++check(ends);for(auto& e:ends)e=total;check(ends);for(uint32_t j=0;j<16;++j)ends[j]=total*(j+1)/16;check(ends);}
++std::cout<<"R23_ROUTE_CPP_PASS 20000 valid distributions / threshold / 64bit / same-array fresh routes / exact reads\n";}
++'''
++    common.execute(tmp_path,cpp.replace('ORIGINAL',original).replace('CANDIDATE',candidate),'shortcut')
++
++
++def test_only_predicate_changes_and_exact_disabled():
++    source=common.selected();module=common.load('int4_fragment_route_source')
++    assert selected(False)==source
++    candidate=selected()
++    old=common.body(source,'__aicore__ inline bool UseSplit(')
++    new=common.body(candidate,'__aicore__ inline bool UseSplit(')
++    assert candidate.replace(new,old)==source, 'Math, schedules, init/join/drain changed'
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError):module.route_shortcut_variant(source,value)
++    with pytest.raises(ValueError):module.route_shortcut_variant(source+source,True)
++    with pytest.raises(ValueError):module.route_shortcut_variant(source.replace('    uint64_t previous = 0, maximum = 0;','    uint64_t previous=0;'),True)
++
++
++@pytest.mark.parametrize('shape',[None,(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_native_dynamic_static_and_control_identity(native,shape):
++    module,_=native
++    assert 'fragment_route_shortcut' in inspect.signature(module._compile).parameters
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,
++                 fragment_phase0_cores=17,fragment_route_adaptive=True,static_shape=shape)
++    control=module._compile(True,**options)
++    same=module._compile(True,fragment_route_shortcut=False,**options)
++    candidate=module._compile(True,fragment_route_shortcut=True,**options)
++    assert control._name==same._name and candidate._name!=control._name
++    folder=Path(candidate._name).with_suffix('.sources')
++    manifest=json.loads((folder/'manifest.json').read_text())
++    assert '-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1' in manifest['flags']
++    assert 'if (experts > 0)' in (folder/'liquid_fragment.hpp').read_text()
++
++
++def test_env_benchmark_baseline_control_and_fixed_shape(native,monkeypatch):
++    module,_=native
++    for key,value in dict(FRAGMENT_OVERLAP='1',FRAGMENT_PHASE_SPLIT='1',FRAGMENT_READY_CACHE='1',
++                         FRAGMENT_PHASE0_CORES='17',FRAGMENT_ROUTE_ADAPTIVE='1',FRAGMENT_ROUTE_SHORTCUT='1').items():
++        monkeypatch.setenv('DEEPEP_MEGAMOE_'+key,value)
++    kernels=module.LiquidKernels(True,fused=True)
++    assert getattr(kernels,'fragment_route_shortcut',None) is True
++    assert kernels.with_static_shape((4096,1536,40,448)).fragment_route_shortcut
++    spec=importlib.util.spec_from_file_location('shortcut_bench',common.ROOT/'scripts/bench_fragment_acceptance.py')
++    bench=importlib.util.module_from_spec(spec);spec.loader.exec_module(bench)
++    args=types.SimpleNamespace(baseline_fragment=True,baseline_phase_split=True,baseline_ready_cache=True,
++        baseline_phase0_cores=17,baseline_route_adaptive=True,fragment_batch=4,fragment_phase_split=True,
++        fragment_ready_cache=True,fragment_phase0_cores=17,fragment_route_adaptive=True,fragment_route_shortcut=True,
++        arms='abba',combine_mode='baseline',combine_prefetch=2,dispatch_overlap=False,dispatch_gather_rows=1,
++        dispatch_half_producer=False,dispatch_half_quantum=1)
++    bench.configure_baseline(args);baseline=module.LiquidKernels(True,fused=True)
++    assert baseline.fragment_route_adaptive and not baseline.fragment_route_shortcut
++    candidate=bench.select_candidate(baseline,args,module._compile)
++    assert candidate.fragment_route_adaptive and candidate.fragment_route_shortcut
++    fixed=candidate.with_static_shape((4096,1536,40,448))
++    assert bench.arm_identity(baseline,fixed,True)['fragment_route_shortcut']
++    assert not bench.arm_identity(baseline,fixed,False)['fragment_route_shortcut']
++
++
++def test_invalid_before_sdk_and_separate_mix_trace(native,monkeypatch):
++    module,_=native
++    assert 'fragment_route_shortcut' in inspect.signature(module._compile).parameters
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,
++                 fragment_phase0_cores=17,fragment_route_adaptive=True)
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError):module._compile(True,fragment_route_shortcut=value,**options)
++    with pytest.raises(ValueError):module._compile(True,fragment_route_shortcut=True,fused=True)
++    trace=module._compile(True,fragment_route_shortcut=True,fragment_route_trace=True,**options)
++    folder=Path(trace._name).with_suffix('.sources')
++    assert 'UseSplit(ends, experts)' in (folder/'liquid_fragment_route_trace.hpp').read_text()
++    assert 'if (experts > 0)' in (folder/'liquid_fragment.hpp').read_text()
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_ROUTE_SHORTCUT','maybe')
++    with pytest.raises(ValueError):module.LiquidKernels(True,fused=True)

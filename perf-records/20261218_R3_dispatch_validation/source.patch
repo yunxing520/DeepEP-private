@@ -1,0 +1,346 @@
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace.py
+new file mode 100644
+index 0000000..6057699
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace.py
+@@ -0,0 +1,84 @@
++"""Actual expansion completion and SHMEM submission observations per rank."""
++EVENTS = ('kernel_scalar_envelope','gmm1_observed','gmm2_observed','weight_gmm1_submit',
++          'weight_gmm2_submit','swiglu_observed','return_quant_observed','projector_wait_tiles',
++          'gmm2_wait_activation','fix_submit_to_observed_complete','decode_gmm1_complete',
++          'decode_gmm2_complete','dispatch_put_submit','gather_copy_complete')
++SEMANTICS = ('Scalar dispatch WQE submission and SIMD expansion through existing V completion; '
++             'excludes the subsequent L1 empty-slot wait. Not network or engine utilization.')
++
++
++def dispatch_overlaps(records):
++    result = {}
++    for rank in sorted({record['rank'] for record in records}):
++        endpoints = []
++        for record in records:
++            if record['rank'] != rank: continue
++            event = record['event']
++            side = 0 if event == 'dispatch_put_submit' else 1 if event in (
++                'decode_gmm1_complete','decode_gmm2_complete') else None
++            if side is None: continue
++            endpoints.extend(((record['start_cycle'],side,1),(record['end_cycle'],side,-1)))
++        active = [0,0]
++        previous = None
++        total = 0
++        for time,side,change in sorted(endpoints):
++            if previous is not None and active[0] and active[1]: total += time-previous
++            active[side] += change
++            previous = time
++        result[str(rank)] = dict(dispatch_decode_cycles=total,
++            dispatch_records=sum(r['rank']==rank and r['event']=='dispatch_put_submit' for r in records),
++            decode_records=sum(r['rank']==rank and r['event'] in ('decode_gmm1_complete','decode_gmm2_complete') for r in records))
++    return dict(per_rank=result,cycle_hz=1_000_000_000,cross_rank_clock_aligned=False,semantics=SEMANTICS)
++
++
++def decode_lane(data,rank,lane):
++    from .int4_fragment_trace import CAPACITY,LANES,LANE_WORDS
++    if len(data)!=LANE_WORDS or not 0<=lane<LANES or data[0]!=1 or not 0<=data[1]<=CAPACITY:
++        raise ValueError('Incomplete or overflowing dispatch trace lane')
++    records = []
++    for index in range(data[1]):
++        start,end,event,tag=data[4+index*4:8+index*4]
++        role=lane%3
++        if min(start,end,event,tag)<0 or end<start or event>=len(EVENTS):
++            raise ValueError('Invalid dispatch trace interval')
++        if ((event in (1,2,8,9) and role!=0) or
++            (event in (3,4,10,11) and role!=1) or
++            (event in (5,6,7,12,13) and role!=2)):
++            raise ValueError('Dispatch trace event has incorrect lane role')
++        phase=tag>>56
++        if event not in (0,12) and phase not in (1,2):
++            raise ValueError('Invalid dispatch trace fragment phase')
++        records.append(dict(rank=rank,lane=lane,event=EVENTS[event],phase=phase,
++            fragment=(tag>>32)&0xffffff,expert=(tag>>16)&0xffff,column=tag&0xffff,
++            start_cycle=start,end_cycle=end))
++    return records
++
++
++class DispatchTrace:
++    @classmethod
++    def create(cls,buf):
++        import copy
++        import torch
++        from .int4_native import _compile
++        from .int4_fragment_trace import LANES,LANE_WORDS
++        if buf.schedule!='static' or buf.mma_type!='int8xint4' or buf._plan is None or buf._stream_is_capturing():
++            raise ValueError('Prepare a static integer plan before creating dispatch trace')
++        result=cls()
++        result.data=torch.full((LANES,LANE_WORDS),-1,dtype=torch.int64,device=buf._device)
++        result.lib=_compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,dispatch_trace=True)
++        result.kernels=copy.copy(buf._plan.kernels)
++        result.kernels.fragment_overlap=result.kernels.dispatch_overlap=True
++        class Proxy:
++            def __getattr__(self,name): return getattr(result.lib,name)
++        proxy=Proxy()
++        proxy.liquid_dispatch_mix=lambda *args: result.lib.liquid_dispatch_mix_trace(*args,result.data.data_ptr())
++        for name in ('barrier','send','map','move','route','pack_dispatch','smooth_dispatch','combine'):
++            old,new=getattr(buf._plan.kernels.lib,'liquid_'+name),getattr(result.lib,'liquid_'+name)
++            new.argtypes,new.restype=old.argtypes,old.restype
++        result.kernels.lib=proxy
++        return result
++
++    def reset(self): self.data.fill_(-1)
++
++    def read(self,rank):
++        return [record for lane,data in enumerate(self.data.cpu().tolist()) for record in decode_lane(data,rank,lane)]
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
+new file mode 100644
+index 0000000..ee42ef6
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch_trace_source.py
+@@ -0,0 +1,76 @@
++"""Isolated streaming diagnostic, preserving production synchronization."""
++import importlib.util
++from pathlib import Path
++
++
++def instrument(headers):
++    spec = importlib.util.spec_from_file_location('fragment_instrument',Path(__file__).with_name('int4_fragment_source.py'))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    compute = module.instrument(headers['liquid_fragment.hpp'])
++    compute = compute.replace('fragment_trace','dispatch_compute_trace')
++    def replace(text,old,new,count=1):
++        if text.count(old) != count:
++            raise ValueError(f'Dispatch trace anchor mismatch: {old[:90]!r}')
++        return text.replace(old,new)
++    compute = replace(compute,'uint32_t tile, uint32_t sequence)',
++        'uint32_t tile, uint32_t sequence, uint32_t phase, Timer& timer, uint64_t tag)')
++    compute = replace(compute,'    ExpandK256(input, output);',
++        '    const auto expandStart = timer.cycle();\n    ExpandK256(input, output);')
++    compute = replace(compute,'    asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);',
++        '    timer.record(10 + phase, expandStart, timer.cycle(), tag);\n'
++        '    asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);')
++    compute = replace(compute,'Produce(packed, params, (f.expert * columns + col) * groups + g, sequence);',
++        'Produce(packed, params, (f.expert * columns + col) * groups + g, sequence, phase, timer, tag);')
++    dispatch = headers['liquid_dispatch_fragment.hpp'].replace('dispatch_fragment','dispatch_fragment_trace')
++    dispatch = replace(dispatch,'using namespace fragment;',
++        'using namespace dispatch_compute_trace;\nusing fragment_profile::Timer;')
++    for name in ('reset','metadata','mix'):
++        dispatch = replace(dispatch,'liquid_dispatch_'+name+'(', 'liquid_dispatch_'+name+'_trace(')
++    dispatch = replace(dispatch,'uint32_t experts, int rank, int slots)',
++        'uint32_t experts, int rank, int slots, __gm__ int64_t* trace)')
++    dispatch = replace(dispatch,'int rank, int slots, int h)',
++        'int rank, int slots, int h, int64_t* trace)')
++    dispatch = replace(dispatch,'index, flags, capacity, experts, rank, slots);',
++        'index, flags, capacity, experts, rank, slots, trace);',2)
++    dispatch = replace(dispatch,'    InitSocState(); asc_init();', '''    InitSocState(); asc_init();
++#ifdef __DAV_C310_CUBE__
++    const uint32_t lane = get_block_idx() * 3;
++#else
++    const uint32_t lane = get_block_idx() * 3 + get_subblockid() + 1;
++#endif
++    Timer timer(trace, lane);
++    const auto kernelStart = timer.cycle();''')
++    dispatch = replace(dispatch,'__gm__ float* scales, Wire w)',
++        '__gm__ float* scales, Wire w, Timer& timer)')
++    dispatch = replace(dispatch,'        if (Done()) return;',
++        '        if (Done()) return;\n        const auto dispatchStart = timer.cycle();')
++    dispatch = replace(dispatch,'        sent += n;',
++        '        sent += n;\n        timer.record(12, dispatchStart, timer.cycle(), 0);')
++    dispatch = replace(dispatch,'sender.Step(symmetric, packed, packedScale, wire);',
++        'sender.Step(symmetric, packed, packedScale, wire, timer);')
++    dispatch = replace(dispatch,'__gm__ uint32_t* flags, uint32_t capacity, uint32_t experts)',
++        '__gm__ uint32_t* flags, uint32_t capacity, uint32_t experts, Timer& timer)')
++    dispatch = replace(dispatch,'        GlobalTensor<int8_t> srcQ, dstQ;',
++        '        const auto gatherStart = timer.cycle();\n        GlobalTensor<int8_t> srcQ, dstQ;')
++    dispatch = replace(dispatch,'        input.Advance(f);',
++        '        timer.record(13, gatherStart, timer.cycle(), fragment_profile::Tag(0, f.id, f.expert, worker));\n'
++        '        input.Advance(f);')
++    dispatch = replace(dispatch,'x, xs, wire, flags, capacity, experts);',
++        'x, xs, wire, flags, capacity, experts, timer);')
++    dispatch = replace(dispatch,'__gm__ uint32_t* flags, uint32_t capacity)',
++        '__gm__ uint32_t* flags, uint32_t capacity, Timer& timer)')
++    dispatch = replace(dispatch,'codes, scale, index, flags, capacity);',
++        'codes, scale, index, flags, capacity, timer);')
++    dispatch = replace(dispatch,'flags, capacity);','flags, capacity, timer);',2)
++    dispatch = replace(dispatch,'flags, capacity, base1, sequence);',
++        'flags, capacity, base1, sequence, timer);')
++    dispatch = replace(dispatch,'flags, capacity, base2, sequence);',
++        'flags, capacity, base2, sequence, timer);',2)
++    dispatch = replace(dispatch,'        return;\n    }\n    for (uint32_t bank',
++        '        timer.record(0, kernelStart, timer.cycle(), 0);\n        timer.flush();\n'
++        '        return;\n    }\n    for (uint32_t bank')
++    dispatch = replace(dispatch,'#endif\n#endif\n}\n}  // namespace liquid256::dispatch_fragment_trace',
++        '#endif\n    timer.record(0, kernelStart, timer.cycle(), 0);\n    timer.flush();\n'
++        '#endif\n}\n}  // namespace liquid256::dispatch_fragment_trace')
++    return {'liquid_dispatch_compute_trace.hpp':compute,'liquid_dispatch_trace.hpp':dispatch}
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 70316ed..7edf8f3 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -14,7 +14,7 @@ import tempfile
+ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detail=False, decode_unroll=0,
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+-             static_shape=None,dispatch_overlap=False):
++             static_shape=None,dispatch_overlap=False,dispatch_trace=False):
+     import deep_ep
+ 
+     if static_shape is not None:
+@@ -29,6 +29,8 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         raise ValueError('Fragment overlap requires fused URMA kernels')
+     if type(dispatch_overlap) is not bool or (dispatch_overlap and (not fragment_overlap or fragment_trace)):
+         raise ValueError('Streaming dispatch requires fragment overlap without fragment tracing')
++    if type(dispatch_trace) is not bool or (dispatch_trace and (not dispatch_overlap or static_shape is not None)):
++        raise ValueError('Dispatch tracing requires a separate dynamic streaming diagnostic')
+     if fragment_overlap and (trace or gmm_prefetch or gmm_activation_prefetch or decode_unroll or gmm_stages != 3):
+         raise ValueError('Fragment overlap uses its own producer and tracing path')
+     if type(trace_detail) is not bool or (trace_detail and not trace):
+@@ -87,6 +89,14 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         generated['liquid_fragment_trace.hpp'] = instrument_fragment(header.with_name('liquid_fragment.hpp').read_text())
+         source_headers.append(header.with_name('liquid_fragment_trace.hpp'))
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_TRACE=1')
++    if dispatch_trace:
++        from .int4_dispatch_trace_source import instrument as instrument_dispatch
++        inputs.extend((Path(__file__).with_name('int4_dispatch_trace_source.py'),
++                       Path(__file__).with_name('int4_fragment_source.py'),header.with_name('liquid_fragment_timer.hpp')))
++        generated.update(instrument_dispatch({name:header.with_name(name).read_text()
++            for name in ('liquid_fragment.hpp','liquid_dispatch_fragment.hpp')}))
++        source_headers.extend(header.with_name(name) for name in ('liquid_dispatch_compute_trace.hpp','liquid_dispatch_trace.hpp'))
++        flags.append('-DDEEPEP_LIQUID_DISPATCH_TRACE=1')
+     if projection_mode != 'baseline':
+         from .int4_projection_source import projection_variant
+         inputs.append(Path(__file__).with_name('int4_projection_source.py'))
+@@ -215,6 +225,9 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+             function = getattr(lib,'liquid_dispatch_'+name)
+             function.argtypes = [ctypes.c_void_p]*pointers+[ctypes.c_int]*integers
+             function.restype = None
++    if dispatch_trace:
++        lib.liquid_dispatch_mix_trace.argtypes = lib.liquid_dispatch_mix.argtypes+[ctypes.c_void_p]
++        lib.liquid_dispatch_mix_trace.restype = None
+     if fragment_trace:
+         lib.liquid_fragment_trace.argtypes = lib.liquid_fragment.argtypes + [ctypes.c_void_p]
+         lib.liquid_fragment_trace.restype = None
+diff --git a/experiments/megamoe/scripts/bench_fragment_acceptance.py b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+index 8c2499e..1e486ca 100644
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -33,16 +33,14 @@ def main():
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+-    if args.replays < 4 or any(not 1 <= bs <= 512 for bs in args.bs):
+-        parser.error('Need >=4 replays and BS in 1..512')
++    if args.replays < 5 or any(not 1 <= bs <= 512 for bs in args.bs):
++        parser.error('Need >=5 replays and BS in 1..512')
+     if args.trace and args.arms != 'fragment':
+         parser.error('Trace is a separate fragment-only diagnostic; use --arms fragment')
+     if args.profile and args.trace:
+         parser.error('Profiler is a separate diagnostic without fragment timers')
+     if args.static_shape and args.trace:
+         parser.error('Fragment scalar tracing and full fixed-shape generation are separate variants')
+-    if args.dispatch_overlap and args.trace:
+-        parser.error('Streaming dispatch tracing uses a separate device entry')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -137,7 +135,11 @@ def main():
+                         trace = None
+                         if args.trace:
+                             from deep_ep_experimental.megamoe.int4_fragment_trace import FragmentTrace,chrome_trace,overlaps
+-                            trace = FragmentTrace.create(buf)
++                            if args.dispatch_overlap:
++                                from deep_ep_experimental.megamoe.int4_dispatch_trace import DispatchTrace
++                                trace = DispatchTrace.create(buf)
++                            else:
++                                trace = FragmentTrace.create(buf)
+                             buf._plan.kernels = trace.kernels
+                             trace.reset()
+                             write(local_out/f'{bs}-{load}-trace-environment.json',dict(
+@@ -184,6 +186,8 @@ def main():
+                                 stream.synchronize()
+                                 records.append(dict(replay=replay,ranks=align.read_iteration(ref)))
+                                 write(local_out/f'{bs}-{load}-arm{arm}-raw.json',records)
++                                if trace is not None:
++                                    write(local_out/f'{bs}-{load}-arm{arm}-replay{replay}-trace-raw.json',trace.read(rank))
+                                 if args.profile: profiler.step()
+                         span_summary = None
+                         if args.profile:
+@@ -199,7 +203,11 @@ def main():
+                             events = trace.read(rank)
+                             write(local_out/f'{bs}-{load}-trace-raw.json',events)
+                             write(local_out/f'{bs}-{load}-trace-chrome.json',chrome_trace(events))
+-                            overlap = overlaps(events)
++                            if args.dispatch_overlap:
++                                from deep_ep_experimental.megamoe.int4_dispatch_trace import dispatch_overlaps
++                                overlap = dispatch_overlaps(events)
++                            else:
++                                overlap = overlaps(events)
+                             write(local_out/f'{bs}-{load}-trace-overlap.json',overlap)
+                             all_overlap = align.gather(overlap)
+                             if rank == 0:
+diff --git a/experiments/megamoe/tests/w4a8/test_dispatch_trace.py b/experiments/megamoe/tests/w4a8/test_dispatch_trace.py
+new file mode 100644
+index 0000000..f980052
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_trace.py
+@@ -0,0 +1,63 @@
++"""Dispatch overlap must use actual expansion completion, not L1 stall time."""
++import importlib.util
++import contextlib
++import io
++from pathlib import Path
++import sys
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[2]
++HEADERS = ROOT/'csrc/kernels/mega_moe_urma/int8_int4'
++
++
++class DispatchTraceTests(unittest.TestCase):
++    def module(self,name):
++        path = ROOT/f'python/deep_ep_experimental/megamoe/{name}.py'
++        self.assertTrue(path.is_file(),'Dispatch trace module is missing')
++        spec = importlib.util.spec_from_file_location(name,path)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_expansion_timer_stops_before_l1_empty_slot_wait(self):
++        generator = self.module('int4_dispatch_trace_source')
++        texts = {name:(HEADERS/name).read_text() for name in ('liquid_fragment.hpp','liquid_dispatch_fragment.hpp')}
++        generated = generator.instrument(texts)
++        compute = generated['liquid_dispatch_compute_trace.hpp']
++        begin = compute.index('const auto expandStart = timer.cycle();')
++        expand = compute.index('ExpandK256(input, output);',begin)
++        stop = compute.index('timer.record(10 + phase',expand)
++        l1 = compute.index('asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);',expand)
++        self.assertLess(begin,expand)
++        self.assertLess(stop,l1)
++        self.assertIn('WaitFlag<AscendC::HardEvent::V_MTE3>(bank);',compute[expand:stop])
++        dispatch = generated['liquid_dispatch_trace.hpp']
++        self.assertIn('timer.record(12, dispatchStart',dispatch)
++        self.assertIn('liquid_dispatch_mix_trace(',dispatch)
++
++    def test_overlap_excludes_old_submit_envelope_and_other_rank_clocks(self):
++        m = self.module('int4_dispatch_trace')
++        def e(rank,event,start,end):
++            return dict(rank=rank,event=event,start_cycle=start,end_cycle=end,fragment=0)
++        records = [e(0,'dispatch_put_submit',10,20),e(0,'weight_gmm1_submit',1,99),
++                   e(0,'decode_gmm1_complete',21,30),e(1,'decode_gmm1_complete',15,25)]
++        self.assertEqual(m.dispatch_overlaps(records)['per_rank']['0']['dispatch_decode_cycles'],0)
++        records.append(e(0,'decode_gmm2_complete',17,22))
++        self.assertEqual(m.dispatch_overlaps(records)['per_rank']['0']['dispatch_decode_cycles'],3)
++
++    def test_four_replays_are_rejected_before_npu_initialization(self):
++        spec=importlib.util.spec_from_file_location('fragment_bench',ROOT/'scripts/bench_fragment_acceptance.py')
++        bench=importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(bench)
++        with patch.object(sys,'argv',['bench','--case','case4','--output','/tmp/unused','--replays','4']), contextlib.redirect_stderr(io.StringIO()):
++            try:
++                bench.main()
++            except BaseException as error:
++                self.assertIsInstance(error,SystemExit,'Replay count must be rejected before importing NPU dependencies')
++                self.assertEqual(error.code,2)
++            else:
++                self.fail('Four replays cannot produce two retained quantile samples')
++
++
++if __name__=='__main__': unittest.main()

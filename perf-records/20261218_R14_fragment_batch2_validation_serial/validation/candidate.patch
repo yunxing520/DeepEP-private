@@ -1,0 +1,462 @@
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_batch2_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_batch2_source.py
+@@ -0,0 +1,12 @@
++"""Select two fragments while retaining the existing plain-fragment protocol."""
++
++
++def fragment_batch_variant(source, batch):
++    if type(batch) is not int or batch not in (2, 4):
++        raise ValueError('Fragment batch requires integer 2 or 4')
++    if batch == 4:
++        return source
++    anchor = 'constexpr uint32_t batchSize = 4;'
++    if source.count(anchor) != 1:
++        raise ValueError('Fragment batch source anchor changed')
++    return source.replace(anchor, 'constexpr uint32_t batchSize = 2;')
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,9 +15,13 @@
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2):
++             dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4):
+     import deep_ep
+ 
++    if type(fragment_batch) is not int or fragment_batch not in (2,4) or (fragment_batch != 4 and
++            (not (urma and fused and fragment_overlap) or trace or fragment_trace or dispatch_overlap or
++             combine_mode != 'baseline')):
++        raise ValueError('Two-fragment batch requires plain fused URMA fragment without tracing')
+     if type(combine_prefetch) is not int or combine_prefetch not in (2,4) or (combine_prefetch == 4 and
+             (combine_mode != 'simd4' or not (urma and fused) or fragment_overlap or trace)):
+         raise ValueError('Four-row Combine prefetch requires plain fused URMA SIMD4 without tracing')
+@@ -98,6 +102,11 @@
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer)}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_QUANTUM={dispatch_half_quantum}')
+     generated = {}
++    if fragment_batch != 4:
++        from .int4_fragment_batch2_source import fragment_batch_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_batch2_source.py'))
++        generated['liquid_fragment.hpp'] = fragment_batch_variant(header.with_name('liquid_fragment.hpp').read_text(),fragment_batch)
++        flags.append(f'-DDEEPEP_LIQUID_FRAGMENT_BATCH={fragment_batch}')
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -190,6 +199,8 @@
+         generated = static_sources({item.name:generated.get(item.name,item.read_text()) for item in source_headers},static_shape)
+     version = subprocess.check_output([compiler, "--version"])
+     identity = (os.path.realpath(compiler), flags, os.getenv("ASCEND_HOME_PATH"))
++    if fragment_batch != 4:
++        identity += (fragment_batch,hashlib.sha256(repr(sorted(generated.items())).encode()).hexdigest())
+     if static_shape is not None:
+         identity += (static_shape,hashlib.sha256(repr(sorted(generated.items())).encode()).hexdigest())
+     key = hashlib.sha256(b"".join(path.read_bytes() for path in inputs) + version + repr(identity).encode()).hexdigest()
+@@ -269,12 +280,13 @@
+         self.gmm_activation_prefetch = False
+         self.projection_mode = os.getenv('DEEPEP_MEGAMOE_PROJECTION_MODE', 'baseline') if fused else 'baseline'
+         self.fragment_overlap = urma and fused and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0') == '1'
++        self.fragment_batch = int(os.getenv('DEEPEP_MEGAMOE_FRAGMENT_BATCH','4')) if self.fragment_overlap else 4
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+         self.dispatch_half_quantum = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM','1')) if self.dispatch_half_producer else 1
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+-                            fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
++                            fragment_overlap=self.fragment_overlap,fragment_batch=self.fragment_batch,dispatch_overlap=self.dispatch_overlap,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -283,7 +295,7 @@
+         import copy
+         kernels = copy.copy(self)
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+-                               static_shape=shape,dispatch_overlap=self.dispatch_overlap,
++                               static_shape=shape,fragment_batch=self.fragment_batch,dispatch_overlap=self.dispatch_overlap,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -18,6 +18,40 @@
+ 
+ def write(path,value):
+     path.write_text(json.dumps(value,indent=2,ensure_ascii=False,allow_nan=False)+'\n')
++
++
++def configure_baseline(args):
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_OVERLAP'] = '1' if args.baseline_fragment else '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_BATCH'] = '4'
++    os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
++    os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
++
++
++def select_candidate(baseline,args,compiler):
++    candidate = copy.copy(baseline)
++    if args.arms != 'baseline':
++        candidate.lib = compiler(True,fused=True,fragment_overlap=args.combine_mode == 'baseline',dispatch_overlap=args.dispatch_overlap,
++                                 dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
++                                 dispatch_half_quantum=args.dispatch_half_quantum,fragment_batch=args.fragment_batch,
++                                 combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
++        candidate.fragment_overlap = args.combine_mode == 'baseline'
++        candidate.fragment_batch = args.fragment_batch
++        candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
++        candidate.dispatch_overlap = args.dispatch_overlap
++        candidate.dispatch_gather_rows = args.dispatch_gather_rows
++        candidate.dispatch_half_producer = args.dispatch_half_producer
++        candidate.dispatch_half_quantum = args.dispatch_half_quantum
++        for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
++                     'gmm','static_epilogue','static_quant','quant','decode','reduce'):
++            old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
++            new.argtypes,new.restype = old.argtypes,old.restype
++    return candidate
++
++
++def arm_identity(baseline,candidate,on):
++    selected = candidate if on else baseline
++    return dict(fragment=selected.fragment_overlap,fragment_batch=selected.fragment_batch,
++                baseline_fragment=baseline.fragment_overlap,selected_library=selected.lib._name)
+ 
+ 
+ def main():
+@@ -35,6 +69,8 @@
+     parser.add_argument('--dispatch-half-quantum',type=int,choices=(1,4,16),default=1,help='Maximum cooperative weight groups per scheduling turn')
+     parser.add_argument('--combine-mode',choices=('baseline','simd4'),default='baseline',help='Candidate final Combine math; SIMD4 keeps serial GMM scheduling')
+     parser.add_argument('--combine-prefetch',type=int,choices=(2,4),default=2,help='Candidate Combine input banks')
++    parser.add_argument('--fragment-batch',type=int,choices=(2,4),default=4,help='Candidate plain-fragment batch size')
++    parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -56,6 +92,8 @@
+         parser.error('Combine candidate requires serial scheduling without scalar tracing')
+     if args.combine_prefetch == 4 and args.combine_mode != 'simd4':
+         parser.error('Four-row prefetch requires SIMD4 Combine')
++    if (args.fragment_batch != 4 or args.baseline_fragment) and (args.trace or args.dispatch_overlap or args.combine_mode != 'baseline'):
++        parser.error('Batch comparison requires plain fragments without trace, dispatch or Combine variants')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -87,29 +125,12 @@
+             spec1=IntWeightSpec.liquid256(0,'fc1'),spec2=IntWeightSpec.liquid256(0,'fc2'),
+             smooth1=m1.npu(),smooth2=m2.npu())
+         del w1,w2
+-        os.environ['DEEPEP_MEGAMOE_FRAGMENT_OVERLAP'] = '0'
+-        os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+-        os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
++        configure_baseline(args)
+         buf = SymmBuffer(dist.group.WORLD,16*local,512,8,h,i,mma_type='int8xint4',
+                          quant_spec=weights.spec,schedule='static',control_group=control)
+         stream = buf._runtime.stream
+         baseline = buf._runtime.kernels
+-        candidate = copy.copy(baseline)
+-        if args.arms != 'baseline':
+-            candidate.lib = _compile(True,fused=True,fragment_overlap=args.combine_mode == 'baseline',dispatch_overlap=args.dispatch_overlap,
+-                                     dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+-                                     dispatch_half_quantum=args.dispatch_half_quantum,
+-                                     combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+-            candidate.fragment_overlap = args.combine_mode == 'baseline'
+-            candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+-            candidate.dispatch_overlap = args.dispatch_overlap
+-            candidate.dispatch_gather_rows = args.dispatch_gather_rows
+-            candidate.dispatch_half_producer = args.dispatch_half_producer
+-            candidate.dispatch_half_quantum = args.dispatch_half_quantum
+-            for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+-                         'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+-                old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+-                new.argtypes,new.restype = old.argtypes,old.restype
++        candidate = select_candidate(baseline,args,_compile)
+         dynamic_baseline,dynamic_candidate = baseline,candidate
+         arms = {'baseline':[False],'fragment':[True],'abba':[False,True,True,False],
+                 'baab':[True,False,False,True]}[args.arms]
+@@ -129,6 +150,7 @@
+                 dispatch_half_producer=args.dispatch_half_producer,
+                 dispatch_half_quantum=args.dispatch_half_quantum,
+                 combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch,
++                baseline_fragment=args.baseline_fragment,fragment_batch=args.fragment_batch,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -241,7 +263,7 @@
+                             if rank == 0:
+                                 write(args.output/f'{bs}-{load}-trace-summary.json',all_overlap)
+                         samples = [[record['ranks'][peer]['release_to_completion_us'] for record in records] for peer in range(16)]
+-                        report = dict(bs=bs,load=load,arm=arm,candidate=on,fragment=on and args.combine_mode == 'baseline',profile=profile,
++                        report = dict(bs=bs,load=load,arm=arm,candidate=on,**arm_identity(baseline,candidate,on),profile=profile,
+                             combine_mode=args.combine_mode if on else 'baseline',
+                             combine_prefetch=args.combine_prefetch if on else 2,
+                             dispatch_overlap=on and args.dispatch_overlap,
+--- a/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
+@@ -0,0 +1,261 @@
++"""Run actual generated Cursor/MatmulBatch against independent task oracles."""
++import importlib.util
++import ast
++import copy
++import inspect
++import json
++from pathlib import Path
++import re
++import subprocess
++import types
++
++import pytest
++
++support_spec=importlib.util.spec_from_file_location('r14_test_support',Path(__file__).with_name('test_combine_prefetch.py'))
++support=importlib.util.module_from_spec(support_spec)
++support_spec.loader.exec_module(support)
++native,load,body=support.native,support.load,support.body
++
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADER = ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp'
++
++
++def selected(batch=2):
++    assert (PY/'int4_fragment_batch2_source.py').is_file(), 'Fragment batch2 generator is missing'
++    return load('int4_fragment_batch2_source').fragment_batch_variant(HEADER.read_text(), batch)
++
++
++@pytest.mark.parametrize('h,i', [(4096,1536),(3840,1280)])
++def test_actual_cpp_tasks_cover_all_columns_and_preserve_producer_sequence(tmp_path,h,i):
++    text=selected()
++    structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    matmul=body(text,'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    matmul=matmul.replace('const uint32_t col = task % columns;',
++                         'const uint32_t col = task % columns; current={phase,f.expert,f.row,f.rows,col,base+task,0,0};')
++    mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    start=mix.index('    Cursor first, second;')
++    scheduling=mix[start:mix.index('\n#ifdef __DAV_C310_CUBE__',start)]
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize) = \d+;',text))
++    cpp=r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++#define __DAV_C310_VEC__
++uint32_t block=0;uint32_t get_block_idx(){return block;}
++namespace AscendC{template<class T>T ReadGmBypassDCache(T* p){return *p;}}
++void ensure(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
++struct Task{uint32_t phase,expert,row,rows,col,global,group,sequence;
++bool operator==(const Task& b)const{return phase==b.phase&&expert==b.expert&&row==b.row&&rows==b.rows&&
++col==b.col&&global==b.global&&group==b.group&&sequence==b.sequence;}};
++Task current;std::vector<Task> actual;
++namespace gmm{void Produce(uint8_t*,uint8_t*,uint32_t tile,uint32_t seq){
++current.group=tile%(current.phase==0?H_VALUE/256:I_VALUE/256);current.sequence=seq;actual.push_back(current);}}
++void Produce(uint8_t* a,uint8_t* b,uint32_t tile,uint32_t seq){gmm::Produce(a,b,tile,seq);}
++CONSTANTS
++STRUCTS
++MATMUL
++struct ProjectorStub{template<uint32_t phase,uint32_t N,uint32_t W,class... Args>void Run(Args...) {}};
++template<uint32_t H,uint32_t I>void run(int64_t* ends,uint32_t experts){
++int8_t *x=nullptr,*act=nullptr;uint8_t *w1=nullptr,*p1=nullptr,*w2=nullptr,*p2=nullptr;
++int32_t *d1=nullptr,*d2=nullptr;uint32_t *flags=nullptr;uint32_t capacity=9999;
++float *s1=nullptr,*s2=nullptr,*xs=nullptr,*actScale=nullptr,*outputScale=nullptr;
++int8_t* output=nullptr;int32_t* destinations=nullptr;ProjectorStub projection;
++const bool projector=false;
++SCHEDULING
++}
++int main(){
++ensure(batchSize==2,"candidate did not select two fragments");
++for(auto counts:std::vector<std::vector<uint32_t>>{{0,0,0},{1,0,8,128,256,257},
++{3584,0,1,90,511},{57344},{1},{57344},{1}}){
++std::vector<int64_t> ends;uint32_t sum=0;for(auto n:counts){sum+=n;ends.push_back(sum);}
++for(block=0;block<28;++block){actual.clear();run<H_VALUE,I_VALUE>(ends.data(),ends.size());auto peer=actual;
++actual.clear();run<H_VALUE,I_VALUE>(ends.data(),ends.size());ensure(actual==peer,"AIV/Cube producer sequence differs");
++std::vector<Task> fragments,expected;uint32_t row=0,sequence=0,bases[2]={0,0};
++for(uint32_t e=0;e<counts.size();++e){uint32_t left=counts[e];while(left){auto n=std::min(left,256U);
++fragments.push_back({0,e,row,n,0,0,0,0});row+=n;left-=n;}}
++auto add=[&](uint32_t phase,uint32_t begin,uint32_t end){uint32_t columns=phase==0?2*I_VALUE/256:H_VALUE/256;
++uint32_t groups=phase==0?H_VALUE/256:I_VALUE/256;
++for(uint32_t index=begin;index<end;++index)for(uint32_t col=0;col<columns;++col){
++uint32_t global=bases[phase]+(index-begin)*columns+col;if(global%28!=block)continue;
++for(uint32_t g=0;g<groups;++g){auto f=fragments[index];f.phase=phase;f.col=col;f.global=global;
++f.group=g;f.sequence=sequence++;expected.push_back(f);}}
++bases[phase]+=(end-begin)*columns;};
++for(uint32_t begin=0;begin<fragments.size();begin+=2){add(0,begin,std::min(begin+2U,uint32_t(fragments.size())));
++if(begin)add(1,begin-2,begin);}
++if(!fragments.empty())add(1,(fragments.size()-1)/2*2,fragments.size());
++ensure(actual==expected,"column/group skipped or wrong batch phase/owner");
++for(uint32_t s=0;s<actual.size();++s)ensure(actual[s].sequence%3==s%3,"L1 slot sequence differs");
++}}
++std::cout<<"R14_CPP_TASK_PASS 2 fragments / 28 AIC / both producers / shape / tail / replay\n";
++}
++'''
++    for key,value in dict(CONSTANTS=constants,STRUCTS=structs,MATMUL=matmul,SCHEDULING=scheduling,
++                          H_VALUE=str(h),I_VALUE=str(i)).items():cpp=cpp.replace(key,value)
++    path=tmp_path/'fragment.cpp';path.write_text(cpp)
++    subprocess.run(['c++','-std=c++17','-O2',str(path),'-o',str(path.with_suffix(''))],check=True)
++    subprocess.run([str(path.with_suffix(''))],check=True)
++
++
++def test_two_batch_generator_is_narrow_and_rejects_changed_anchor():
++    selected()
++    module=load('int4_fragment_batch2_source')
++    original=HEADER.read_text()
++    assert module.fragment_batch_variant(original,4)==original
++    assert selected()==original.replace('constexpr uint32_t batchSize = 4;','constexpr uint32_t batchSize = 2;')
++    for batch in (0,1,6,7,8,True,None,'2'):
++        with pytest.raises(ValueError):module.fragment_batch_variant(original,batch)
++    with pytest.raises(ValueError):module.fragment_batch_variant(original.replace('batchSize = 4','batchSize = 5'),2)
++    with pytest.raises(ValueError):module.fragment_batch_variant(original+original,2)
++
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_static_binary_keeps_selected_batch_and_has_separate_cache_identity(native,shape):
++    module,_=native
++    assert 'fragment_batch' in inspect.signature(module._compile).parameters, 'Native fragment batch selector is missing'
++    library=module._compile(True,fused=True,fragment_overlap=True,fragment_batch=2,static_shape=shape)
++    generated=Path(library._name).with_suffix('.sources')
++    assert 'constexpr uint32_t batchSize = 2;' in (generated/'liquid_fragment.hpp').read_text()
++    manifest=json.loads((generated/'manifest.json').read_text())
++    assert '-DDEEPEP_LIQUID_FRAGMENT_BATCH=2' in manifest['flags']
++    assert manifest['shape']==list(shape)
++    baseline=module._compile(True,fused=True,fragment_overlap=True,fragment_batch=4,static_shape=shape)
++    assert baseline._name!=library._name
++
++
++def test_runtime_and_full_shape_preserve_batch_choice(native,monkeypatch):
++    module,_=native
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','1')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_BATCH','2')
++    kernels=module.LiquidKernels(True,fused=True)
++    assert getattr(kernels,'fragment_batch',None)==2, 'Runtime lost selected fragment batch'
++    fixed=kernels.with_static_shape((4096,1536,40,448))
++    assert fixed.fragment_batch==2
++    assert 'constexpr uint32_t batchSize = 2;' in (Path(fixed.lib._name).with_suffix('.sources')/'liquid_fragment.hpp').read_text()
++
++
++def test_invalid_paths_fail_before_sdk(native):
++    module,_=native
++    assert 'fragment_batch' in inspect.signature(module._compile).parameters, 'Native fragment batch selector is missing'
++    for options in (dict(fragment_batch=2),dict(fragment_overlap=True,fragment_batch=True),
++                    dict(fragment_overlap=True,fragment_batch=7),dict(fragment_overlap=True,fragment_batch=2,dispatch_overlap=True),
++                    dict(fragment_overlap=True,fragment_batch=2,fragment_trace=True),
++                    dict(fragment_overlap=True,fragment_batch=2,combine_mode='simd4')):
++        with pytest.raises(ValueError):module._compile(True,fused=True,**options)
++
++
++def test_acceptance_reports_same_batch_as_selected_library():
++    text=(ROOT/'scripts/bench_fragment_acceptance.py').read_text()
++    assert "'--fragment-batch'" in text, 'Cold benchmark lacks fragment batch selector'
++    assert 'fragment_batch=args.fragment_batch' in text
++    assert 'candidate.fragment_batch = args.fragment_batch' in text
++    assert 'fragment_batch=selected.fragment_batch' in text
++
++
++def benchmark_helpers(module):
++    tree=ast.parse((ROOT/'scripts/bench_fragment_acceptance.py').read_text())
++    required={'configure_baseline','select_candidate','arm_identity'}
++    nodes=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in required]
++    assert {node.name for node in nodes}==required, 'Cold benchmark lacks executable control helpers'
++    import os
++    namespace=dict(os=os,copy=copy,_compile=module._compile)
++    exec(compile(ast.Module(body=nodes,type_ignores=[]),'benchmark-helpers','exec'),namespace)
++    return namespace
++
++
++@pytest.mark.parametrize('control',[False,True])
++def test_same_field_control_selects_actual_native_library_and_full_shape(native,monkeypatch,control):
++    module,_=native
++    helpers=benchmark_helpers(module)
++    args=types.SimpleNamespace(baseline_fragment=control,fragment_batch=2,arms='abba',combine_mode='baseline',
++        dispatch_overlap=False,dispatch_gather_rows=1,dispatch_half_producer=False,dispatch_half_quantum=1,
++        combine_prefetch=2)
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_BATCH','2')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_MODE','baseline')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_PREFETCH','2')
++    helpers['configure_baseline'](args)
++    baseline=module.LiquidKernels(True,fused=True)
++    candidate=helpers['select_candidate'](baseline,args,module._compile)
++    assert baseline.fragment_overlap==control and baseline.fragment_batch==4
++    assert candidate.fragment_overlap and candidate.fragment_batch==2
++    assert baseline.lib._name!=candidate.lib._name
++    for bs in (1,448):
++        a=baseline.with_static_shape((4096,1536,40,bs))
++        b=candidate.with_static_shape((4096,1536,40,bs))
++        for on in (False,True,True,False,True,False,False,True):
++            report=helpers['arm_identity'](a,b,on)
++            chosen=b if on else a
++            assert report==dict(fragment=control or on,fragment_batch=2 if on else 4,
++                baseline_fragment=control,selected_library=chosen.lib._name)
++            header=Path(chosen.lib._name).with_suffix('.sources')/'liquid_fragment.hpp'
++            if report['fragment']:
++                assert f"constexpr uint32_t batchSize = {report['fragment_batch']};" in header.read_text()
++
++
++def test_dynamic_cache_separates_batch_and_original_cache_is_unchanged(native):
++    module,_=native
++    assert 'fragment_batch' in inspect.signature(module._compile).parameters
++    a=module._compile(True,fused=True,fragment_overlap=True)
++    same=module._compile(True,fused=True,fragment_overlap=True,fragment_batch=4)
++    b=module._compile(True,fused=True,fragment_overlap=True,fragment_batch=2)
++    assert a._name==same._name and a._name!=b._name
++
++
++def test_actual_flag_planes_reset_and_have_unique_writers_across_route_changes(tmp_path):
++    text=selected()
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:batchSize|cores|maxColumns|flagStride) = \d+;',text))
++    structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    definitions='\n'.join(body(text,'__aicore__ inline __gm__ uint32_t* '+name) for name in ('TileFlag','ActFlag'))
++    mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    reset=re.search(r'for \(uint32_t line = get_block_idx\(\);[^\n]+\n\s*AscendC::WriteGmBypassDCache\([^;]+;',mix)[0]
++    cpp=r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <set>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++uint32_t block=0;uint32_t get_block_idx(){return block;}
++uint32_t *storage,total;std::vector<uint32_t> writes;
++namespace AscendC{template<class T>T ReadGmBypassDCache(T* p){return *p;}
++void WriteGmBypassDCache(uint32_t* p,uint32_t value){
++if(p<storage||p>=storage+total*32||(p-storage)%32)throw std::runtime_error("flag out of capacity plane");
++uint32_t line=(p-storage)/32;if(++writes[line]!=1)throw std::runtime_error("multiple writers");*p=value;}}
++CONSTANTS
++STRUCTS
++DEFINITIONS
++int main(){for(uint32_t local:{24,40})for(uint32_t bs:{1,448,1}){
++uint32_t capacity=(bs*128+255)/256+local;total=capacity*60;
++std::vector<uint32_t> guarded((total+2)*32,0xDEADBEEF);storage=guarded.data()+32;auto* flags=storage;
++const uint32_t lines=capacity*(32+cores);writes.assign(total,0);
++for(block=0;block<28;++block){RESET}
++for(auto n:writes)if(n!=1)throw std::runtime_error("missing replay reset");
++for(uint32_t index=0;index<32;++index)if(guarded[index]!=0xDEADBEEF||guarded[guarded.size()-1-index]!=0xDEADBEEF)
++throw std::runtime_error("guard was overwritten");
++for(uint32_t route=0;route<3;++route){std::vector<int64_t> ends(local);uint32_t sum=0;
++for(uint32_t e=0;e<local;++e){uint32_t n=route==0?(e==local-1?bs*128:0):route==1?
++(bs*128/local+(e<bs*128%local)):((e==0?bs*128-1:0)+(e==local-1));sum+=n;ends[e]=sum;}
++writes.assign(total,0);Cursor cursor;Batch batch;std::set<uint32_t*> addresses;
++while(cursor.Next(ends.data(),local,batch))for(uint32_t index=0;index<batch.count;++index){auto f=batch.items[index];
++for(uint32_t phase=0;phase<2;++phase)for(uint32_t col=0;col<(phase==0?12:16);++col){
++auto* p=TileFlag(flags,f.id,phase,col);if(!addresses.insert(p).second)throw std::runtime_error("tile flag aliases");
++AscendC::WriteGmBypassDCache(p,1);}
++for(uint32_t worker=0;worker<std::min(f.rows,28U);++worker){auto* p=ActFlag(flags,capacity,f.id,worker);
++if(!addresses.insert(p).second)throw std::runtime_error("activation flag aliases");AscendC::WriteGmBypassDCache(p,1);}
++for(uint32_t worker=0;worker<std::min(f.rows,28U);++worker)
++if(writes[(ActFlag(flags,capacity,f.id,worker)-storage)/32]!=1)throw std::runtime_error("consumer lacks writer");
++}}
++}std::cout<<"R14_CPP_FLAGS_PASS disjoint planes / replay reset / single expert / 1-448-1\n";}
++'''
++    for key,value in dict(CONSTANTS=constants,STRUCTS=structs,DEFINITIONS=definitions,RESET=reset).items():cpp=cpp.replace(key,value)
++    path=tmp_path/'flags.cpp';path.write_text(cpp)
++    subprocess.run(['c++','-std=c++17','-O2',str(path),'-o',str(path.with_suffix(''))],check=True)
++    subprocess.run([str(path.with_suffix(''))],check=True)
+--- a/experiments/megamoe/tests/w4a8/test_combine_prefetch.py
++++ b/experiments/megamoe/tests/w4a8/test_combine_prefetch.py
+@@ -226,7 +226,7 @@
+     assert "'--combine-prefetch'" in text
+     assert "fragment_overlap=args.combine_mode == 'baseline'" in text
+     assert 'combine_mode=args.combine_mode' in text and 'combine_prefetch=args.combine_prefetch' in text
+-    assert "candidate=on,fragment=on and args.combine_mode == 'baseline'" in text
++    assert "candidate=on,**arm_identity(baseline,candidate,on)" in text
+     assert "combine_mode=args.combine_mode if on else 'baseline'" in text
+     assert 'combine_prefetch=args.combine_prefetch if on else 2' in text
+     golden=(ROOT/'tests/w4a8/liquid_ep16.py').read_text()

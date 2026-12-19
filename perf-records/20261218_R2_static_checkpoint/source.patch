@@ -1,0 +1,704 @@
+diff --git a/experiments/megamoe/docs/fragment-overlap-plan-20261217.md b/experiments/megamoe/docs/fragment-overlap-plan-20261217.md
+index 7a66d58..a6264d5 100644
+--- a/experiments/megamoe/docs/fragment-overlap-plan-20261217.md
++++ b/experiments/megamoe/docs/fragment-overlap-plan-20261217.md
+@@ -33,6 +33,18 @@
+ - [x] 记录完整候选代码、原始数据、对照和未完成项；提交并推送。均衡回退和 P99 收益一起保留。
+ - [ ] 补齐完整 StaticKernel、真实算子 span 和 78 点扫描后，才能完成范式验收；当前端点数字标为旧口径。
+ 
++## R1.5：固定 shape 与真实算子 span
++
++**Files:** 新增 `python/deep_ep_experimental/megamoe/int4_static_source.py`、`tests/w4a8/test_static_shape.py`；修改 `int4_native.py`、`bench_fragment_acceptance.py`。生成头文件留在编译缓存，源头和编译身份写入本轮记录。
++
++- [x] 先写 CPU 测试，验证 case3/case4、BS 1/448 的生成内核不再接收形状参数，Wire 只保留动态 rank，GMM1/GMM2 各有固定 N/K，fragment capacity 固定；缺少模块时断言失败。
++- [x] 实现 `static_sources(headers, (H,I,local,BS))`：保留主机 ABI，移除被测设备内核及 SIMT 边界的形状参数，用 constexpr 或模板常量替代。设备上的路由、mask、专家累计行数、peer epoch 保持逐 replay 更新。
++- [x] 编译缓存身份加入完整 shape、生成源码和生成器版本；同一 shape 的基线和 fragment 使用同样的固定通信与量化版本。不同 BS 不复用二进制。
++- [x] 运行 CPU 绿测和 NPU 两 case/两个快速点的编译；运行独立整数参考 Golden，包含 mask、空专家及 graph 路由变化。
++- [x] 在独立 profiler 会话中捕获含 L2/ICache/A5 的图，读取实际导出字段，按首个路由任务到最后 combine 任务计算每 rank/replay 算子 span。保存准备任务和被测任务边界，不把 A5 放行到完成当作算子 span。首个会话汇总写出失败，16 rank × 8 replay 的原始数据已恢复并归档。
++- [ ] 按标准重新测两个方向的快速点，并记录固定 shape 的源码/二进制身份、profiler 原始输出、精度及逐项验收。未取得所需证据时仍标为“未按范式验收”。
++- [ ] 将所有本轮代码和成功/失败证据提交并推送，再继续 R2。
++
+ ## R2：dispatch 与权重展开
+ 
+ ### R1 trace：与性能路径分开采集
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 2974f2c..d6e49b2 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -13,9 +13,16 @@ import tempfile
+ 
+ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detail=False, decode_unroll=0,
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+-             gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False):
++             gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
++             static_shape=None):
+     import deep_ep
+ 
++    if static_shape is not None:
++        from .int4_static_source import validate_shape
++        validate_shape(static_shape)
++        if not (urma and fused) or any((trace,fragment_trace,gmm_prefetch,gmm_activation_prefetch,decode_unroll)) or \
++                gmm_stages != 3 or projection_mode != 'baseline' or combine_mode != 'baseline':
++            raise ValueError('Fixed-shape kernels require plain fused URMA or fragment overlap')
+     if type(fragment_trace) is not bool or (fragment_trace and not fragment_overlap):
+         raise ValueError('Fragment tracing requires fragment overlap')
+     if type(fragment_overlap) is not bool or (fragment_overlap and not (urma and fused)):
+@@ -139,8 +146,15 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         generated.setdefault(header.name, header.read_text())
+         for name in ('liquid_gmm.hpp', 'liquid_gmm_pipeline.hpp') if trace else ('liquid_gmm.hpp',):
+             generated[name] = activation_prefetch_variant(name, generated.get(name, header.with_name(name).read_text()))
++    if static_shape is not None:
++        from .int4_static_source import static_sources
++        inputs.append(Path(__file__).with_name('int4_static_source.py'))
++        flags.append('-DDEEPEP_LIQUID_FIXED_SHAPE=1')
++        generated = static_sources({item.name:generated.get(item.name,item.read_text()) for item in source_headers},static_shape)
+     version = subprocess.check_output([compiler, "--version"])
+     identity = (os.path.realpath(compiler), flags, os.getenv("ASCEND_HOME_PATH"))
++    if static_shape is not None:
++        identity += (static_shape,hashlib.sha256(repr(sorted(generated.items())).encode()).hexdigest())
+     key = hashlib.sha256(b"".join(path.read_bytes() for path in inputs) + version + repr(identity).encode()).hexdigest()
+     cache = Path(os.getenv("DEEPEP_MEGAMOE_INT4_CACHE", "~/.cache/deep_ep/int4")).expanduser().resolve()
+     cache.mkdir(parents=True, exist_ok=True)
+@@ -158,6 +172,15 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+                         for name, content in generated.items():
+                             (Path(scratch) / name).write_text(content)
+                     source.write_text("".join(f'#include "{item.name}"\n' for item in source_headers))
++                    if static_shape is not None:
++                        import json
++                        saved = target.with_suffix('.sources')
++                        saved.mkdir(exist_ok=True)
++                        for item in Path(scratch).iterdir():
++                            if item.is_file(): shutil.copy2(item,saved/item.name)
++                        (saved/'manifest.json').write_text(json.dumps(dict(shape=static_shape,compiler=compiler,
++                            flags=flags,headers={name:hashlib.sha256(content.encode()).hexdigest()
++                                               for name,content in generated.items()}),indent=2)+'\n')
+                     library = source.with_suffix(".so")
+                     subprocess.run(
+                         [compiler, *flags, "-I", str(header.parent), str(source), "-o", str(library)],
+@@ -184,6 +207,9 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+     if fragment_trace:
+         lib.liquid_fragment_trace.argtypes = lib.liquid_fragment.argtypes + [ctypes.c_void_p]
+         lib.liquid_fragment_trace.restype = None
++    if static_shape is not None:
++        from .int4_static_source import StaticLibrary
++        return StaticLibrary(lib,static_shape)
+     return lib
+ 
+ 
+@@ -198,6 +224,17 @@ class LiquidKernels:
+         self.fragment_overlap = urma and fused and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0') == '1'
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,fragment_overlap=self.fragment_overlap)
+ 
++    def with_static_shape(self,shape):
++        import copy
++        kernels = copy.copy(self)
++        kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,static_shape=shape)
++        for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
++                     'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
++            if name == 'fragment' and not self.fragment_overlap: continue
++            old,new = getattr(self.lib,'liquid_'+name),getattr(kernels.lib,'liquid_'+name)
++            new.argtypes,new.restype = old.argtypes,old.restype
++        return kernels
++
+     def quantize(self, x, smooth=None):
+         import torch
+ 
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_operator_span.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_operator_span.py
+new file mode 100644
+index 0000000..607b65d
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_operator_span.py
+@@ -0,0 +1,68 @@
++"""Read actual CANN task boundaries without including preparation or endpoints."""
++import argparse
++import csv
++from decimal import Decimal,InvalidOperation
++import json
++from pathlib import Path
++
++
++def operator_spans(rows,*,replays):
++    if type(replays) is not int or replays < 1: raise ValueError('Expected positive replay count')
++    tasks = []
++    devices = set()
++    for row in rows:
++        name = row.get('Op Name',row.get('Name',''))
++        if not name: raise ValueError('Missing profiler task name')
++        try:
++            start = Decimal(row.get('Task Start Time(us)',row.get('Start Time(us)','')).strip())
++            duration = Decimal(row.get('Task Duration(us)',row.get('Duration(us)','')).strip())
++        except (InvalidOperation,AttributeError):
++            raise ValueError('Missing or invalid profiler timestamp') from None
++        if not start.is_finite() or not duration.is_finite() or duration < 0:
++            raise ValueError('Non-finite or negative profiler duration')
++        devices.add(row.get('Device_id'))
++        tasks.append(dict(name=name,start=start,end=start+duration,raw=dict(row)))
++    if len(devices) != 1: raise ValueError('Task table must contain exactly one rank/device')
++    tasks.sort(key=lambda task:task['start'])
++    routes = [index for index,task in enumerate(tasks) if 'LiquidRoute' in task['name']]
++    if len(routes) != replays: raise ValueError(f'Expected {replays} route tasks, found {len(routes)}')
++    result = []
++    previous_end = -1
++    for replay,index in enumerate(routes):
++        stop = routes[replay+1] if replay+1 < len(routes) else len(tasks)
++        stream = tasks[index]['raw'].get('Stream ID')
++        segment = [task for task in tasks[index:stop] if task['raw'].get('Stream ID') == stream]
++        combines = [task for task in segment if 'LiquidCombine' in task['name']]
++        if len(combines) != 1: raise ValueError(f'Replay {replay} has {len(combines)} combine tasks')
++        combine = combines[0]
++        first = tasks[index]
++        if combine['end'] < first['end']: raise ValueError('Combine completes before the first route')
++        measured = [task for task in segment if first['start'] <= task['start'] <= combine['start']]
++        if any('Clock' in task['name'] or 'Flush' in task['name'] for task in measured):
++            raise ValueError('Preparation or endpoint task lies inside the operator')
++        preparation = [task['name'] for task in tasks[previous_end+1:index]
++                       if task['raw'].get('Stream ID') == stream and 'FinishClock' not in task['name']]
++        previous_end = tasks.index(combine)
++        result.append(dict(replay=replay,retained=replay>=3,device=next(iter(devices)),stream=stream,
++            operator_span_us=float(combine['end']-first['start']),first_task=first['name'],last_task=combine['name'],
++            first_task_start_us=str(first['start']),last_task_end_us=str(combine['end']),
++            preparation_tasks=preparation,task_count=len(measured),
++            tasks=[task['raw'] for task in measured],measurement='First route task start to last combine task end'))
++    return result
++
++
++def read_table(path):
++    with Path(path).open() as handle: return list(csv.DictReader(handle))
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('csv',type=Path)
++    parser.add_argument('--replays',type=int,default=8)
++    parser.add_argument('--output',type=Path,required=True)
++    args = parser.parse_args()
++    result = operator_spans(read_table(args.csv),replays=args.replays)
++    args.output.write_text(json.dumps(dict(source=str(args.csv),samples=result),indent=2)+'\n')
++
++
++if __name__ == '__main__': main()
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_static_source.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_static_source.py
+new file mode 100644
+index 0000000..300863d
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_static_source.py
+@@ -0,0 +1,215 @@
++"""Fixed-shape device variants; replay routing and peer epochs remain data.
++
++The C ABI is unchanged. Shape guards reject calls for a different binary.
++Generated headers and their hashes are retained beside the compiled library.
++"""
++import re
++
++
++def validate_shape(shape):
++    if (not isinstance(shape,tuple) or len(shape) != 4 or
++        any(type(value) is not int for value in shape) or
++        shape[:3] not in ((3840,1280,24),(4096,1536,40)) or not 1 <= shape[3] <= 512):
++        raise ValueError('Static shape requires (H,I,local,BS) for case3/case4 and BS 1..512')
++    return shape
++
++
++def _replace(source, old, new, count=1):
++    if source.count(old) != count:
++        raise ValueError(f'Static shape source anchor changed: {old[:100]!r}')
++    return source.replace(old,new)
++
++
++def _end(source,start,opening='(',closing=')'):
++    depth = 0
++    for index in range(start,len(source)):
++        if source[index] == opening: depth += 1
++        elif source[index] == closing:
++            depth -= 1
++            if depth == 0: return index
++    raise ValueError('Unbalanced source while specializing a fixed shape')
++
++
++def _args(source):
++    # Arguments in the supported launch sites contain casts, braces and templates.
++    result,depth,start = [],0,0
++    for index,char in enumerate(source):
++        if char in '({[<': depth += 1
++        elif char in ')}]>': depth -= 1
++        elif char == ',' and depth == 0:
++            result.append(source[start:index].strip())
++            start = index+1
++    result.append(source[start:].strip())
++    return result
++
++
++def _freeze(source,name,constants):
++    """Remove formal dimensions and matching call arguments, including VF_CALL."""
++    pattern = re.compile(r'(Simt::VF_CALL<'+name+r'(?:<[^<>]*>)?>|\b'+name+
++                         r'(?:<[^<>]*>)?(?:<<<[^;\n]*?>>>)?)\s*\(')
++    sites = []
++    definition = None
++    for match in pattern.finditer(source):
++        start = match.end()-1
++        stop = _end(source,start)
++        params = _args(source[start+1:stop])
++        following = source[stop+1:].lstrip()
++        is_definition = following.startswith('{')
++        if is_definition:
++            if definition is not None: raise ValueError(f'Duplicate definition: {name}')
++            indices = {index for index,param in enumerate(params)
++                       if param.rsplit(' ',1)[-1] in constants}
++            if len(indices) != len(constants): raise ValueError(f'Missing dimensions: {name}')
++            definition = (indices,len(params))
++        sites.append((match.group(1),start,stop,params,is_definition))
++    if definition is None: raise ValueError(f'Missing static kernel/helper: {name}')
++    indices,total = definition
++    edits = []
++    for prefix,start,stop,params,is_definition in sites:
++        extra = int(prefix.startswith('Simt::VF_CALL<'))
++        if len(params) != total+extra:
++            raise ValueError(f'Argument count changed for {name}: {len(params)} != {total+extra}')
++        kept = [param for index,param in enumerate(params) if index-extra not in indices]
++        edits.append((start+1,stop,', '.join(kept)))
++        if is_definition:
++            brace = source.index('{',stop+1)
++            declarations = ''.join(f'\n    constexpr {kind} {key} = {value};'
++                                   for key,(kind,value) in constants.items())
++            edits.append((brace+1,brace+1,declarations))
++    for start,stop,value in sorted(edits,reverse=True): source = source[:start]+value+source[stop:]
++    return source
++
++
++def _body(source,name,body):
++    match = re.search(r'\b'+name+r'\(',source)
++    if match is None: raise ValueError(f'Missing host entry: {name}')
++    stop = _end(source,match.end()-1)
++    brace = source.index('{',stop)
++    last = _end(source,brace,'{','}')
++    return source[:brace+1]+'\n'+body+'\n'+source[last:]
++
++
++def static_sources(headers,shape):
++    h,i,local,bs = validate_shape(shape)
++    slots,experts,capacity = bs*8,local*16,(bs*128+255)//256+local
++    result = dict(headers)
++    for name in ('liquid.hpp','liquid_gmm.hpp','exchange.hpp'):
++        if name not in result: raise ValueError(f'Missing static source {name}')
++    dims = dict(experts=('int',experts),slots=('int',slots),width=('int',h))
++    text = result['exchange.hpp']
++    wire_start = text.index('struct Wire {')
++    wire_stop = text.index('\n};',wire_start)+3
++    wire = text[wire_start:wire_stop]
++    for name,value in (('slots',slots),('width',h),('local',local)):
++        wire = _replace(wire,f'    int {name};',f'    static constexpr int {name} = {value};')
++    text = text[:wire_start]+wire+text[wire_stop:]
++    text = _replace(text,'Wire w{rank, slots, width, local};','Wire w{rank};',4)
++    for name in ('LiquidRoute','LiquidPackDispatch','LiquidSmoothDispatch'):
++        keys = ('experts','slots') if name == 'LiquidRoute' else ('experts','slots','width')
++        text = _freeze(text,name,{key:dims[key] for key in keys})
++    for name in ('RouteSmall','RouteLarge'):
++        text = _freeze(text,name,{key:dims[key] for key in ('experts','slots')})
++    text = _freeze(text,'PackDispatch',dict(experts=('int',experts),slots=('int',slots),words=('int',h//4)))
++    text = _freeze(text,'CopyToken',dict(words=('int',h//4)))
++    text = _freeze(text,'BuildMap',dict(slots=('int',slots),local=('int',local)))
++    text = _freeze(text,'MoveRows',dict(slots=('int',slots),local=('int',local),width=('int',h//4)))
++    text = _freeze(text,'SmoothRow',dict(vectors=('uint16_t',h//64)))
++    result['exchange.hpp'] = text
++
++    text = result['liquid.hpp']
++    for name in ('QuantRow','LiquidQuantRow'):
++        text = _freeze(text,name,dict(count=('int',f'stage == Input ? {bs} : {local}')))
++    text = _replace(text,'template <int stage>\n__global__ __aicore__ void LiquidProjection',
++                    'template <int stage, int staticWidth>\n__global__ __aicore__ void LiquidProjection')
++    text = _freeze(text,'LiquidProjection',dict(count=('int',local),width=('int','staticWidth')))
++    text = text.replace('LiquidProjection<Activation>','LiquidProjection<Activation, '+str(i)+'>')
++    text = text.replace('LiquidProjection<Return>','LiquidProjection<Return, '+str(h)+'>')
++    text = _body(text,'liquid_static_quant',
++        f'    LiquidQuantRow<Input, {h}><<<blocks, nullptr, stream>>>(\n'
++        '        x, nullptr, nullptr, nullptr, nullptr, nullptr, smooth, q, s, nullptr);')
++    if bs <= 10:
++        body = (f'    if (smooth != nullptr) LiquidQuantRow<Activation, {i}><<<blocks, nullptr, stream>>>(\n'
++                '        nullptr, dot, channels, rowScales, expertIds, ends, smooth, q, s, nullptr);\n'
++                f'    else LiquidQuantRow<Return, {h}><<<blocks, nullptr, stream>>>(\n'
++                '        nullptr, dot, channels, rowScales, expertIds, ends, nullptr, q, s, destinations);')
++    else:
++        body = (f'    if (smooth != nullptr) row_quant::LiquidProjection<Activation, {i}><<<blocks, nullptr, stream>>>(\n'
++                '        dot, channels, rowScales, expertIds, ends, smooth, q, s, destinations);\n'
++                f'    else row_quant::LiquidProjection<Return, {h}><<<blocks, nullptr, stream>>>(\n'
++                '        dot, channels, rowScales, expertIds, ends, nullptr, q, s, destinations);')
++    result['liquid.hpp'] = _body(text,'liquid_static_epilogue',body)
++
++    text = result['liquid_gmm.hpp']
++    start = text.index('extern "C" __global__ __aicore__ void LiquidGmm(')
++    brace = text.index('{',start)
++    last = _end(text,brace,'{','}')+1
++    kernel = text[start:last]
++    copies = []
++    for phase,n,k in ((1,2*i,h),(2,h,i)):
++        copy = kernel.replace('LiquidGmm(',f'LiquidGmm{phase}(')
++        copy = _freeze(copy,f'LiquidGmm{phase}',dict(experts=('uint32_t',local),n=('uint32_t',n),k=('uint32_t',k)))
++        copies.append(copy)
++    text = text[:start]+'\n\n'.join(copies)+text[last:]
++    result['liquid_gmm.hpp'] = _body(text,'liquid_gmm',
++        f'    if (n == {2*i}) liquid256::gmm::LiquidGmm1<<<28, nullptr, stream>>>(x, packed, params, ends, dot);\n'
++        '    else liquid256::gmm::LiquidGmm2<<<28, nullptr, stream>>>(x, packed, params, ends, dot);')
++    if 'liquid_fragment.hpp' in result:
++        text = _freeze(result['liquid_fragment.hpp'],'LiquidFragment',
++                       dict(capacity=('uint32_t',capacity),experts=('uint32_t',local)))
++        result['liquid_fragment.hpp'] = _body(text,'liquid_fragment',
++            f'    liquid256::fragment::LiquidFragment<{h}, {i}><<<28, nullptr, stream>>>(x, xs, ends, w1, p1, s1,\n'
++            '        w2, p2, s2, smooth, d1, d2, act, actScale, output, outputScale, destinations, flags);')
++    return result
++
++
++def check_static_call(name,args,shape):
++    h,i,local,bs = validate_shape(shape)
++    slots,experts = bs*8,local*16
++    valid = True
++    if name == 'liquid_route': valid = args[-3:-1] == (experts,slots) and args[-1] in (4,8)
++    elif name in ('liquid_pack_dispatch','liquid_smooth_dispatch'): valid = args[-3:] == (experts,slots,h)
++    elif name in ('liquid_send','liquid_move'):
++        rank,s,width,count,phase = args[-5:]
++        valid = 0 <= rank < 16 and (s,width,count) == (slots,h,local) and phase in ((0,1) if name == 'liquid_send' else (0,1,2))
++    elif name in ('liquid_map','liquid_combine'):
++        rank,s,width,count = args[-4:]
++        valid = 0 <= rank < 16 and (s,width,count) == (slots,h,local)
++    elif name == 'liquid_gmm': valid = args[-3:] in ((local,2*i,h),(local,h,i))
++    elif name == 'liquid_static_quant': valid = args[-2:] == (bs,h)
++    elif name == 'liquid_static_epilogue': valid = args[-3:] in ((local,i,int(bs>10)),(local,h,int(bs>10)))
++    elif name == 'liquid_fragment': valid = args[-3:] == ((bs*128+255)//256+local,local,h)
++    if not valid: raise ValueError(f'{name} arguments do not match compiled static shape {shape}')
++
++
++class _StaticFunction:
++    def __init__(self,function,name,shape):
++        self.function,self.name,self.shape = function,name,shape
++
++    def __call__(self,*args):
++        check_static_call(self.name,args,self.shape)
++        return self.function(*args)
++
++    @property
++    def argtypes(self): return self.function.argtypes
++
++    @argtypes.setter
++    def argtypes(self,value): self.function.argtypes = value
++
++    @property
++    def restype(self): return self.function.restype
++
++    @restype.setter
++    def restype(self,value): self.function.restype = value
++
++
++class StaticLibrary:
++    def __init__(self,library,shape):
++        self.library,self.static_shape = library,validate_shape(shape)
++        self._name = library._name
++
++    def __getattr__(self,name):
++        function = getattr(self.library,name)
++        if not name.startswith('liquid_'): return function
++        wrapped = _StaticFunction(function,name,self.static_shape)
++        setattr(self,name,wrapped)
++        return wrapped
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+index 6135bb6..469800c 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import ctypes
++import os
+ 
+ from .int4_native import LiquidKernels
+ from .int4_runtime import SMALL_BATCHES
+@@ -52,6 +53,8 @@ class UrmaPlan:
+         self.small = bs in SMALL_BATCHES
+         self.base = require_native("integer URMA").megamoe_workspace_address(buf._runtime.native)
+         self.kernels = buf._runtime.kernels
++        if os.getenv('DEEPEP_MEGAMOE_STATIC_SHAPE','0') == '1':
++            self.kernels = self.kernels.with_static_shape((buf.hidden,buf.intermediate_hidden,self.local,bs))
+         self.device = buf._device
+         self.workspace_bytes = 0
+         if not self.kernels.fused:
+diff --git a/experiments/megamoe/scripts/bench_fragment_acceptance.py b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+index c268ed6..67e57a1 100644
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -4,6 +4,7 @@ The endpoint is release-to-completion, including stream launch gaps. Keep this
+ separate from the profiler's true operator span and final acceptance status.
+ """
+ import argparse
++import contextlib
+ import copy
+ import ctypes
+ import gc
+@@ -26,6 +27,8 @@ def main():
+     parser.add_argument('--load',choices=('balanced','p99','both'),default='both')
+     parser.add_argument('--arms',choices=('baseline','fragment','abba','baab'),default='abba')
+     parser.add_argument('--trace',action='store_true',help='Independent instrumented fragment diagnostic only')
++    parser.add_argument('--static-shape',action='store_true',help='Compile both arms for each complete case/BS shape')
++    parser.add_argument('--profile',action='store_true',help='Collect an independent NPU task timeline for every arm')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -33,6 +36,10 @@ def main():
+         parser.error('Need >=4 replays and BS in 1..512')
+     if args.trace and args.arms != 'fragment':
+         parser.error('Trace is a separate fragment-only diagnostic; use --arms fragment')
++    if args.profile and args.trace:
++        parser.error('Profiler is a separate diagnostic without fragment timers')
++    if args.static_shape and args.trace:
++        parser.error('Fragment scalar tracing and full fixed-shape generation are separate variants')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -77,6 +84,7 @@ def main():
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+                 new.argtypes,new.restype = old.argtypes,old.restype
++        dynamic_baseline,dynamic_candidate = baseline,candidate
+         arms = {'baseline':[False],'fragment':[True],'abba':[False,True,True,False],
+                 'baab':[True,False,False,True]}[args.arms]
+         props = torch.npu.get_device_properties(rank)
+@@ -90,11 +98,20 @@ def main():
+                 l2_addresses=[t.data_ptr() for t in (l2.source,l2.destination,l2.cmo)],calibration=calibration,
+                 standard_sha256=hashlib.sha256((Path(__file__).parents[1]/'docs/acceptance-standard-snapshot.md').read_bytes()).hexdigest(),
+                 baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+-                diagnostic_only=args.trace,
+-                superkernel=False,static_kernel='Candidate H/I template fixed; complete baseline static-shape audit pending',
++                diagnostic_only=args.trace or args.profile,
++                superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
++                    'Candidate H/I template fixed; complete baseline static-shape audit pending',
+                 measurement='A5 release to same-stream completion; includes launch gaps',
+                 acceptance='待验收：真实算子 span 与完整 StaticKernel 证据未完成'))
+             for bs in args.bs:
++                if args.static_shape:
++                    shape = (h,i,local,bs)
++                    baseline = dynamic_baseline.with_static_shape(shape)
++                    candidate = dynamic_candidate.with_static_shape(shape) if args.arms != 'baseline' else baseline
++                    write(local_out/f'{bs}-static-shape.json',dict(shape=shape,baseline_library=baseline.lib._name,
++                        candidate_library=candidate.lib._name,shape_guards=True,
++                        generated_source_manifests=[str(Path(k.lib._name).with_suffix('.sources')/'manifest.json')
++                                                    for k in (baseline,candidate)]))
+                 for load in (('balanced','p99') if args.load == 'both' else (args.load,)):
+                     routes = make_routes(bs,local,load,seed=20261217)
+                     ids = torch.tensor(routes[rank],dtype=torch.int32)
+@@ -145,12 +162,33 @@ def main():
+                             align.finish()
+                         stream.synchronize()
+                         records = []
+-                        for replay in range(args.replays):
+-                            ref = align.next_deadline()
+-                            graph.replay()
+-                            stream.synchronize()
+-                            records.append(dict(replay=replay,ranks=align.read_iteration(ref)))
+-                            write(local_out/f'{bs}-{load}-arm{arm}-raw.json',records)
++                        profiler = contextlib.nullcontext()
++                        if args.profile:
++                            from torch_npu.profiler import ProfilerActivity,profile as npu_profile,tensorboard_trace_handler,schedule
++                            from torch_npu.profiler import _ExperimentalConfig,ProfilerLevel,AiCMetrics
++                            profiler = npu_profile(activities=[ProfilerActivity.NPU],
++                                schedule=schedule(wait=0,warmup=0,active=args.replays,repeat=1),
++                                experimental_config=_ExperimentalConfig(profiler_level=ProfilerLevel.Level0,
++                                    aic_metrics=AiCMetrics.AiCoreNone,data_simplification=False),
++                                on_trace_ready=tensorboard_trace_handler(str(local_out/f'{bs}-{load}-arm{arm}-profiler'),
++                                    worker_name=f'rank{rank:02d}',analyse_flag=True,async_mode=False))
++                        with profiler:
++                            for replay in range(args.replays):
++                                ref = align.next_deadline()
++                                graph.replay()
++                                stream.synchronize()
++                                records.append(dict(replay=replay,ranks=align.read_iteration(ref)))
++                                write(local_out/f'{bs}-{load}-arm{arm}-raw.json',records)
++                                if args.profile: profiler.step()
++                        span_summary = None
++                        if args.profile:
++                            from deep_ep_experimental.megamoe.int4_operator_span import operator_spans,read_table
++                            tables = list((local_out/f'{bs}-{load}-arm{arm}-profiler').rglob('op_summary_*.csv'))
++                            if len(tables) != 1: raise RuntimeError(f'Expected one CANN op summary, got {tables}')
++                            spans = operator_spans(read_table(tables[0]),replays=args.replays)
++                            write(local_out/f'{bs}-{load}-arm{arm}-operator-spans.json',dict(source=str(tables[0]),samples=spans))
++                            all_spans = align.gather([span['operator_span_us'] for span in spans])
++                            span_summary = summarize(all_spans)
+                         correct = align.gather(torch.equal(y.cpu(),expected))
+                         if trace is not None:
+                             events = trace.read(rank)
+@@ -163,11 +201,13 @@ def main():
+                                 write(args.output/f'{bs}-{load}-trace-summary.json',all_overlap)
+                         samples = [[record['ranks'][peer]['release_to_completion_us'] for record in records] for peer in range(16)]
+                         report = dict(bs=bs,load=load,arm=arm,fragment=on,profile=profile,
+-                            diagnostic_only=args.trace,
++                            diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
++                            baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),
++                            operator_span_summary=span_summary,
+                             preparation=['L2 full read','D2D independent copy','CMO unrelated buffer','CMO activation only',
+                                          '16384 NOPs','A5 deadline','MegaMoE','completion endpoint'],
+-                            acceptance='未按范式验收：StaticKernel全链路/真实算子span尚未完成')
++                            acceptance='待验收：真实算子span与StaticKernel二进制证据需单独核验')
+                         write(local_out/f'{bs}-{load}-arm{arm}-summary.json',report)
+                         if not all(correct): raise AssertionError('Graph result failed after repeated replay')
+                         if rank == 0: print(json.dumps(report,ensure_ascii=False),flush=True)
+diff --git a/experiments/megamoe/tests/w4a8/test_operator_span.py b/experiments/megamoe/tests/w4a8/test_operator_span.py
+new file mode 100644
+index 0000000..3353b1f
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_operator_span.py
+@@ -0,0 +1,55 @@
++"""Synthetic CANN rows verify true boundaries and replay completeness."""
++import importlib.util
++from pathlib import Path
++import unittest
++
++SOURCE = Path(__file__).resolve().parents[2]/'python/deep_ep_experimental/megamoe/int4_operator_span.py'
++
++
++def row(name,start,duration,device='0'):
++    return {'Device_id':device,'Op Name':name,'Task Start Time(us)':str(start),
++            'Task Duration(us)':str(duration),'Task Type':'AI_VECTOR_CORE'}
++
++
++class OperatorSpanTests(unittest.TestCase):
++    def module(self):
++        self.assertTrue(SOURCE.is_file(),'True operator span parser is missing')
++        spec = importlib.util.spec_from_file_location('operator_span',SOURCE)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_span_excludes_l2_icache_alignment_and_finish(self):
++        rows = [row('spot_l2_read_flush',0,30),row('FlushICache',35,8),row('SleepClock',50,200),
++                row('LiquidRoute',260,3),row('LiquidSend',268,7),row('LiquidFragment',280,40),
++                row('LiquidCombine',330,5),row('FinishClock',350,1)]
++        result = self.module().operator_spans(rows,replays=1)
++        self.assertEqual(result[0]['operator_span_us'],75)
++        self.assertEqual(result[0]['first_task'],'LiquidRoute')
++        self.assertEqual(result[0]['last_task'],'LiquidCombine')
++        self.assertEqual(result[0]['preparation_tasks'],['spot_l2_read_flush','FlushICache','SleepClock'])
++
++    def test_replay_order_uses_timestamps_and_retains_discarded_samples(self):
++        rows = []
++        for replay in range(5):
++            rows.extend((row('LiquidRoute',1000*replay,3),row('LiquidCombine',1000*replay+20+replay,2)))
++        result = self.module().operator_spans(list(reversed(rows)),replays=5)
++        self.assertEqual([value['operator_span_us'] for value in result],[22,23,24,25,26])
++        self.assertEqual([value['retained'] for value in result],[False,False,False,True,True])
++
++    def test_large_timestamps_keep_sub_microsecond_precision(self):
++        rows = [row('LiquidRoute','1234567890123456.123',1),
++                row('LiquidCombine','1234567890123466.124','0.001')]
++        result = self.module().operator_spans(rows,replays=1)
++        self.assertAlmostEqual(result[0]['operator_span_us'],10.002,places=9)
++
++    def test_missing_replay_combine_and_mixed_devices_are_rejected(self):
++        m = self.module()
++        for rows,replays in (([row('LiquidRoute',0,1)],1),
++                             ([row('LiquidRoute',0,1),row('LiquidCombine',2,1)],2),
++                             ([row('LiquidRoute',0,1),row('LiquidCombine',2,1,'1')],1),
++                             ([row('LiquidRoute',0,1),row('LiquidCombine',2,-1)],1)):
++            with self.assertRaises(ValueError): m.operator_spans(rows,replays=replays)
++
++
++if __name__ == '__main__': unittest.main()
+diff --git a/experiments/megamoe/tests/w4a8/test_static_shape.py b/experiments/megamoe/tests/w4a8/test_static_shape.py
+new file mode 100644
+index 0000000..89ccd61
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_static_shape.py
+@@ -0,0 +1,97 @@
++"""Compile-time shapes must not freeze replay routing or rank identity."""
++import importlib.util
++from pathlib import Path
++import re
++import unittest
++
++ROOT = Path(__file__).resolve().parents[2]
++MODULE = ROOT / 'python/deep_ep_experimental/megamoe/int4_static_source.py'
++HEADERS = ROOT / 'csrc/kernels/mega_moe_urma/int8_int4'
++
++
++class StaticShapeTests(unittest.TestCase):
++    def module(self):
++        self.assertTrue(MODULE.is_file(), 'Fixed-shape source generator is missing')
++        spec = importlib.util.spec_from_file_location('static_source', MODULE)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def generate(self, shape):
++        names = ('liquid.hpp','liquid_gmm.hpp','exchange.hpp','liquid_fragment.hpp')
++        return self.module().static_sources({name:(HEADERS/name).read_text() for name in names}, shape)
++
++    def signature(self, source, name):
++        return re.search(r'void '+name+r'\((.*?)\)\s*\{', source, re.S).group(1)
++
++    def test_wire_keeps_rank_dynamic_and_fixes_layout(self):
++        for shape in ((3840,1280,24,1),(4096,1536,40,448)):
++            text = self.generate(shape)['exchange.hpp']
++            wire = re.search(r'struct Wire \{(.*?)\n\};',text,re.S).group(1)
++            self.assertIn('int rank;',wire)
++            for name,value in zip(('slots','width','local'),(shape[3]*8,shape[0],shape[2])):
++                self.assertIn(f'static constexpr int {name} = {value};',wire)
++            self.assertIn('Wire w{rank};',text)
++            self.assertIn('ReadGmByPassDCache(ends',text)
++            self.assertIn('PeerHandshake(base, w.rank, peer, signal)',text)
++
++    def test_measured_communication_kernels_have_no_dimension_arguments(self):
++        text = self.generate((4096,1536,40,448))['exchange.hpp']
++        for name in ('LiquidRoute','LiquidPackDispatch','LiquidSmoothDispatch'):
++            signature = self.signature(text,name)
++            self.assertNotRegex(signature,r'\bint\s+(experts|slots|width)\b')
++        for name in ('RouteSmall','RouteLarge','PackDispatch','BuildMap','MoveRows'):
++            signature = self.signature(text,name)
++            self.assertNotRegex(signature,r'\bint\s+(experts|slots|width|local|words)\b')
++        self.assertIn('const uint64_t sequence = AscendC::ReadGmBypassDCache(epoch) + 1;',text)
++
++    def test_gmm_binary_contains_separate_fixed_projections(self):
++        text = self.generate((3840,1280,24,448))['liquid_gmm.hpp']
++        for name,n,k in (('LiquidGmm1',2560,3840),('LiquidGmm2',3840,1280)):
++            self.assertNotRegex(self.signature(text,name),r'\buint32_t\s+(experts|n|k)\b')
++            self.assertIn(f'constexpr uint32_t n = {n};',text)
++            self.assertIn(f'constexpr uint32_t k = {k};',text)
++        self.assertIn('ReadGmBypassDCache(ends + e)',text)
++
++    def test_quant_projection_and_fragment_have_fixed_counts(self):
++        text = self.generate((4096,1536,40,1))
++        for name in ('LiquidQuantRow','LiquidProjection'):
++            signature = self.signature(text['liquid.hpp'],name)
++            self.assertNotRegex(signature,r'\bint\s+(count|width)\b')
++        signature = self.signature(text['liquid_fragment.hpp'],'LiquidFragment')
++        self.assertNotRegex(signature,r'\buint32_t\s+(capacity|experts)\b')
++        self.assertIn('constexpr uint32_t capacity = 41;',text['liquid_fragment.hpp'])
++        self.assertIn('constexpr uint32_t experts = 40;',text['liquid_fragment.hpp'])
++        self.assertIn('first.Next(ends, experts, b1)',text['liquid_fragment.hpp'])
++
++    def test_shape_identity_changes_and_rejects_invalid_shapes(self):
++        m = self.module()
++        self.assertNotEqual(self.generate((4096,1536,40,1)),self.generate((4096,1536,40,448)))
++        for shape in ((4096,1280,40,1),(4096,1536,24,1),(4096,1536,40,0),
++                      (4096,1536,40,513),(4096,1536,40,True)):
++            with self.assertRaises(ValueError):
++                m.static_sources({},shape)
++
++    def test_missing_source_anchor_is_rejected(self):
++        m = self.module()
++        names = ('liquid.hpp','liquid_gmm.hpp','exchange.hpp')
++        headers = {name:(HEADERS/name).read_text() for name in names}
++        headers['exchange.hpp'] = headers['exchange.hpp'].replace('void LiquidRoute','void ChangedRoute')
++        with self.assertRaises(ValueError):
++            m.static_sources(headers,(4096,1536,40,1))
++
++    def test_launch_guards_reject_other_batch_or_projection(self):
++        m = self.module()
++        shape = (4096,1536,40,448)
++        m.check_static_call('liquid_route',(0,0,0,0,640,3584,4),shape)
++        m.check_static_call('liquid_gmm',(0,0,0,0,0,0,40,3072,4096),shape)
++        m.check_static_call('liquid_gmm',(0,0,0,0,0,0,40,4096,1536),shape)
++        for name,args in (('liquid_route',(0,0,0,0,640,8,4)),
++                          ('liquid_gmm',(0,0,0,0,0,0,40,4096,4096)),
++                          ('liquid_send',(0,0,0,0,0,16,3584,4096,40,0))):
++            with self.assertRaises(ValueError):
++                m.check_static_call(name,args,shape)
++
++
++if __name__ == '__main__':
++    unittest.main()

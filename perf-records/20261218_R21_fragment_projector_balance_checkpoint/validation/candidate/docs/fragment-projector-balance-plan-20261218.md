@@ -1,0 +1,15 @@
+# R21 independent AIV1 14/14 phase allocation
+
+Execute inline; no subagents or approval handoff under the existing user instruction.
+
+Goal: preserve independently advancing activation and return AIV1 phases while assigning 14 workers to each. AIC/AIV0 keep the frozen cached17/11 or cached19/9, batch4, global-column assignment, K256 producer sequence, three L1 slots and FIX publishing. AIC GMM2 must wait only for min(fragment.rows,14) activation writers. This can increase activation latency and is a hypothesis until measured.
+
+Implementation: add strict `balance_variant(source, projector_phase0_cores)` accepting integer 0 or 14. Zero returns identical bytes. Fourteen requires the frozen ready-cache split source, adds independent projector constants, changes only Projector.Run worker/row strides, its activation consumer bound, and a projector-only vector schedule ahead of the unchanged AIC/AIV0 schedule. The 28-line activation allocation, reset/join and SHMEM stay unchanged. Native/runtime/static/benchmark propagate the selector; default control remains zero and no pool is allowed with fourteen. An explicit same-core cached17/11 or19/9 control is paired independently from serial.
+
+1. Write tests and retain full RED stdout before implementation. Exercise actual generated C++ task ownership and K/L1 producer sequence for both cases and both AIC allocations. Exercise actual Projector.Run row code/scale ownership, reversed destinations, min(rows,14) activation publishing/consumption and guarded flag reset with empty/1/13/14/15/255/256/257 and 1→57344→1 loads. Execute actual vector scheduling with a stub to prove each physical projector block runs exactly one phase and each fragment exactly once.
+2. Implement the selector and propagate actual library identities and projector groups. Preserve generated static sources and actual C++ artifacts on the first GREEN attempt. Run relevant regression once and fix observed failures with all original output retained.
+3. Compile both candidates, both frozen same-core controls and serial dynamic/four static shapes. Verify generated header SHA and normalized flags/binary identities for disabled controls.
+4. Before each Golden/performance phase read online standard and record its revision or actual failure and snapshot SHA. Run Golden both cases BS1→448→1 independently for each allocation, then cold same-core control and serial pairs: BS1/448, balanced/P99, ABBA/BAAB, same-stream L2/input→64KiB NOP→A5→operator, eight replays discarding first three. Retain actual selected binaries, rank/replay samples and profiler preparation/span/a5 evidence. Do not mix medians from separate pairs.
+5. Commit candidate code/patch, RED/GREEN/compiler failures, original raw evidence, comparisons, acceptance and pending items together. Bundle/push/guarded container sync sequentially before advancing Git. Stop launching long jobs near 11:00.
+
+Online revision, customer StaticKernel API, integer P99 deviation and full78 remain unresolved: mark 未按范式验收. This experiment does not prove dispatch/dequant overlap or internal AIC/AIV occupancy. Production default remains unchanged until an accepted result.

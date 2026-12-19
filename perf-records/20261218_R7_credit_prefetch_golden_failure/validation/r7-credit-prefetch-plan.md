@@ -1,0 +1,13 @@
+# R7 预案：以 Cube 进度约束第二 producer 的提前展开
+
+R5B/R5C 的第二 producer 每个新fragment/phase必须等所有InputFlag/ActFlag。此约束防止它在L1 empty上阻塞、继而停止自己负责的sender/gather/SwiGLU。代价是第二侧权重不能在activation到达前准备。是否构成实际瓶颈，先看独立half trace和quantum16/4的冷缓存结果；本文件只是预案，没有实现、编译或性能结论。
+
+候选以每个AIC的累计K256消费进度替代第二producer的activation就绪门槛。AIC调用现有gmm::Consume完成原MTE1依赖后，向独立128B cache line发布consumed=sequence+1；AIV1只在sequence<consumed+gmm::stages时生产。初始consumed=0，允许最多三个L1 slot的B准备。超过credit立即返回顶层调度，继续sender/gather/activation，不能在将来尚未满足activation的Cube任务上阻塞。每次Produce内原硬件L1 empty仍保留，以其保护数据复用；GM credit用于防止未就绪任务的无限提前。
+
+Cube与WeightCursor的phase/task/group序列必须逐任务相同。progress plane放在现有WorkerFlag之后，互不重用；flags分配从capacity*88+28增长到capacity*88+56，reset遍历包含两plane，放在调用初始SyncAll之前。禁用时保持原就绪检查和原reset范围。开关默认关闭、仅streaming+half可用；完整StaticShape源码也传递该开关。不能改全局gmm::Consume的baseline行为，可在fragment MatmulBatch的half+streaming分支之后发布进度。
+
+风险是GM每group额外写入/少量credit读；可在缓存credit耗尽时刷新GM，仍不可越界。计数在每次MIX重置，group序列远小于uint32范围；多replay与变化BS仍做Golden1→448→1。最终drain继续等待所有硬件empty事件，不以GM进度代替硬件完成。
+
+TDD需要直接提取实际WeightStep和Cursor：activation全未就绪时允许三个初始slot，第四个必须立即返回且不advance；释放一个credit只多生产一个；任意Cube消费延迟下不会超过三，恢复输入后完成所有任务且与oracle一致。旧分支pending flags不推进仍通过。测试稀疏/空专家/尾fragment、两shape、28cores、quantum1/4/16。之后四shape隔离编译、Golden、同范式冷缓存ABBA/BAAB8replay，两case两load BS1/448，失败同样归档commit/push/bundle。R6 metadata和诊断trace不得混入正式性能候选。
+
+对应知识：MARLIN按列的B准备与当前math流水；cannbot有界ping-pong和源buffer存活；CostModel条目1528fd9f4520关注MIX调度气泡。它们只提出机制，不预测950PR性能。

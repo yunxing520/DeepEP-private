@@ -1,0 +1,598 @@
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+@@ -10,6 +10,10 @@
+ 
+ #ifndef DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM
+ #define DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM 1
++#endif
++
++#ifndef DEEPEP_LIQUID_METADATA_MTE
++#define DEEPEP_LIQUID_METADATA_MTE 0
+ #endif
+ 
+ // exchange.hpp and liquid_fragment.hpp precede this isolated opt-in entry.
+@@ -19,6 +23,7 @@
+ constexpr bool halfProducer = DEEPEP_LIQUID_DISPATCH_HALF_PRODUCER != 0;
+ constexpr uint32_t halfQuantum = DEEPEP_LIQUID_DISPATCH_HALF_QUANTUM;
+ static_assert(halfQuantum == 1 || halfQuantum == 4 || halfQuantum == 16);
++constexpr bool metadataMte = DEEPEP_LIQUID_METADATA_MTE != 0;
+ 
+ enum Plane { MetaRx, MetaTx, PacketRx, PacketTx, BaseRx, BaseTx };
+ template <uint32_t H, uint32_t L>
+@@ -64,13 +69,47 @@
+     WriteGmBypassDCache(T::Flag(base, BaseTx, peer), packets);
+     const uint32_t begin = peer * L;
+     const uint32_t start = begin ? (begin - 1) / 8 * 8 : 0;
+-    MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
+-        reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + L - start) * 4, peer);
+-    MegaMoeUrma::Put(base, T::Offset(BaseRx, w.rank),
+-        reinterpret_cast<__gm__ uint8_t*>(T::Flag(base, BaseTx, peer)), 8, peer);
+-    // SO is an add. Metadata carries the separate cumulative packet base.
+-    MegaMoeUrma::PublishOrdered(base, T::Offset(MetaRx, w.rank), peer, 1);
+-    MegaMoeUrma::Quiet(peer);
++    if constexpr (metadataMte) {
++        // One owner writes each source/peer slot. The old handshake above
++        // protects prior Combine and every active batch-size layout.
++        TBuf<TPosition::VECCALC> frameStorage;
++        pipe.InitBuffer(frameStorage, (L + 8) * 4 + 32);
++        auto counts = frameStorage.Get<int32_t>();
++        auto packetBase = frameStorage.Get<uint64_t>()[(L + 8) / 2];
++        const uint32_t countBytes = (begin + L - start) * 4;
++        GlobalTensor<int32_t> sourceCounts, remoteCounts;
++        GlobalTensor<uint64_t> remoteBase;
++        sourceCounts.SetGlobalBuffer(ends + start);
++        DataCopy(counts, sourceCounts, countBytes / 4);
++        packetBase.SetValue(0, packets);
++        packetBase.SetValue(1, 0);
++        packetBase.SetValue(2, 0);
++        packetBase.SetValue(3, 0);
++        SetFlag<HardEvent::S_MTE3>(0);
++        WaitFlag<HardEvent::S_MTE3>(0);
++        SetFlag<HardEvent::MTE2_MTE3>(0);
++        WaitFlag<HardEvent::MTE2_MTE3>(0);
++        auto* remote = reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(base, peer));
++        remoteCounts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
++            remote + 4096 + (w.rank * w.Experts() + start) * 4));
++        remoteBase.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(remote + T::Offset(BaseRx, w.rank)));
++        remoteCounts.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
++        remoteBase.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
++        DataCopy(remoteCounts, counts, countBytes / 4);
++        DataCopy(remoteBase, packetBase, 4);
++        // Complete both payloads before the separate signal can be observed.
++        SetFlag<HardEvent::MTE3_S>(0);
++        WaitFlag<HardEvent::MTE3_S>(0);
++        MegaMoeUrma::PublishDone(base, T::Offset(MetaRx, w.rank), peer, sequence, signal, 0);
++    } else {
++        MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
++            reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + L - start) * 4, peer);
++        MegaMoeUrma::Put(base, T::Offset(BaseRx, w.rank),
++            reinterpret_cast<__gm__ uint8_t*>(T::Flag(base, BaseTx, peer)), 8, peer);
++        // SO is an add. Metadata carries the separate cumulative packet base.
++        MegaMoeUrma::PublishOrdered(base, T::Offset(MetaRx, w.rank), peer, 1);
++        MegaMoeUrma::Quiet(peer);
++    }
+     while (ReadGmBypassDCache(T::Flag(base, MetaRx, peer)) < sequence) {}
+ #endif
+ }
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_service_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_service_source.py
+@@ -0,0 +1,90 @@
++"""Generate an opt-in 20-Cube / 16-independent-AIV streaming variant."""
++from __future__ import annotations
++
++
++def _replace(text: str, before: str, after: str, count: int = 1) -> str:
++    if text.count(before) != count:
++        raise ValueError(f'Service source anchor changed: {before[:72]!r}')
++    return text.replace(before, after)
++
++
++def _span(text: str, marker: str) -> tuple[int, int]:
++    start = text.index(marker)
++    opening = text.index('{', start)
++    depth, end = 1, opening + 1
++    while depth:
++        depth += (text[end] == '{') - (text[end] == '}')
++        end += 1
++    return start, end
++
++
++def service_sources(headers: dict[str, str]) -> dict[str, str]:
++    """Keep original files and C ABI intact; specialize only generated copies."""
++    result = dict(headers)
++    fragment = result['liquid_fragment.hpp']
++    fragment = _replace(fragment, 'constexpr uint32_t cores = 28;', '''constexpr uint32_t cores = 28;
++constexpr uint32_t computeCores = 20;
++constexpr uint32_t serviceWorkers = 16;
++__aicore__ inline uint32_t ServiceWorker()
++{ return (get_block_idx() - computeCores) * 2 + get_subblockid(); }''')
++    start, end = _span(fragment, 'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    matmul = fragment[start:end]
++    matmul = _replace(matmul, '(get_block_idx() + cores - base % cores) % cores',
++                      '(get_block_idx() + computeCores - base % computeCores) % computeCores')
++    matmul = _replace(matmul, 'task += cores', 'task += computeCores')
++    matmul = _replace(matmul, 'worker < cores && worker < f.rows',
++                      'worker < serviceWorkers && worker < f.rows', 2)
++    fragment = fragment[:start] + matmul + fragment[end:]
++    start, end = _span(fragment, '__aicore__ inline void Run(const Batch& batch')
++    projector = fragment[start:end]
++    projector = _replace(projector, 'const uint32_t worker = get_block_idx();',
++                         'const uint32_t worker = ServiceWorker();')
++    projector = projector.replace('row += cores', 'row += serviceWorkers').replace('row + cores', 'row + serviceWorkers')
++    fragment = fragment[:start] + projector + fragment[end:]
++    result['liquid_fragment.hpp'] = fragment
++
++    dispatch = result['liquid_dispatch_fragment.hpp']
++    # Service AIVs never reserve producer UB or block on compute L1 slots.
++    start = dispatch.index('// This cursor is independent of the activation/return cursors.')
++    end = dispatch.index('template <uint32_t H, uint32_t L>\nstruct Sender', start)
++    dispatch = dispatch[:start] + dispatch[end:]
++    start, end = _span(dispatch, 'struct Sender {')
++    sender = dispatch[start:end].replace('get_block_idx()', 'ServiceWorker()')
++    dispatch = dispatch[:start] + sender + dispatch[end:]
++    dispatch = _replace(dispatch, '''    HalfWeightProducer weights;
++    WeightCursor<H, I> weightCursor;
++    uint32_t readyFragment = 0, readyPhase = 0;
++    bool checkedReady = false;
++''', '')
++    dispatch = _replace(dispatch, '        if constexpr (halfProducer) weights.Init(projection.pipe);\n', '')
++    start, end = _span(dispatch, '__aicore__ inline bool WeightStep')
++    dispatch = dispatch[:start] + dispatch[end:]
++    start, end = _span(dispatch, '__aicore__ inline bool GatherStep')
++    gather = dispatch[start:end].replace('get_block_idx()', 'ServiceWorker()')
++    gather = gather.replace('cores * gatherRows', 'serviceWorkers * gatherRows')
++    gather = gather.replace('min(rows, cores)', 'min(rows, serviceWorkers)')
++    dispatch = dispatch[:start] + gather + dispatch[end:]
++    start, end = _span(dispatch, 'template <uint32_t phase, uint32_t N, uint32_t W>')
++    projection = dispatch[start:end].replace('get_block_idx()', 'ServiceWorker()')
++    dispatch = dispatch[:start] + projection + dispatch[end:]
++    start, end = _span(dispatch, 'template <uint32_t H, uint32_t I, uint32_t L>\n__global__')
++    mix = dispatch[start:end]
++    mix = _replace(mix, 'const bool cooperative = get_subblockid() == 1;',
++                   'const bool cooperative = get_block_idx() >= computeCores;')
++    mix = _replace(mix, 'line = get_block_idx(); line < capacity * 88 + cores; line += cores',
++                   'line = ServiceWorker(); line < capacity * 88 + cores; line += serviceWorkers')
++    mix = _replace(mix, '    SyncAll<false>();\n#ifdef __DAV_C310_CUBE__',
++                   '    SyncAll<false>();\n#ifdef __DAV_C310_CUBE__\n    if (get_block_idx() >= computeCores) return;')
++    mix = _replace(mix, '        bool producing = halfProducer;\n', '')
++    mix = _replace(mix, ' || producing', '')
++    mix = _replace(mix, '''            if constexpr (halfProducer)
++                if (producing) producing = work.WeightStep(ends, experts, w1, p1, w2, p2, flags, capacity);
++''', '')
++    mix = _replace(mix, '        if constexpr (halfProducer) work.weights.Drain(work.projection.pipe);\n', '')
++    mix = _replace(mix, 'WorkerFlag(flags, capacity, get_block_idx())',
++                   'WorkerFlag(flags, capacity, ServiceWorker())')
++    mix = _replace(mix, 'worker < cores; ++worker) Wait(WorkerFlag',
++                   'worker < serviceWorkers; ++worker) Wait(WorkerFlag')
++    dispatch = dispatch[:start] + mix + dispatch[end:]
++    result['liquid_dispatch_fragment.hpp'] = dispatch
++    return result
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -15,9 +15,13 @@
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+-             dispatch_half_producer=False,dispatch_half_quantum=1):
++             dispatch_half_producer=False,dispatch_half_quantum=1,dispatch_metadata_mte=False,dispatch_service=False):
+     import deep_ep
+ 
++    if type(dispatch_service) is not bool or (dispatch_service and
++            (not dispatch_overlap or dispatch_gather_rows != 8 or dispatch_half_producer or
++             dispatch_half_quantum != 1 or dispatch_metadata_mte or dispatch_trace or fragment_trace)):
++        raise ValueError('Service AIVs require streaming gather8 without cooperative weights, metadata MTE or tracing')
+     if static_shape is not None:
+         from .int4_static_source import validate_shape
+         validate_shape(static_shape)
+@@ -38,6 +42,9 @@
+     if type(dispatch_half_quantum) is not int or dispatch_half_quantum not in (1,4,16) or \
+             (dispatch_half_quantum != 1 and not dispatch_half_producer):
+         raise ValueError('Half quantum requires 1, 4 or 16 and a half producer for nondefault values')
++    if type(dispatch_metadata_mte) is not bool or (dispatch_metadata_mte and
++            (not dispatch_overlap or dispatch_trace or fragment_trace)):
++        raise ValueError('Metadata MTE requires streaming dispatch without scalar tracing')
+     if type(dispatch_gather_rows) is not int or dispatch_gather_rows not in (1,8) or \
+             (dispatch_gather_rows != 1 and (not dispatch_overlap or dispatch_trace)):
+         raise ValueError('Gather rows requires 1 or 8 and streaming dispatch without scalar tracing')
+@@ -92,9 +99,16 @@
+         inputs.append(source_headers[-1])
+         flags.append('-DDEEPEP_LIQUID_DISPATCH_OVERLAP=1')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_GATHER_ROWS={dispatch_gather_rows}')
+-        flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer)}')
++        flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_PRODUCER={int(dispatch_half_producer or dispatch_service)}')
+         flags.append(f'-DDEEPEP_LIQUID_DISPATCH_HALF_QUANTUM={dispatch_half_quantum}')
++        flags.append(f'-DDEEPEP_LIQUID_METADATA_MTE={int(dispatch_metadata_mte)}')
+     generated = {}
++    if dispatch_service:
++        from .int4_service_source import service_sources
++        inputs.append(Path(__file__).with_name('int4_service_source.py'))
++        flags.append('-DDEEPEP_LIQUID_DISPATCH_SERVICE=1')
++        generated.update(service_sources({name:header.with_name(name).read_text()
++            for name in ('liquid_fragment.hpp','liquid_dispatch_fragment.hpp')}))
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -263,10 +277,13 @@
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+         self.dispatch_half_quantum = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_QUANTUM','1')) if self.dispatch_half_producer else 1
++        self.dispatch_metadata_mte = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_METADATA_MTE','0') == '1'
++        self.dispatch_service = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_SERVICE','0') == '1'
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+                             fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                            dispatch_half_quantum=self.dispatch_half_quantum)
++                            dispatch_half_quantum=self.dispatch_half_quantum,dispatch_metadata_mte=self.dispatch_metadata_mte,
++                            dispatch_service=self.dispatch_service)
+ 
+     def with_static_shape(self,shape):
+         import copy
+@@ -274,7 +291,8 @@
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+                                static_shape=shape,dispatch_overlap=self.dispatch_overlap,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+-                               dispatch_half_quantum=self.dispatch_half_quantum)
++                               dispatch_half_quantum=self.dispatch_half_quantum,dispatch_metadata_mte=self.dispatch_metadata_mte,
++                               dispatch_service=self.dispatch_service)
+         for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                      'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
+             if name == 'fragment' and not self.fragment_overlap: continue
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -33,6 +33,8 @@
+     parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--dispatch-half-producer',action='store_true',help='Two AIV K128 producers with cooperative readiness checks')
+     parser.add_argument('--dispatch-half-quantum',type=int,choices=(1,4,16),default=1,help='Maximum cooperative weight groups per scheduling turn')
++    parser.add_argument('--dispatch-metadata-mte',action='store_true',help='Use SHMEM peer-pointer MTE for counts/base publication')
++    parser.add_argument('--dispatch-service',action='store_true',help='Use 20 compute Cubes and 16 independent service AIVs')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -50,6 +52,11 @@
+         parser.error('Half producer requires streaming dispatch without scalar tracing')
+     if args.dispatch_half_quantum != 1 and not args.dispatch_half_producer:
+         parser.error('Nondefault half quantum requires a half producer')
++    if args.dispatch_metadata_mte and (not args.dispatch_overlap or args.trace):
++        parser.error('Metadata MTE requires streaming dispatch without scalar tracing')
++    if args.dispatch_service and (not args.dispatch_overlap or args.dispatch_gather_rows != 8 or
++            args.dispatch_half_producer or args.dispatch_half_quantum != 1 or args.dispatch_metadata_mte or args.trace):
++        parser.error('Service AIVs require streaming gather8 without cooperative weights, metadata MTE or tracing')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -90,12 +97,15 @@
+         if args.arms != 'baseline':
+             candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap,
+                                      dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+-                                     dispatch_half_quantum=args.dispatch_half_quantum)
++                                     dispatch_half_quantum=args.dispatch_half_quantum,dispatch_metadata_mte=args.dispatch_metadata_mte,
++                                     dispatch_service=args.dispatch_service)
+             candidate.fragment_overlap = True
+             candidate.dispatch_overlap = args.dispatch_overlap
+             candidate.dispatch_gather_rows = args.dispatch_gather_rows
+             candidate.dispatch_half_producer = args.dispatch_half_producer
+             candidate.dispatch_half_quantum = args.dispatch_half_quantum
++            candidate.dispatch_metadata_mte = args.dispatch_metadata_mte
++            candidate.dispatch_service = args.dispatch_service
+             for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+@@ -118,6 +128,10 @@
+                 dispatch_gather_rows=args.dispatch_gather_rows,
+                 dispatch_half_producer=args.dispatch_half_producer,
+                 dispatch_half_quantum=args.dispatch_half_quantum,
++                dispatch_metadata_mte=args.dispatch_metadata_mte,
++                dispatch_service=args.dispatch_service,
++                compute_cores=20 if args.dispatch_service else 28,
++                service_workers=16 if args.dispatch_service else 28,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -235,6 +249,10 @@
+                             dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             dispatch_half_producer=on and args.dispatch_half_producer,
+                             dispatch_half_quantum=args.dispatch_half_quantum if on else 1,
++                            dispatch_metadata_mte=on and args.dispatch_metadata_mte,
++                            dispatch_service=on and args.dispatch_service,
++                            compute_cores=20 if on and args.dispatch_service else 28,
++                            service_workers=16 if on and args.dispatch_service else (28 if on and args.dispatch_overlap else 0),
+                             diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
+                             baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),
+--- a/experiments/megamoe/tests/w4a8/test_dispatch_service.py
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_service.py
+@@ -0,0 +1,294 @@
++"""Execute generated C++ task loops and verify independent service consumers."""
++import importlib.util
++import os
++from pathlib import Path
++import re
++import subprocess
++import sys
++import types
++from unittest.mock import patch
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADERS = ROOT/'csrc/kernels/mega_moe_urma/int8_int4'
++
++
++def load(name):
++    spec = importlib.util.spec_from_file_location(name, PY/(name+'.py'))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def sources():
++    original = {name: (HEADERS/name).read_text() for name in
++                ('liquid_fragment.hpp', 'liquid_dispatch_fragment.hpp')}
++    if not (PY/'int4_service_source.py').exists():
++        return original
++    return load('int4_service_source').service_sources(original)
++
++
++def body(text, marker):
++    start = text.index(marker)
++    opening = text.index('{', start)
++    depth = 1
++    end = opening+1
++    while depth:
++        depth += (text[end] == '{')-(text[end] == '}')
++        end += 1
++    return text[start:end]
++
++
++def cpp_run(tmp_path, source):
++    path = tmp_path/'service.cpp'
++    path.write_text(source)
++    subprocess.run(['c++', '-std=c++17', '-O2', str(path), '-o', str(path.with_suffix(''))], check=True)
++    subprocess.run([str(path.with_suffix(''))], check=True)
++
++
++@pytest.mark.parametrize('h,i', [(4096,1536),(3840,1280)])
++def test_actual_cpp_matmul_tasks_match_both_producers_and_twenty_cubes(tmp_path,h,i):
++    generated = sources()
++    fragment = generated['liquid_fragment.hpp']
++    structs = fragment[fragment.index('struct Fragment'):fragment.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    matmul = body(fragment, 'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    matmul = matmul.replace('const uint32_t col = task % columns;',
++                            'const uint32_t col = task % columns; current = {phase,f.expert,f.row,f.rows,col,base+task,0,0};')
++    mix = body(generated['liquid_dispatch_fragment.hpp'], 'template <uint32_t H, uint32_t I, uint32_t L>\n__global__')
++    start = mix.index('    Cursor first, second;')
++    scheduling = mix[start:mix.index('\n#ifdef __DAV_C310_CUBE__', start)]
++    constants = '\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|computeCores|serviceWorkers) = \d+;', fragment))
++    cpp = r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++#define __DAV_C310_VEC__
++uint32_t block=0;
++uint32_t get_block_idx(){return block;}
++namespace AscendC {template<class T> T ReadGmBypassDCache(T* p){return *p;}}
++void ensure(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
++struct Task {uint32_t phase,expert,row,rows,column,global,group,sequence;
++  bool operator==(const Task& b)const{return phase==b.phase&&expert==b.expert&&row==b.row&&rows==b.rows&&
++    column==b.column&&global==b.global&&group==b.group&&sequence==b.sequence;}};
++Task current; std::vector<Task> actual;
++namespace gmm {void Produce(uint8_t*,uint8_t*,uint32_t tile,uint32_t seq){
++  current.group=tile%(current.phase==0?H_VALUE/256:I_VALUE/256);current.sequence=seq;actual.push_back(current);}}
++void Produce(uint8_t* a,uint8_t* b,uint32_t tile,uint32_t seq){gmm::Produce(a,b,tile,seq);}
++CONSTANTS
++STRUCTS
++MATMUL
++template<uint32_t H,uint32_t I> void run(int64_t* ends,uint32_t experts){
++int8_t *x=nullptr,*act=nullptr;uint8_t *w1=nullptr,*p1=nullptr,*w2=nullptr,*p2=nullptr;
++int32_t *d1=nullptr,*d2=nullptr;uint32_t *flags=nullptr;uint32_t capacity=9999;
++constexpr bool halfProducer=true;
++SCHEDULING
++}
++int main(){
++for(auto counts:std::vector<std::vector<uint32_t>>{{0,0,0},{1,0,8,128,256,257},{3584,0,1,90,511},{57344}}){
++  std::vector<int64_t> ends;uint32_t sum=0;for(auto n:counts){sum+=n;ends.push_back(sum);}
++  for(block=0;block<20;++block){
++    actual.clear();run<H_VALUE,I_VALUE>(ends.data(),ends.size());auto first=actual;
++    actual.clear();run<H_VALUE,I_VALUE>(ends.data(),ends.size());ensure(actual==first,"dual producer sequence mismatch");
++    std::vector<Task> expected;uint32_t sequence=0,bases[2]={0,0};
++    std::vector<Task> fragments;uint32_t row=0;
++    for(uint32_t expert=0;expert<counts.size();++expert){uint32_t left=counts[expert];
++      while(left){auto n=std::min(left,256U);fragments.push_back({0,expert,row,n,0,0,0,0});row+=n;left-=n;}}
++    auto add=[&](uint32_t phase,uint32_t begin,uint32_t end){uint32_t columns=phase==0?2*I_VALUE/256:H_VALUE/256,groups=phase==0?H_VALUE/256:I_VALUE/256;
++      for(uint32_t index=begin;index<end;++index)for(uint32_t col=0;col<columns;++col){
++        uint32_t global=bases[phase]+(index-begin)*columns+col;if(global%20!=block)continue;
++        for(uint32_t g=0;g<groups;++g){auto f=fragments[index];f.phase=phase;f.column=col;
++          f.global=global;f.group=g;f.sequence=sequence++;expected.push_back(f);}}
++      bases[phase]+=(end-begin)*columns;};
++    for(uint32_t begin=0;begin<fragments.size();begin+=4){add(0,begin,std::min(begin+4U,uint32_t(fragments.size())));
++      if(begin)add(1,begin-4,begin);}
++    if(!fragments.empty()){uint32_t begin=(fragments.size()-1)/4*4;add(1,begin,fragments.size());}
++    ensure(actual==expected,"task skipped/duplicated or assigned outside twenty compute cores");
++    for(uint32_t i=0;i<actual.size();++i)ensure(actual[i].sequence%3==i%3,"L1 slot sequence mismatch");
++  }
++}
++std::cout<<"R10_CPP_TASK_PASS both producers / 20 cubes / empty and skewed fragments\n";
++}
++'''
++    for key, value in dict(CONSTANTS=constants, STRUCTS=structs, MATMUL=matmul, SCHEDULING=scheduling,
++                           H_VALUE=str(h), I_VALUE=str(i)).items():
++        cpp = cpp.replace(key, value)
++    cpp_run(tmp_path, cpp)
++
++
++def test_service_roles_and_actual_gather_projector_rows(tmp_path):
++    generated = sources()
++    fragment = generated['liquid_fragment.hpp']
++    dispatch = generated['liquid_dispatch_fragment.hpp']
++    helper = body(fragment, '__aicore__ inline uint32_t ServiceWorker')
++    assert 'get_block_idx() >= computeCores' in dispatch
++    gather = body(dispatch, '__aicore__ inline bool GatherStep')
++    projector = body(fragment, '__aicore__ inline void Run(const Batch& batch')
++    stripe = re.search(r'for \(uint32_t stripe = ([^;]+); stripe < end; stripe \+= ([^)]+)\)', gather)
++    row = re.search(r'for \(uint32_t row = ([^;]+); row < end; row \+= ([^)]+)\)', projector)
++    constants = '\n'.join(re.findall(r'constexpr uint32_t (?:computeCores|serviceWorkers|cores) = \d+;', fragment))
++    cpp = r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++uint32_t block,sub;
++uint32_t get_block_idx(){return block;} uint32_t get_subblockid(){return sub;}
++CONSTANTS
++HELPER
++int main(){for(uint32_t rows:{0,1,7,8,9,15,16,17,127,128,255,256}){
++  std::vector<uint32_t> gathers(rows),projects(rows),owners(16);
++  for(block=20;block<28;++block)for(sub=0;sub<2;++sub){uint32_t worker=ServiceWorker();
++    if(worker>=16)throw std::runtime_error("service worker outside sixteen-role map");++owners[worker];
++    struct {uint32_t row,rows;}f{731,rows};uint32_t end=f.row+f.rows,gatherRows=8,first=f.row+worker;
++    for(uint32_t stripe=STRIPE;stripe<end;stripe+=STRIDE){
++      for(uint32_t r=stripe;r<std::min(stripe+gatherRows,end);++r)++gathers[r-f.row];}
++    for(uint32_t row=ROW;row<end;row+=ROWSTRIDE)++projects[row-f.row];
++  }
++  for(auto n:owners)if(n!=1)throw std::runtime_error("peer/service role duplicated or missing");
++  for(auto n:gathers)if(n!=1)throw std::runtime_error("gather row missing or written twice");
++  for(auto n:projects)if(n!=1)throw std::runtime_error("projector row missing or written twice");
++}std::cout<<"R10_CPP_SERVICE_PASS 16 roles / every row once\n";}
++'''
++    replacements = dict(CONSTANTS=constants, HELPER=helper, STRIPE=stripe[1], STRIDE=stripe[2],
++                        ROWSTRIDE=row[2], ROW=row[1])
++    for key, value in sorted(replacements.items(), key=lambda item: -len(item[0])):
++        cpp = cpp.replace(key, value)
++    cpp_run(tmp_path, cpp)
++
++
++def test_consumers_use_sixteen_workers_preserving_capacity_planes():
++    generated = sources()
++    f, d = generated['liquid_fragment.hpp'], generated['liquid_dispatch_fragment.hpp']
++    matmul = body(f, 'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    assert matmul.count('worker < serviceWorkers && worker < f.rows') == 2
++    assert 'capacity * 32 + id * cores + worker' in f
++    assert 'capacity * 60 + id * cores + worker' in f
++    assert 'capacity * 88 + worker' in d
++    assert 'for (uint32_t worker = 0; worker < serviceWorkers; ++worker) Wait(WorkerFlag' in d
++    mix = body(d, 'template <uint32_t H, uint32_t I, uint32_t L>\n__global__')
++    assert mix.count('SyncAll<false>()') == 1
++    assert 'line = ServiceWorker(); line < capacity * 88 + cores; line += serviceWorkers' in mix
++
++
++def test_actual_flag_addresses_and_reset_loop_across_route_changes(tmp_path):
++    generated = sources()
++    f, d = generated['liquid_fragment.hpp'], generated['liquid_dispatch_fragment.hpp']
++    definitions = '\n'.join(body(f, '__aicore__ inline __gm__ uint32_t* '+name) for name in
++                             ('TileFlag','ActFlag','InputFlag'))
++    definitions += '\n'+body(d, '__aicore__ inline __gm__ uint32_t* WorkerFlag')
++    constants = '\n'.join(re.findall(r'constexpr uint32_t (?:cores|computeCores|serviceWorkers|maxColumns|flagStride) = \d+;', f))
++    helper = body(f, '__aicore__ inline uint32_t ServiceWorker')
++    structs = f[f.index('struct Fragment'):f.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    mix = body(d, 'template <uint32_t H, uint32_t I, uint32_t L>\n__global__')
++    reset = re.search(r'for \(uint32_t line = [^\n]+\n\s*WriteGmBypassDCache\([^;]+;', mix)[0]
++    gather = body(d, '__aicore__ inline bool GatherStep')
++    publish = re.search(r'if \(worker < f.rows\) WriteGmBypassDCache\([^;]+;', gather)[0]
++    cpp = r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++uint32_t block,sub;uint32_t get_block_idx(){return block;}uint32_t get_subblockid(){return sub;}
++uint32_t* storage;uint32_t total;std::vector<uint32_t> writes;
++void WriteGmBypassDCache(uint32_t* p,uint32_t v){uint32_t line=(p-storage)/32;
++ if(p<storage||line>=total||(p-storage)%32)throw std::runtime_error("flag plane out of bounds");
++ if(++writes[line]!=1)throw std::runtime_error("flag has multiple writers");*p=v;}
++namespace AscendC {template<class T>T ReadGmBypassDCache(T* p){return *p;}}
++CONSTANTS
++constexpr uint32_t batchSize=4;
++HELPER
++STRUCTS
++DEFINITIONS
++int main(){for(uint32_t local:{40,24})for(uint32_t bs:{1,448,1}){
++ uint32_t capacity=(bs*128+255)/256+local;total=capacity*88+cores;
++ std::vector<uint32_t> guarded((total+2)*32,0xDEADBEEF);storage=guarded.data()+32;auto* flags=storage;
++ writes.assign(total,0);for(block=20;block<28;++block)for(sub=0;sub<2;++sub){RESET}
++ for(auto n:writes)if(n!=1)throw std::runtime_error("reset missing consumer plane");
++ for(uint32_t i=0;i<32;++i)if(guarded[i]!=0xDEADBEEF||guarded[guarded.size()-1-i]!=0xDEADBEEF)
++   throw std::runtime_error("flag guard changed");
++ for(uint32_t route=0;route<3;++route){
++  std::vector<int64_t> ends(local);uint32_t sum=0;
++  for(uint32_t e=0;e<local;++e){uint32_t n=route==0?(e==local-1?bs*128:0):
++    route==1?(bs*128/local+(e<bs*128%local)):((e==0?bs*128-1:0)+(e==local-1));sum+=n;ends[e]=sum;}
++  writes.assign(total,0);Cursor cursor;Batch batch;
++  while(cursor.Next(ends.data(),local,batch))for(uint32_t index=0;index<batch.count;++index){auto f=batch.items[index];
++   for(uint32_t worker=0;worker<serviceWorkers;++worker){PUBLISH
++    if(worker<f.rows)WriteGmBypassDCache(ActFlag(flags,capacity,f.id,worker),uint32_t{1});}
++   for(uint32_t worker=0;worker<std::min(f.rows,serviceWorkers);++worker)
++    if(writes[(InputFlag(flags,capacity,f.id,worker)-storage)/32]!=1||
++       writes[(ActFlag(flags,capacity,f.id,worker)-storage)/32]!=1)throw std::runtime_error("waited flag has no unique writer");
++   for(uint32_t phase=0;phase<2;++phase)for(uint32_t col=0;col<(phase==0?12:16);++col)
++    WriteGmBypassDCache(TileFlag(flags,f.id,phase,col),uint32_t{1});
++  }
++  for(uint32_t worker=0;worker<serviceWorkers;++worker)WriteGmBypassDCache(WorkerFlag(flags,capacity,worker),uint32_t{1});
++ }
++}std::cout<<"R10_CPP_FLAGS_PASS capacity planes / 1-448-1 / single expert and changed routes\n";}
++'''
++    for key, value in dict(CONSTANTS=constants, HELPER=helper, STRUCTS=structs, DEFINITIONS=definitions,
++                           RESET=reset, PUBLISH=publish).items():
++        cpp = cpp.replace(key, value)
++    cpp_run(tmp_path, cpp)
++
++
++def test_service_group_never_produces_weights_and_both_compute_peers_drain():
++    generated = sources()
++    d = generated['liquid_dispatch_fragment.hpp']
++    assert 'HalfWeightProducer weights;' not in d
++    assert 'bool WeightStep(' not in d
++    assert 'work.weights.Drain' not in d
++    # Bit 4 selects the target AIV on the Cube side. Each AIV waits its local
++    # event ID, as in the already validated LiquidGmm and gmm::Produce.
++    assert 'asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot)' in d
++    mix = body(d, 'template <uint32_t H, uint32_t I, uint32_t L>\n__global__')
++    assert 'if (get_block_idx() >= computeCores) return;' in mix
++    sender = body(d, 'struct Sender {')
++    assert 'owner = ServiceWorker() < 15' in sender
++    assert 'PeerForOwner(w.rank, ServiceWorker())' in sender
++
++
++def test_service_selector_rejects_incompatible_paths_before_compiler():
++    native = load('int4_native')
++    valid = dict(fused=True, fragment_overlap=True, dispatch_overlap=True, dispatch_gather_rows=8)
++    with patch.dict(sys.modules, {'deep_ep': types.ModuleType('deep_ep')}), patch.object(native.shutil, 'which') as compiler:
++        for value in (1, '1', None):
++            with pytest.raises(ValueError, match='Service'):
++                native._compile(True, dispatch_service=value, **valid)
++        for extra in ({'dispatch_overlap':False}, {'dispatch_gather_rows':1}, {'dispatch_half_producer':True},
++                      {'dispatch_metadata_mte':True}, {'dispatch_trace':True}):
++            with pytest.raises(ValueError, match='Service'):
++                native._compile(True, dispatch_service=True, **(valid | extra))
++        compiler.assert_not_called()
++
++
++def test_runtime_and_static_shape_keep_service_choice():
++    native = load('int4_native')
++    names = ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine','gmm',
++             'static_epilogue','static_quant','quant','decode','reduce','fragment','dispatch_reset','dispatch_metadata','dispatch_mix')
++    library = types.SimpleNamespace(**{'liquid_'+name:types.SimpleNamespace(argtypes=[],restype=None) for name in names})
++    env = {'DEEPEP_MEGAMOE_FRAGMENT_OVERLAP':'1','DEEPEP_MEGAMOE_DISPATCH_OVERLAP':'1',
++           'DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS':'8','DEEPEP_MEGAMOE_DISPATCH_SERVICE':'1'}
++    with patch.dict(os.environ, env), patch.object(native, '_compile', return_value=library) as compiler:
++        kernels = native.LiquidKernels(True, fused=True)
++        fixed = kernels.with_static_shape((4096,1536,40,448))
++        assert kernels.dispatch_service and fixed.dispatch_service
++        assert all(call.kwargs['dispatch_service'] for call in compiler.call_args_list)
++
++
++def test_acceptance_report_and_compile_use_the_same_service_selector():
++    bench = (ROOT/'scripts/bench_fragment_acceptance.py').read_text()
++    assert "parser.add_argument('--dispatch-service'" in bench
++    assert 'dispatch_service=args.dispatch_service' in bench
++    assert 'candidate.dispatch_service = args.dispatch_service' in bench
++    assert 'dispatch_service=on and args.dispatch_service' in bench
++    assert 'compute_cores=20' in bench and 'service_workers=16' in bench

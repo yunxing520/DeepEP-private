@@ -1,0 +1,44 @@
+{
+  "round": "R24",
+  "phase": "bs1",
+  "evidence_complete": false,
+  "actual": {
+    "points": 0,
+    "profiler": 32,
+    "rank_replay": 128,
+    "preparation": 128,
+    "a5": 5
+  },
+  "expected": {
+    "points": 2,
+    "profiler": 128,
+    "rank_replay": 1024,
+    "preparation": 1024,
+    "a5": 40
+  },
+  "failures": 19,
+  "results": [],
+  "standard": {
+    "read_at": "2026-12-18T11:46:13.675398+08:00",
+    "returncode": 1,
+    "snapshot_sha256": "04c7ed9866729a315335dd726a0076fe619cf3fc5325dd88111e63817aa8ef67",
+    "online_ok": false,
+    "online_revision": null,
+    "error": {
+      "type": "api",
+      "subtype": "unknown",
+      "code": 3380004,
+      "message": "No permission to operate on this document: the current user lacks view or edit access. Confirm the current user has edit permission on the target document; if not, contact the document owner for authorization",
+      "log_id": "2026121811461409C4BA64AB2DCCCB14D9",
+      "troubleshooter": "排查建议查看(Troubleshooting suggestions): https://open.feishu.cn/search?from=openapi&log_id=2026121811461409C4BA64AB2DCCCB14D9&code=3380004&method_id=7624117956138650561"
+    },
+    "acceptance": "快照不声称与在线一致；在线版本未知时待验收"
+  },
+  "acceptance": "未按范式验收",
+  "pending": [
+    "在线revision无查看权限",
+    "客户StaticKernel API解释",
+    "低BS P99整数离散偏差"
+  ],
+  "scope": "代表用例 case4 BS1/448 均衡/P99；全78点为可选扩展"
+}

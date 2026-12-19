@@ -1,0 +1,402 @@
+diff --git tmp/megamoe-goal-1217/r17-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_ready_source.py tmp/megamoe-goal-1217/r17-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_ready_source.py
+new file mode 100644
+index 0000000..f60e70d
+--- /dev/null
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_ready_source.py
+@@ -0,0 +1,32 @@
++"""Reuse successful activation readiness only within one AIC MatmulBatch call."""
++
++
++def ready_variant(source, enabled):
++    if type(enabled) is not bool:
++        raise ValueError('Activation ready cache requires a boolean selector')
++    if not enabled:
++        return source
++
++    def replace(old, new):
++        nonlocal source
++        if source.count(old) != 1:
++            raise ValueError('Activation ready source anchor changed: '+old.splitlines()[0])
++        source = source.replace(old, new)
++
++    replace('''#ifdef __DAV_C310_CUBE__
++    __gm__ uint32_t* pending = nullptr;
++#endif''', '''#ifdef __DAV_C310_CUBE__
++    __gm__ uint32_t* pending = nullptr;
++    uint32_t readyFragment = UINT32_MAX;
++#endif''')
++    replace('''        if constexpr (phase == 1) {
++            for (uint32_t worker = 0; worker < phase0Cores && worker < f.rows; ++worker)
++                Wait(ActFlag(flags, capacity, f.id, worker));
++        }''', '''        if constexpr (phase == 1) {
++            if (readyFragment != f.id) {
++                for (uint32_t worker = 0; worker < phase0Cores && worker < f.rows; ++worker)
++                    Wait(ActFlag(flags, capacity, f.id, worker));
++                readyFragment = f.id;
++            }
++        }''')
++    return source
+diff --git tmp/megamoe-goal-1217/r15-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py tmp/megamoe-goal-1217/r17-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 53c2f70..9fc1489 100644
+--- tmp/megamoe-goal-1217/r15-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -16,9 +16,11 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+-             fragment_phase_split=False):
++             fragment_phase_split=False,fragment_ready_cache=False):
+     import deep_ep
+ 
++    if type(fragment_ready_cache) is not bool or (fragment_ready_cache and not fragment_phase_split):
++        raise ValueError('Activation ready cache requires the isolated phase-split fragment')
+     if type(fragment_phase_split) is not bool or (fragment_phase_split and
+             (not (urma and fused and fragment_overlap) or trace or fragment_trace or dispatch_overlap or
+              dispatch_trace or dispatch_half_producer or dispatch_gather_rows != 1 or dispatch_half_quantum != 1 or
+@@ -119,6 +121,11 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         inputs.append(Path(__file__).with_name('int4_fragment_phase_source.py'))
+         generated['liquid_fragment.hpp'] = phase_variant(header.with_name('liquid_fragment.hpp').read_text(),True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1')
++    if fragment_ready_cache:
++        from .int4_fragment_ready_source import ready_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_ready_source.py'))
++        generated['liquid_fragment.hpp'] = ready_variant(generated['liquid_fragment.hpp'],True)
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1')
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -234,7 +241,7 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+                         for name, content in generated.items():
+                             (Path(scratch) / name).write_text(content)
+                     source.write_text("".join(f'#include "{item.name}"\n' for item in source_headers))
+-                    if static_shape is not None:
++                    if static_shape is not None or fragment_ready_cache:
+                         import json
+                         saved = target.with_suffix('.sources')
+                         saved.mkdir(exist_ok=True)
+@@ -299,6 +306,10 @@ class LiquidKernels:
+         if phase_split not in ('0','1'):
+             raise ValueError('Phase split environment requires 0 or 1')
+         self.fragment_phase_split = urma and fused and phase_split == '1'
++        ready_cache = os.getenv('DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE','0')
++        if ready_cache not in ('0','1'):
++            raise ValueError('Activation ready cache environment requires 0 or 1')
++        self.fragment_ready_cache = ready_cache == '1'
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+@@ -306,6 +317,7 @@ class LiquidKernels:
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+                             fragment_overlap=self.fragment_overlap,fragment_batch=self.fragment_batch,dispatch_overlap=self.dispatch_overlap,
+                             fragment_phase_split=self.fragment_phase_split,
++                            fragment_ready_cache=self.fragment_ready_cache,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -316,6 +328,7 @@ class LiquidKernels:
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+                                static_shape=shape,fragment_batch=self.fragment_batch,dispatch_overlap=self.dispatch_overlap,
+                                fragment_phase_split=self.fragment_phase_split,
++                               fragment_ready_cache=self.fragment_ready_cache,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+diff --git tmp/megamoe-goal-1217/r15-source/experiments/megamoe/scripts/bench_fragment_acceptance.py tmp/megamoe-goal-1217/r17-source/experiments/megamoe/scripts/bench_fragment_acceptance.py
+index 00b46e5..9dc7e88 100644
+--- tmp/megamoe-goal-1217/r15-source/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -23,7 +23,8 @@ def write(path,value):
+ def configure_baseline(args):
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_OVERLAP'] = '1' if args.baseline_fragment else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_BATCH'] = '4'
+-    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT'] = '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT'] = '1' if getattr(args,'baseline_phase_split',False) else '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE'] = '0'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+ 
+@@ -35,10 +36,12 @@ def select_candidate(baseline,args,compiler):
+                                  dispatch_gather_rows=args.dispatch_gather_rows,dispatch_half_producer=args.dispatch_half_producer,
+                                  dispatch_half_quantum=args.dispatch_half_quantum,fragment_batch=args.fragment_batch,
+                                  fragment_phase_split=getattr(args,'fragment_phase_split',False),
++                                 fragment_ready_cache=getattr(args,'fragment_ready_cache',False),
+                                  combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+         candidate.fragment_overlap = args.combine_mode == 'baseline'
+         candidate.fragment_batch = args.fragment_batch
+         candidate.fragment_phase_split = getattr(args,'fragment_phase_split',False)
++        candidate.fragment_ready_cache = getattr(args,'fragment_ready_cache',False)
+         candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+         candidate.dispatch_overlap = args.dispatch_overlap
+         candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -55,6 +58,8 @@ def arm_identity(baseline,candidate,on):
+     selected = candidate if on else baseline
+     return dict(fragment=selected.fragment_overlap,fragment_batch=selected.fragment_batch,
+                 fragment_phase_split=selected.fragment_phase_split,
++                fragment_ready_cache=getattr(selected,'fragment_ready_cache',False),
++                baseline_phase_split=baseline.fragment_phase_split,
+                 phase_cores=[19,9] if selected.fragment_phase_split else [28,28],
+                 baseline_fragment=baseline.fragment_overlap,selected_library=selected.lib._name)
+ 
+@@ -76,10 +81,16 @@ def main():
+     parser.add_argument('--combine-prefetch',type=int,choices=(2,4),default=2,help='Candidate Combine input banks')
+     parser.add_argument('--fragment-batch',type=int,choices=(2,4),default=4,help='Candidate plain-fragment batch size')
+     parser.add_argument('--fragment-phase-split',action='store_true',help='Independent GMM1/GMM2 groups of 19/9 cores')
++    parser.add_argument('--fragment-ready-cache',action='store_true',help='Reuse successful fragment activation readiness on each AIC')
+     parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
++    parser.add_argument('--baseline-phase-split',action='store_true',help='Use original 19/9 fragment with ready cache disabled as A control')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
++    if args.fragment_ready_cache and not args.fragment_phase_split:
++        parser.error('Activation ready cache requires phase split')
++    if args.baseline_phase_split and not args.baseline_fragment:
++        parser.error('Phase-split control requires baseline fragment')
+     if args.replays < 5 or any(not 1 <= bs <= 512 for bs in args.bs):
+         parser.error('Need >=5 replays and BS in 1..512')
+     if args.trace and args.arms != 'fragment':
+@@ -160,6 +171,8 @@ def main():
+                 combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch,
+                 baseline_fragment=args.baseline_fragment,fragment_batch=args.fragment_batch,
+                 fragment_phase_split=args.fragment_phase_split,
++                fragment_ready_cache=args.fragment_ready_cache,
++                baseline_phase_split=args.baseline_phase_split,
+                 candidate_phase_cores=[19,9] if args.fragment_phase_split else [28,28],
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+diff --git tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_ready_cache.py tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_ready_cache.py
+new file mode 100644
+index 0000000..32bbaf1
+--- /dev/null
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_ready_cache.py
+@@ -0,0 +1,159 @@
++"""Execute the real readiness loop; static counts do not claim NPU correctness."""
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import re
++import subprocess
++import types
++
++import pytest
++
++spec = importlib.util.spec_from_file_location('ready_support', Path(__file__).with_name('test_combine_prefetch.py'))
++support = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(support)
++native, load, body = support.native, support.load, support.body
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADER = ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp'
++
++
++def selected():
++    assert (PY/'int4_fragment_ready_source.py').is_file(), 'Activation ready generator is missing'
++    phase = load('int4_fragment_phase_source').phase_variant(HEADER.read_text(), True)
++    return load('int4_fragment_ready_source').ready_variant(phase, True)
++
++
++@pytest.mark.parametrize('h,intermediate', [(3840,1280),(4096,1536)])
++@pytest.mark.parametrize('initial', [0,1])
++def test_actual_cpp_first_dependency_and_repeated_columns(tmp_path, h, intermediate, initial):
++    text = selected()
++    constants = '\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores|maxColumns|flagStride) = \d+;', text))
++    structs = text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    flags = '\n'.join(body(text,'__aicore__ inline __gm__ uint32_t* '+name) for name in ('TileFlag','ActFlag','InputFlag'))
++    wait = body(text,'__aicore__ inline void Wait(')
++    matmul = body(text,'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    # Execute the actual scheduling and complete first-dependency prefix. The
++    # unchanged device compute/FIX remainder has independent existing tests.
++    prefix = matmul[:matmul.index('        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);')]
++    prefix += '#endif\n    }\n}\n'
++    cpp = r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __gm__
++#define __aicore__
++#define __DAV_C310_CUBE__
++uint32_t block=0;uint32_t get_block_idx(){return block;}
++uint32_t *storage=nullptr,lines=0;std::vector<uint32_t> reads;
++void ensure(bool ok,const char* m){if(!ok)throw std::runtime_error(m);}
++namespace AscendC{template<class T>T ReadGmBypassDCache(T* p){return *p;}
++template<>uint32_t ReadGmBypassDCache(uint32_t* p){
++ensure(p>=storage&&p<storage+lines*32,"flag outside allocation");
++ensure((p-storage)%32==0,"unaligned flag read");++reads[(p-storage)/32];
++auto result=*p;if(!result)*p=1;return result;}}
++namespace gmm{}
++void PublishFix(uint32_t*){}
++CONSTANTS
++STRUCTS
++FLAGS
++WAIT
++PREFIX
++int main(){for(auto counts:std::vector<std::vector<uint32_t>>{{0,0,0},{1,0,18,19,20,255,256,257},{57344},{1},{57344},{1}}){
++std::vector<int64_t> ends;uint32_t sum=0;for(auto n:counts){sum+=n;ends.push_back(sum);}
++uint32_t capacity=(sum+255)/256+counts.size();lines=capacity*60;
++for(block=19;block<28;++block){std::vector<uint32_t> guarded((lines+2)*32,0xDEADBEEF);
++storage=guarded.data()+32;std::fill(storage,storage+lines*32,INITIAL);reads.assign(lines,0);
++Cursor cursor;Batch batch;uint32_t base=0,sequence=0;
++while(cursor.Next(ends.data(),ends.size(),batch)){
++MatmulBatch<1,H_VALUE,I_VALUE>(batch,nullptr,nullptr,nullptr,nullptr,storage,capacity,base,sequence);
++for(uint32_t f=0;f<batch.count;++f){
++bool owned=false;for(uint32_t col=0;col<H_VALUE/256;++col)
++owned=owned||((base+f*(H_VALUE/256)+col)%9==block-19);
++for(uint32_t worker=0;worker<28;++worker){auto* p=ActFlag(storage,capacity,batch.items[f].id,worker);
++auto expected=owned&&worker<std::min(batch.items[f].rows,19U)?(INITIAL?1U:2U):0U;
++ensure(reads[(p-storage)/32]==expected,"first dependency skipped or successful fragment flags reread");}}
++base+=batch.count*(H_VALUE/256);}
++for(uint32_t n=0;n<32;++n)ensure(guarded[n]==0xDEADBEEF&&guarded[guarded.size()-1-n]==0xDEADBEEF,"guard changed");
++}}
++std::cout<<"R17_CPP_READY_PASS first dependency / columns / empty / invocation reset\n";}
++'''
++    for key,value in dict(CONSTANTS=constants,STRUCTS=structs,FLAGS=flags,WAIT=wait,PREFIX=prefix,
++                          H_VALUE=str(h),I_VALUE=str(intermediate),INITIAL=str(initial)).items():
++        cpp = cpp.replace(key,value)
++    path = tmp_path/'ready.cpp'
++    path.write_text(cpp)
++    subprocess.run(['c++','-std=c++17','-O2',str(path),'-o',str(path.with_suffix(''))],check=True)
++    subprocess.run([str(path.with_suffix(''))],check=True)
++
++
++def test_generator_preserves_disabled_and_rejects_drift():
++    selected()
++    source = load('int4_fragment_phase_source').phase_variant(HEADER.read_text(),True)
++    module = load('int4_fragment_ready_source')
++    assert module.ready_variant(source,False) == source
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError):
++            module.ready_variant(source,value)
++    with pytest.raises(ValueError):
++        module.ready_variant(source+source,True)
++    with pytest.raises(ValueError):
++        module.ready_variant(HEADER.read_text(),True)
++
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_static_library_identity_retains_ready_cache(native, shape):
++    module,_ = native
++    assert 'fragment_ready_cache' in inspect.signature(module._compile).parameters, 'Native ready selector is missing'
++    options = dict(fused=True,fragment_overlap=True,fragment_phase_split=True,static_shape=shape)
++    a = module._compile(True,**options)
++    b = module._compile(True,fragment_ready_cache=True,**options)
++    assert a._name != b._name
++    assert a._name == module._compile(True,fragment_ready_cache=False,**options)._name
++    source = Path(b._name).with_suffix('.sources')
++    manifest = json.loads((source/'manifest.json').read_text())
++    assert manifest['shape'] == list(shape)
++    assert '-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1' in manifest['flags']
++    assert 'readyFragment != f.id' in (source/'liquid_fragment.hpp').read_text()
++
++
++def test_dynamic_candidate_preserves_actual_generated_source(native):
++    module,_ = native
++    library = module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True)
++    source = Path(library._name).with_suffix('.sources')
++    assert (source/'manifest.json').is_file(), 'Dynamic candidate lost generated source manifest'
++    assert 'readyFragment != f.id' in (source/'liquid_fragment.hpp').read_text()
++
++
++def test_runtime_and_benchmark_keep_original_split_control(native, monkeypatch):
++    module,_ = native
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_BATCH','4')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_MODE','baseline')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_PREFETCH','2')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','1')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT','1')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE','1')
++    kernels = module.LiquidKernels(True,fused=True)
++    assert getattr(kernels,'fragment_ready_cache',False), 'Runtime lost ready cache selector'
++    assert kernels.with_static_shape((4096,1536,40,448)).fragment_ready_cache
++    spec = importlib.util.spec_from_file_location('ready_bench',ROOT/'scripts/bench_fragment_acceptance.py')
++    bench = importlib.util.module_from_spec(spec);spec.loader.exec_module(bench)
++    args = types.SimpleNamespace(baseline_fragment=True,baseline_phase_split=True)
++    bench.configure_baseline(args)
++    baseline = module.LiquidKernels(True,fused=True)
++    assert baseline.fragment_phase_split and not baseline.fragment_ready_cache
++    identity = bench.arm_identity(baseline,kernels,False)
++    assert identity['fragment_phase_split'] and not identity['fragment_ready_cache']
++    assert bench.arm_identity(baseline,kernels,True)['fragment_ready_cache']
++
++
++def test_invalid_requests_fail_before_sdk(native):
++    module,_ = native
++    assert 'fragment_ready_cache' in inspect.signature(module._compile).parameters
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError):
++            module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=value)
++    with pytest.raises(ValueError):
++        module._compile(True,fused=True,fragment_overlap=True,fragment_ready_cache=True)
+diff --git tmp/megamoe-goal-1217/r15-source/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
+index 46fbaf9..792030b 100644
+--- tmp/megamoe-goal-1217/r15-source/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
+@@ -259,6 +259,10 @@ def test_same_field_arms_use_actual_library_and_phase_counts(native,monkeypatch,
+     namespace=dict(os=os,copy=copy,_compile=module._compile);exec(compile(ast.Module(body=nodes,type_ignores=[]),'arms','exec'),namespace)
+     args=types.SimpleNamespace(baseline_fragment=control,fragment_batch=4,fragment_phase_split=True,arms='abba',combine_mode='baseline',
+         dispatch_overlap=False,dispatch_gather_rows=1,dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2)
++    for name,default in (('FRAGMENT_OVERLAP','0'),('FRAGMENT_BATCH','4'),('COMBINE_MODE','baseline'),
++                         ('COMBINE_PREFETCH','2'),('FRAGMENT_READY_CACHE','0')):
++        key='DEEPEP_MEGAMOE_'+name
++        monkeypatch.setenv(key,os.environ.get(key,default))
+     monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT','1');monkeypatch.setenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0')
+     namespace['configure_baseline'](args);a=module.LiquidKernels(True,fused=True);b=namespace['select_candidate'](a,args,module._compile)
+     assert not a.fragment_phase_split and b.fragment_phase_split
+diff --git tmp/megamoe-goal-1217/r15-source/experiments/megamoe/tests/w4a8/test_fragment_batch2.py tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
+index fbcfce5..b65ca3e 100644
+--- tmp/megamoe-goal-1217/r15-source/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
+@@ -179,6 +179,8 @@ def test_same_field_control_selects_actual_native_library_and_full_shape(native,
+     monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0')
+     monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_MODE','baseline')
+     monkeypatch.setenv('DEEPEP_MEGAMOE_COMBINE_PREFETCH','2')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT','0')
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE','0')
+     helpers['configure_baseline'](args)
+     baseline=module.LiquidKernels(True,fused=True)
+     candidate=helpers['select_candidate'](baseline,args,module._compile)
+@@ -192,7 +194,7 @@ def test_same_field_control_selects_actual_native_library_and_full_shape(native,
+             report=helpers['arm_identity'](a,b,on)
+             chosen=b if on else a
+             assert report==dict(fragment=control or on,fragment_batch=2 if on else 4,
+-                fragment_phase_split=False,phase_cores=[28,28],
++                fragment_phase_split=False,fragment_ready_cache=False,baseline_phase_split=False,phase_cores=[28,28],
+                 baseline_fragment=control,selected_library=chosen.lib._name)
+             header=Path(chosen.lib._name).with_suffix('.sources')/'liquid_fragment.hpp'
+             if report['fragment']:
+diff --git tmp/megamoe-goal-1217/r17-source/experiments/megamoe/docs/fragment-ready-cache-plan-20261218.md tmp/megamoe-goal-1217/r17-source/experiments/megamoe/docs/fragment-ready-cache-plan-20261218.md
+new file mode 100644
+index 0000000..8a875c7
+--- /dev/null
++++ tmp/megamoe-goal-1217/r17-source/experiments/megamoe/docs/fragment-ready-cache-plan-20261218.md
+@@ -0,0 +1,29 @@
++# R17 Fragment Activation Ready Cache Implementation Plan
++
++> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. This session executes inline under the user's existing instruction; no subagents or approval handoff.
++
++**Goal:** Remove repeated successful ActFlag reads for a fragment on an AIC, retaining the first complete activation dependency.
++
++**Architecture:** Generate an isolated variant after the frozen R15 19/9 phase transform. Each MatmulBatch call keeps a local last-ready fragment ID initialized to UINT32_MAX. The AIC waits on all applicable activation workers before recording the ID; later columns of that fragment reuse readiness. Flags remain valid throughout the invocation, are reset before the initial SyncAll, and are never cached across calls or graph replays.
++
++**Tech Stack:** Python source generation, actual C++ scheduling tests, CANN 9.2 bisheng ASC, EP16 SHMEM, same-stream cold ACLGraph benchmark.
++
++## Task 1: Test dependency preservation before implementation
++
++- [ ] Create `tests/w4a8/test_fragment_ready_cache.py`. Compile the actual generated MatmulBatch scheduling prefix and Wait loop with a controlled GM reader. Execute both H/I shapes, empty experts, short/full fragments, repeated columns, and repeated invocations. The GM reader returns zero once before publishing readiness; assert the first dependency is retried and each owned fragment's applicable worker flags are checked exactly once afterward.
++- [ ] Add static-library tests for four complete shapes and default cache identity. The intended API is `_compile(True, fused=True, fragment_overlap=True, fragment_phase_split=True, fragment_ready_cache=True, static_shape=shape)`; reject non-boolean selectors and cache requests without phase split before invoking the SDK.
++- [ ] Run `test-venv/bin/python -m pytest r17-source/experiments/megamoe/tests/w4a8/test_fragment_ready_cache.py -q`, save RED output, and confirm failure is the missing selector/generator.
++
++## Task 2: Implement only this variant
++
++- [ ] Create `python/deep_ep_experimental/megamoe/int4_fragment_ready_source.py` with strict one-occurrence anchors. Insert `uint32_t readyFragment = UINT32_MAX;` in the CUBE MatmulBatch scope. Replace the phase-1 flag loop with `if (readyFragment != f.id) { for (uint32_t worker = 0; worker < phase0Cores && worker < f.rows; ++worker) Wait(ActFlag(flags, capacity, f.id, worker)); readyFragment = f.id; }`. Preserve disabled source byte-for-byte.
++- [ ] Add `fragment_ready_cache=False` to `_compile`, require the isolated phase-split path, apply the transform after phase generation, and include its source and `-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1` in the library identity. Carry the selector through `LiquidKernels` and `with_static_shape` using environment `DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE=0/1`.
++- [ ] Add benchmark flags `--fragment-ready-cache` and `--baseline-phase-split`. The control uses original R15 19/9 with cache false; the candidate uses the same grouping with cache true. Save actual selector and chosen library in every report. Keep the existing serial control available independently.
++- [ ] Run the new tests and existing phase-split/selection/static-shape tests. Save GREEN and any failures. No changes to weight arithmetic, FIX publication, L1 hardware flags, row quantization, SHMEM, or warmup/discard rules.
++
++## Task 3: Verify on device and preserve every result
++
++- [ ] Compile dynamic plus four complete shapes for candidate, original 19/9, and serial controls in isolated `r17-source`. Preserve actual generated headers, binary hashes, compiler stdout, and every failure.
++- [ ] Run Golden on both cases with BS1→448→1 and changed-route graph replay. Preserve all rank results before timing.
++- [ ] Read the online standard and snapshot SHA before each comparison. Run BS1/448, balanced/P99, 8 replays, ABBA/BAAB using same-stream L2 activation-only reload→64KiB NOP→A5 synchronization→operator, discarding the first three replays. First compare against original 19/9; compare against serial independently if the control pair completes.
++- [ ] Audit raw profiler tasks, chosen libraries, every rank/replay, preparation, A5, accuracy and actual P99 routes. Archive code, plan, patch, raw samples, summary and acceptance together under `experiments/megamoe/perf-records/20261218_R17_*`, including regressions and unfinished results. Mark **未按范式验收** while online revision, customer StaticKernel API interpretation, integer P99 deviation or full78 remains unresolved. Commit, bundle, push and guarded-sync sequentially; finish ongoing work at the 11:00 deadline.

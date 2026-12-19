@@ -1,0 +1,380 @@
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_projector_balance_source.py
+@@ -0,0 +1,41 @@
++"""Assign independent 14/14 AIV1 phases without changing AIC/AIV0 tasks."""
++
++
++def balance_variant(source,projector_phase0_cores):
++    if type(projector_phase0_cores) is not int or projector_phase0_cores not in (0,14):
++        raise ValueError('Independent projector phase-0 cores require integer 0 or 14')
++    if projector_phase0_cores==0:
++        return source
++    if source.count('if (readyFragment != f.id) {')!=1:
++        raise ValueError('Independent projector balance requires the frozen cached split source')
++
++    def replace(old,new):
++        nonlocal source
++        if source.count(old)!=1:
++            raise ValueError('Independent projector source anchor changed: '+old.splitlines()[0])
++        source=source.replace(old,new)
++
++    replace('static_assert(phase0Cores + phase1Cores == cores);', '''static_assert(phase0Cores + phase1Cores == cores);
++constexpr uint32_t projectorPhase0Cores = 14;
++constexpr uint32_t projectorPhase1Cores = 14;
++static_assert(projectorPhase0Cores + projectorPhase1Cores == cores);''')
++    replace('''        constexpr uint32_t phaseCores = phase == 0 ? phase0Cores : phase1Cores;
++        const uint32_t worker = phase == 0 ? get_block_idx() : get_block_idx() - phase0Cores;''',
++        '''        constexpr uint32_t phaseCores = phase == 0 ? projectorPhase0Cores : projectorPhase1Cores;
++        const uint32_t worker = phase == 0 ? get_block_idx() : get_block_idx() - projectorPhase0Cores;''')
++    replace('worker < phase0Cores && worker < f.rows','worker < projectorPhase0Cores && worker < f.rows')
++    replace('''    uint32_t base = 0, sequence = 0;
++    if (get_block_idx() < phase0Cores) {''', '''    uint32_t base = 0, sequence = 0;
++#ifdef __DAV_C310_VEC__
++    if (projector) {
++        if (get_block_idx() < projectorPhase0Cores) {
++            while (cursor.Next(ends, experts, active))
++                projection.template Run<0, 2 * I, I>(active, d1, s1, xs, act, actScale, nullptr, flags, capacity);
++        } else {
++            while (cursor.Next(ends, experts, active))
++                projection.template Run<1, H, H>(active, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++        }
++    } else
++#endif
++    if (get_block_idx() < phase0Cores) {''')
++    return source
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -16,9 +16,13 @@
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+-             fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,fragment_projector_pool=False):
++             fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,fragment_projector_pool=False,
++             fragment_projector_phase0_cores=0):
+     import deep_ep
+ 
++    if type(fragment_projector_phase0_cores) is not int or fragment_projector_phase0_cores not in (0,14) or (
++            fragment_projector_phase0_cores and (not fragment_ready_cache or fragment_projector_pool)):
++        raise ValueError('Independent projector phase-0 cores require 0 or 14; 14 requires cached split without pool')
+     if type(fragment_projector_pool) is not bool or (fragment_projector_pool and not fragment_ready_cache):
+         raise ValueError('Pooled projectors require the isolated cached phase-split fragment')
+     if type(fragment_phase0_cores) is not int or fragment_phase0_cores not in (17,19) or (
+@@ -141,6 +145,11 @@
+         inputs.append(Path(__file__).with_name('int4_fragment_projector_source.py'))
+         generated['liquid_fragment.hpp'] = pool_variant(generated['liquid_fragment.hpp'],True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_POOL=1')
++    if fragment_projector_phase0_cores:
++        from .int4_fragment_projector_balance_source import balance_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_projector_balance_source.py'))
++        generated['liquid_fragment.hpp'] = balance_variant(generated['liquid_fragment.hpp'],fragment_projector_phase0_cores)
++        flags.append(f'-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_PHASE0_CORES={fragment_projector_phase0_cores}')
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -333,6 +342,10 @@
+         if projector_pool not in ('0','1'):
+             raise ValueError('Pooled projector environment requires 0 or 1')
+         self.fragment_projector_pool = projector_pool == '1'
++        projector_phase0_cores = os.getenv('DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_PHASE0_CORES','0')
++        if projector_phase0_cores not in ('0','14'):
++            raise ValueError('Independent projector core environment requires 0 or 14')
++        self.fragment_projector_phase0_cores = int(projector_phase0_cores)
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+@@ -343,6 +356,7 @@
+                             fragment_ready_cache=self.fragment_ready_cache,
+                             fragment_phase0_cores=self.fragment_phase0_cores,
+                             fragment_projector_pool=self.fragment_projector_pool,
++                            fragment_projector_phase0_cores=self.fragment_projector_phase0_cores,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -356,6 +370,7 @@
+                                fragment_ready_cache=self.fragment_ready_cache,
+                                fragment_phase0_cores=self.fragment_phase0_cores,
+                                fragment_projector_pool=self.fragment_projector_pool,
++                               fragment_projector_phase0_cores=self.fragment_projector_phase0_cores,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -27,6 +27,7 @@
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE'] = '1' if getattr(args,'baseline_ready_cache',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE0_CORES'] = str(getattr(args,'baseline_phase0_cores',19))
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_POOL'] = '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_PHASE0_CORES'] = '0'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+ 
+@@ -41,6 +42,7 @@
+                                  fragment_ready_cache=getattr(args,'fragment_ready_cache',False),
+                                  fragment_phase0_cores=getattr(args,'fragment_phase0_cores',19),
+                                  fragment_projector_pool=getattr(args,'fragment_projector_pool',False),
++                                 fragment_projector_phase0_cores=getattr(args,'fragment_projector_phase0_cores',0),
+                                  combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+         candidate.fragment_overlap = args.combine_mode == 'baseline'
+         candidate.fragment_batch = args.fragment_batch
+@@ -48,6 +50,7 @@
+         candidate.fragment_ready_cache = getattr(args,'fragment_ready_cache',False)
+         candidate.fragment_phase0_cores = getattr(args,'fragment_phase0_cores',19)
+         candidate.fragment_projector_pool = getattr(args,'fragment_projector_pool',False)
++        candidate.fragment_projector_phase0_cores = getattr(args,'fragment_projector_phase0_cores',0)
+         candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+         candidate.dispatch_overlap = args.dispatch_overlap
+         candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -69,7 +72,8 @@
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_projector_pool=getattr(selected,'fragment_projector_pool',False),
+                 baseline_projector_pool=getattr(baseline,'fragment_projector_pool',False),
+-                projector_cores=[28,28] if getattr(selected,'fragment_projector_pool',False) or not selected.fragment_phase_split else [selected.fragment_phase0_cores,28-selected.fragment_phase0_cores],
++                fragment_projector_phase0_cores=getattr(selected,'fragment_projector_phase0_cores',0),
++                projector_cores=[14,14] if getattr(selected,'fragment_projector_phase0_cores',0)==14 else [28,28] if getattr(selected,'fragment_projector_pool',False) or not selected.fragment_phase_split else [selected.fragment_phase0_cores,28-selected.fragment_phase0_cores],
+                 fragment_phase0_cores=getattr(selected,'fragment_phase0_cores',19),
+                 phase_cores=[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores] if selected.fragment_phase_split else [28,28],
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+@@ -96,6 +100,7 @@
+     parser.add_argument('--fragment-phase0-cores',type=int,choices=(17,19),default=19,help='GMM1 cores; GMM2 uses the remainder of 28')
+     parser.add_argument('--fragment-ready-cache',action='store_true',help='Reuse successful fragment activation readiness on each AIC')
+     parser.add_argument('--fragment-projector-pool',action='store_true',help='Use all 28 AIV1 workers for activation and return')
++    parser.add_argument('--fragment-projector-phase0-cores',type=int,choices=(0,14),default=0,help='Independent activation AIV1 workers; return uses the remainder')
+     parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
+     parser.add_argument('--baseline-phase-split',action='store_true',help='Use original 19/9 fragment with ready cache disabled as A control')
+     parser.add_argument('--baseline-ready-cache',action='store_true',help='Use R17 cached 19/9 as A control')
+@@ -103,6 +108,8 @@
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
++    if args.fragment_projector_phase0_cores and (not args.fragment_ready_cache or args.fragment_projector_pool):
++        parser.error('Independent projector cores require cached phase split without pool')
+     if args.fragment_projector_pool and not args.fragment_ready_cache:
+         parser.error('Pooled projectors require the isolated cached phase split')
+     if args.fragment_ready_cache and not args.fragment_phase_split:
+@@ -200,6 +207,7 @@
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_projector_pool=getattr(candidate,'fragment_projector_pool',False),
+                 baseline_projector_pool=getattr(baseline,'fragment_projector_pool',False),
++                fragment_projector_phase0_cores=getattr(candidate,'fragment_projector_phase0_cores',0),
+                 candidate_projector_cores=arm_identity(baseline,candidate,True)['projector_cores'],
+                 fragment_phase0_cores=candidate.fragment_phase0_cores,
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+--- /dev/null
++++ b/experiments/megamoe/docs/fragment-projector-balance-plan-20261218.md
+@@ -0,0 +1,15 @@
++# R21 independent AIV1 14/14 phase allocation
++
++Execute inline; no subagents or approval handoff under the existing user instruction.
++
++Goal: preserve independently advancing activation and return AIV1 phases while assigning 14 workers to each. AIC/AIV0 keep the frozen cached17/11 or cached19/9, batch4, global-column assignment, K256 producer sequence, three L1 slots and FIX publishing. AIC GMM2 must wait only for min(fragment.rows,14) activation writers. This can increase activation latency and is a hypothesis until measured.
++
++Implementation: add strict `balance_variant(source, projector_phase0_cores)` accepting integer 0 or 14. Zero returns identical bytes. Fourteen requires the frozen ready-cache split source, adds independent projector constants, changes only Projector.Run worker/row strides, its activation consumer bound, and a projector-only vector schedule ahead of the unchanged AIC/AIV0 schedule. The 28-line activation allocation, reset/join and SHMEM stay unchanged. Native/runtime/static/benchmark propagate the selector; default control remains zero and no pool is allowed with fourteen. An explicit same-core cached17/11 or19/9 control is paired independently from serial.
++
++1. Write tests and retain full RED stdout before implementation. Exercise actual generated C++ task ownership and K/L1 producer sequence for both cases and both AIC allocations. Exercise actual Projector.Run row code/scale ownership, reversed destinations, min(rows,14) activation publishing/consumption and guarded flag reset with empty/1/13/14/15/255/256/257 and 1→57344→1 loads. Execute actual vector scheduling with a stub to prove each physical projector block runs exactly one phase and each fragment exactly once.
++2. Implement the selector and propagate actual library identities and projector groups. Preserve generated static sources and actual C++ artifacts on the first GREEN attempt. Run relevant regression once and fix observed failures with all original output retained.
++3. Compile both candidates, both frozen same-core controls and serial dynamic/four static shapes. Verify generated header SHA and normalized flags/binary identities for disabled controls.
++4. Before each Golden/performance phase read online standard and record its revision or actual failure and snapshot SHA. Run Golden both cases BS1→448→1 independently for each allocation, then cold same-core control and serial pairs: BS1/448, balanced/P99, ABBA/BAAB, same-stream L2/input→64KiB NOP→A5→operator, eight replays discarding first three. Retain actual selected binaries, rank/replay samples and profiler preparation/span/a5 evidence. Do not mix medians from separate pairs.
++5. Commit candidate code/patch, RED/GREEN/compiler failures, original raw evidence, comparisons, acceptance and pending items together. Bundle/push/guarded container sync sequentially before advancing Git. Stop launching long jobs near 11:00.
++
++Online revision, customer StaticKernel API, integer P99 deviation and full78 remain unresolved: mark 未按范式验收. This experiment does not prove dispatch/dequant overlap or internal AIC/AIV occupancy. Production default remains unchanged until an accepted result.
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_fragment_projector_balance.py
+@@ -0,0 +1,145 @@
++"""Execute independent AIV1 ownership and frozen AIC task schedules."""
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import re
++import types
++
++import pytest
++
++spec=importlib.util.spec_from_file_location('balance_common',Path(__file__).with_name('test_combine_prefetch.py'))
++common=importlib.util.module_from_spec(spec);spec.loader.exec_module(common)
++spec=importlib.util.spec_from_file_location('balance_phase',Path(__file__).with_name('test_fragment_phase_split.py'))
++phase=importlib.util.module_from_spec(spec);spec.loader.exec_module(phase)
++native,load,body=common.native,common.load,common.body
++ROOT=Path(__file__).resolve().parents[2]
++PY=ROOT/'python/deep_ep_experimental/megamoe'
++HEADER=ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp'
++
++
++def selected(cores,projectors=14):
++    assert (PY/'int4_fragment_projector_balance_source.py').is_file(),'Independent projector balance generator is missing'
++    source=load('int4_fragment_phase_source').phase_variant(HEADER.read_text(),True)
++    source=load('int4_fragment_core_source').core_variant(source,cores)
++    source=load('int4_fragment_ready_source').ready_variant(source,True)
++    return load('int4_fragment_projector_balance_source').balance_variant(source,projectors)
++
++
++@pytest.mark.parametrize('h,i',[(3840,1280),(4096,1536)])
++@pytest.mark.parametrize('cores',[17,19])
++def test_actual_aic_aiv0_task_sequence_is_frozen(tmp_path,h,i,cores):
++    phase.test_actual_cpp_disjoint_phase_tasks_and_producer_ring(tmp_path,h,i,generated_source=selected(cores),phase0_cores=cores)
++
++
++@pytest.mark.parametrize('h,i',[(3840,1280),(4096,1536)])
++@pytest.mark.parametrize('cores',[17,19])
++def test_actual_projector_rows_unique_writers_consumers_reset(tmp_path,h,i,cores):
++    assert 'projector_phase0_cores' in inspect.signature(phase.test_actual_projector_rows_flags_and_consumers).parameters,'Actual projector oracle requires an independent expected group'
++    phase.test_actual_projector_rows_flags_and_consumers(tmp_path,h,i,generated_source=selected(cores),phase0_cores=cores,projector_phase0_cores=14)
++
++
++@pytest.mark.parametrize('cores',[17,19])
++def test_actual_vector_schedule_runs_one_projector_phase(tmp_path,cores):
++    text=selected(cores)
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores|projectorPhase0Cores|projectorPhase1Cores) = \d+;',text))
++    structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    begin=mix.index('    Cursor cursor;');schedule=mix[begin:mix.index('\n#ifdef __DAV_C310_CUBE__',begin)]
++    cpp=r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++#define __DAV_C310_VEC__
++uint32_t block;uint32_t get_block_idx(){return block;}
++namespace AscendC{template<class T>T ReadGmBypassDCache(T* p){return *p;}}
++void ensure(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
++CONSTANTS
++STRUCTS
++std::vector<std::pair<uint32_t,uint32_t>> calls;
++struct ProjectorStub{template<uint32_t phase,uint32_t N,uint32_t W,class... Args>void Run(Batch batch,Args...){for(uint32_t j=0;j<batch.count;++j)calls.emplace_back(phase,batch.items[j].id);}};
++template<uint32_t phase,uint32_t n,uint32_t k,class... Args>void MatmulBatch(Args...){throw std::runtime_error("projector entered AIV0 schedule");}
++template<uint32_t H,uint32_t I>void run(int64_t* ends,uint32_t experts){
++int8_t *x=nullptr,*act=nullptr;uint8_t *w1=nullptr,*p1=nullptr,*w2=nullptr,*p2=nullptr;
++int32_t *d1=nullptr,*d2=nullptr;uint32_t *flags=nullptr;uint32_t capacity=9999;
++float *s1=nullptr,*s2=nullptr,*xs=nullptr,*actScale=nullptr,*outputScale=nullptr;
++int8_t* output=nullptr;int32_t* destinations=nullptr;ProjectorStub projection;const bool projector=true;
++SCHEDULE
++}
++int main(){for(auto counts:std::vector<std::vector<uint32_t>>{{0,0,0},{1,0,13,14,15,255,256,257},{57344},{1},{57344},{1}}){
++std::vector<int64_t> ends;uint32_t sum=0,fragments=0;for(auto n:counts){sum+=n;ends.push_back(sum);fragments+=(n+255)/256;}
++for(block=0;block<28;++block){calls.clear();run<4096,1536>(ends.data(),ends.size());ensure(calls.size()==fragments,"missing/duplicate fragment");
++for(uint32_t j=0;j<calls.size();++j)ensure(calls[j]==std::make_pair(block<14?0U:1U,j),"wrong independent projector phase or fragment order");}}
++std::cout<<"R21_CPP_VECTOR_PASS independent14/14 everyfragment exactlyonce\n";}
++'''
++    for key,value in dict(CONSTANTS=constants,STRUCTS=structs,SCHEDULE=schedule).items():cpp=cpp.replace(key,value)
++    phase.execute(tmp_path,cpp,'vector_schedule')
++
++
++def test_selector_preserves_control_and_rejects_drift():
++    source=selected(19,0);selector=load('int4_fragment_projector_balance_source').balance_variant
++    assert selector(source,0)==source
++    for value in (True,False,None,'14',13,15,17,19,28):
++        with pytest.raises(ValueError):selector(source,value)
++    for altered in (source+source,HEADER.read_text(),source.replace('readyFragment != f.id','readyFragment != f.id /*drift*/'),
++                    load('int4_fragment_projector_source').pool_variant(source,True),selector(source,14)):
++        with pytest.raises(ValueError):selector(altered,14)
++    candidate=selector(source,14)
++    before=body(source,'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    after=body(candidate,'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    assert after==before.replace('worker < phase0Cores && worker < f.rows','worker < projectorPhase0Cores && worker < f.rows')
++
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_native_static_sources_identity_and_metadata(native,shape):
++    module,_=native
++    assert 'fragment_projector_phase0_cores' in inspect.signature(module._compile).parameters,'Native independent projector selector is missing'
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,fragment_phase0_cores=17,static_shape=shape)
++    control=module._compile(True,**options)
++    same=module._compile(True,fragment_projector_phase0_cores=0,**options)
++    candidate=module._compile(True,fragment_projector_phase0_cores=14,**options)
++    assert control._name==same._name and candidate._name!=control._name
++    generated=Path(candidate._name).with_suffix('.sources');manifest=json.loads((generated/'manifest.json').read_text())
++    text=(generated/'liquid_fragment.hpp').read_text()
++    assert manifest['shape']==list(shape) and '-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_PHASE0_CORES=14' in manifest['flags']
++    assert 'phase0Cores = 17;' in text and 'phase1Cores = 11;' in text
++    assert 'projectorPhase0Cores = 14;' in text and 'projectorPhase1Cores = 14;' in text
++    assert 'worker < projectorPhase0Cores && worker < f.rows' in text
++
++
++def test_runtime_and_benchmark_keep_same_core_frozen_control(native,monkeypatch):
++    module,_=native
++    for key,value in dict(FRAGMENT_OVERLAP='1',FRAGMENT_BATCH='4',FRAGMENT_PHASE_SPLIT='1',FRAGMENT_READY_CACHE='1',
++        FRAGMENT_PHASE0_CORES='17',FRAGMENT_PROJECTOR_POOL='0',FRAGMENT_PROJECTOR_PHASE0_CORES='14',COMBINE_MODE='baseline',COMBINE_PREFETCH='2').items():
++        monkeypatch.setenv('DEEPEP_MEGAMOE_'+key,value)
++    kernels=module.LiquidKernels(True,fused=True)
++    assert getattr(kernels,'fragment_projector_phase0_cores',None)==14,'Runtime lost independent projector group'
++    assert kernels.with_static_shape((4096,1536,40,448)).fragment_projector_phase0_cores==14
++    spec=importlib.util.spec_from_file_location('balance_bench',ROOT/'scripts/bench_fragment_acceptance.py')
++    bench=importlib.util.module_from_spec(spec);spec.loader.exec_module(bench)
++    args=types.SimpleNamespace(baseline_fragment=True,baseline_phase_split=True,baseline_ready_cache=True,baseline_phase0_cores=17,
++        fragment_batch=4,fragment_phase_split=True,fragment_ready_cache=True,fragment_phase0_cores=17,
++        fragment_projector_pool=False,fragment_projector_phase0_cores=14,arms='abba',combine_mode='baseline',combine_prefetch=2,
++        dispatch_overlap=False,dispatch_gather_rows=1,dispatch_half_producer=False,dispatch_half_quantum=1)
++    bench.configure_baseline(args);a=module.LiquidKernels(True,fused=True);b=bench.select_candidate(a,args,module._compile)
++    assert a.fragment_phase0_cores==b.fragment_phase0_cores==17
++    assert a.fragment_projector_phase0_cores==0 and b.fragment_projector_phase0_cores==14
++    a,b=a.with_static_shape((4096,1536,40,448)),b.with_static_shape((4096,1536,40,448))
++    ra,rb=bench.arm_identity(a,b,False),bench.arm_identity(a,b,True)
++    assert ra['projector_cores']==[17,11] and rb['projector_cores']==[14,14]
++    assert ra['phase_cores']==rb['phase_cores']==[17,11]
++    assert ra['fragment_projector_phase0_cores']==0 and rb['fragment_projector_phase0_cores']==14
++
++
++def test_native_rejects_invalid_independent_requests_before_sdk(native):
++    module,_=native
++    assert 'fragment_projector_phase0_cores' in inspect.signature(module._compile).parameters
++    for value in (True,False,None,'14',13,15,17,19,28):
++        with pytest.raises(ValueError):module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,fragment_projector_phase0_cores=value)
++    for options in (dict(fragment_ready_cache=False),dict(fragment_projector_pool=True),dict(fragment_phase_split=False,fragment_ready_cache=False),dict(fragment_overlap=False)):
++        args=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,fragment_projector_phase0_cores=14);args.update(options)
++        with pytest.raises(ValueError):module._compile(True,**args)
+--- a/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
+@@ -51,7 +51,7 @@
+     mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
+     begin=mix.index('    Cursor cursor;');schedule=mix[begin:mix.index('\n#ifdef __DAV_C310_CUBE__',begin)]
+     assert 'SyncAll' not in schedule
+-    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores) = \d+;',text))
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores|projectorPhase0Cores|projectorPhase1Cores) = \d+;',text))
+     cpp=r'''
+ #include <algorithm>
+ #include <cstdint>
+@@ -108,9 +108,9 @@
+ 
+ 
+ @pytest.mark.parametrize('h,i',[(4096,1536),(3840,1280)])
+-def test_actual_projector_rows_flags_and_consumers(tmp_path,h,i,generated_source=None,phase0_cores=19,projector_cores=None):
++def test_actual_projector_rows_flags_and_consumers(tmp_path,h,i,generated_source=None,phase0_cores=19,projector_cores=None,projector_phase0_cores=None):
+     text=selected() if generated_source is None else generated_source
+-    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores|maxColumns|flagStride) = \d+;',text))
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores|projectorPhase0Cores|projectorPhase1Cores|maxColumns|flagStride) = \d+;',text))
+     structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
+     flags='\n'.join(body(text,'__aicore__ inline __gm__ uint32_t* '+n) for n in ('TileFlag','ActFlag'))
+     wait=body(text,'__aicore__ inline void Wait(')
+@@ -211,6 +211,19 @@
+ }std::cout<<"R15_CPP_PROJECTOR_PASS actual row loop / 19 activation / 9 return / consumers / replay reset\n";}
+ '''
+     cpp=core_oracle(cpp,phase0_cores)
++    if projector_phase0_cores is not None:
++        assert projector_cores is None and type(projector_phase0_cores) is int and projector_phase0_cores==14
++        replacements={
++            f'uint32_t workers=currentPhase==0?{phase0_cores}:{28-phase0_cores},local=currentPhase==0?block:block-{phase0_cores};':
++                'uint32_t workers=14,local=currentPhase==0?block:block-14;',
++            f'if(phase==0&&block<{phase0_cores})':'if(phase==0&&block<14)',
++            f'if(phase==1&&block>={phase0_cores})':'if(phase==1&&block>=14)',
++            f'worker<std::min(f.rows,{phase0_cores}U)':'worker<std::min(f.rows,14U)',
++        }
++        for old,new in replacements.items():
++            assert old in cpp,old
++            cpp=cpp.replace(old,new)
++        cpp=cpp.replace('{1,0,18,19,20,255,256,257}','{1,0,13,14,15,18,19,20,255,256,257}')
+     if projector_cores is not None:
+         assert type(projector_cores) is int and projector_cores==28
+         replacements={
+--- a/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
+@@ -197,6 +197,7 @@
+                 fragment_phase_split=False,fragment_ready_cache=False,baseline_phase_split=False,phase_cores=[28,28],
+                 baseline_ready_cache=False,fragment_phase0_cores=19,baseline_phase_cores=[28,28],
+                 fragment_projector_pool=False,baseline_projector_pool=False,projector_cores=[28,28],
++                fragment_projector_phase0_cores=0,
+                 baseline_fragment=control,selected_library=chosen.lib._name)
+             header=Path(chosen.lib._name).with_suffix('.sources')/'liquid_fragment.hpp'
+             if report['fragment']:

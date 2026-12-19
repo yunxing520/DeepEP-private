@@ -1,0 +1,347 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+index 15028fe7..294f619f 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_dispatch_fragment.hpp
+@@ -1,5 +1,9 @@
+ #pragma once
+ 
++#ifndef DEEPEP_LIQUID_DISPATCH_GATHER_ROWS
++#define DEEPEP_LIQUID_DISPATCH_GATHER_ROWS 1
++#endif
++
+ // exchange.hpp and liquid_fragment.hpp precede this isolated opt-in entry.
+ namespace liquid256::dispatch_fragment {
+ using namespace AscendC;
+@@ -113,15 +117,17 @@ struct Sender {
+ template <uint32_t H, uint32_t I, uint32_t L>
+ struct Cooperative {
+     using T = Tail<H, L>;
++    static constexpr uint32_t gatherRows = DEEPEP_LIQUID_DISPATCH_GATHER_ROWS;
++    static_assert(gatherRows == 1 || gatherRows == 8);
+     Projector<H, I> projection;
+     TBuf<TPosition::VECCALC> gather;
+     TEventID copyEvent;
+     FragmentCursor input, activation, returning;
+     __aicore__ inline void Init(__gm__ float* smooth)
+     {
+-        // Allocate one row before TQue arenas. Reserve the manual event from
++        // Allocate the gather bank before TQue arenas. Reserve the manual event from
+         // the same TPipe so automatic queues cannot reuse its event ID.
+-        projection.pipe.InitBuffer(gather, H + 32);
++        projection.pipe.InitBuffer(gather, H * gatherRows + (gatherRows * 4 + 31) / 32 * 32);
+         copyEvent = projection.pipe.FetchEventID(HardEvent::MTE2_MTE3);
+         projection.Init(smooth);
+     }
+@@ -140,32 +146,47 @@ struct Cooperative {
+         Fragment f;
+         if (!input.Peek(ends, experts, f)) return false;
+         const uint32_t worker = get_block_idx();
+-        for (uint32_t row = f.row + worker; row < f.row + f.rows; row += cores)
+-            if (!InputReady(base, ReadGmBypassDCache(index + row), w)) return true;
++        const uint32_t end = f.row + f.rows;
++        for (uint32_t stripe = f.row + worker * gatherRows; stripe < end; stripe += cores * gatherRows) {
++            const uint32_t stop = stripe + gatherRows < end ? stripe + gatherRows : end;
++            for (uint32_t row = stripe; row < stop; ++row)
++                if (!InputReady(base, ReadGmBypassDCache(index + row), w)) return true;
++        }
+         GlobalTensor<int8_t> srcQ, dstQ;
+         GlobalTensor<float> srcS, dstS;
+         dstQ.SetGlobalBuffer(x); dstS.SetGlobalBuffer(xs);
+         auto q = gather.template Get<int8_t>();
+-        auto s = q[H].template ReinterpretCast<float>();
++        auto s = q[H * gatherRows].template ReinterpretCast<float>();
+         const uint32_t localFirst = w.rank ? ReadGmBypassDCache(selfEnds + w.rank * L - 1) : 0;
+-        const DataCopyExtParams scaleCopy{1U, 4U, 0U, 0U, 0U};
+-        for (uint32_t row = f.row + worker; row < f.row + f.rows; row += cores) {
++        for (uint32_t stripe = f.row + worker * gatherRows; stripe < end; stripe += cores * gatherRows) {
++            const uint32_t stop = stripe + gatherRows < end ? stripe + gatherRows : end;
++            for (uint32_t row = stripe; row < stop;) {
+             const uint32_t mapped = ReadGmBypassDCache(index + row);
++            const uint32_t remainingSource = w.slots - mapped % w.slots;
++            const uint32_t remainingPacket = 128 - mapped % w.slots % 128;
++            const uint32_t available = remainingSource < remainingPacket ? remainingSource : remainingPacket;
++            uint32_t count = 1;
++            while (row + count < stop && count < available &&
++                   ReadGmBypassDCache(index + row + count) == mapped + count) ++count;
+             const bool local = mapped / w.slots == w.rank;
+             const uint32_t from = local ? localFirst + mapped % w.slots : mapped;
+             srcQ.SetGlobalBuffer(local ? packed : reinterpret_cast<__gm__ int8_t*>(base + w.Inbox()));
+             srcS.SetGlobalBuffer(local ? packedScale : reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * H));
+             srcQ.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+             srcS.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+-            DataCopy(q, srcQ[from * H], H);
++            const DataCopyExtParams scaleCopy{1U, count * 4U, 0U, 0U, 0U};
++            DataCopy(q, srcQ[from * H], count * H);
+             DataCopyPad(s, srcS[from], scaleCopy, {false, 0U, 0U, 0.0f});
+             SetFlag<HardEvent::MTE2_MTE3>(copyEvent);
+             WaitFlag<HardEvent::MTE2_MTE3>(copyEvent);
+-            DataCopy(dstQ[row * H], q, H);
++            DataCopy(dstQ[row * H], q, count * H);
+             DataCopyPad(dstS[row], s, scaleCopy);
+             SetFlag<HardEvent::MTE3_S>(3);
+             WaitFlag<HardEvent::MTE3_S>(3);
++            row += count;
++            }
+         }
++        // AIC waits min(rows, cores) flags, including workers with no stripe.
+         if (worker < f.rows) WriteGmBypassDCache(InputFlag(flags, capacity, f.id, worker), uint32_t{1});
+         input.Advance(f);
+         return true;
+diff --git a/experiments/megamoe/docs/dispatch-gather-plan-20261218.md b/experiments/megamoe/docs/dispatch-gather-plan-20261218.md
+new file mode 100644
+index 00000000..451b9b05
+--- /dev/null
++++ b/experiments/megamoe/docs/dispatch-gather-plan-20261218.md
+@@ -0,0 +1,28 @@
++# R4：连续 gather 与 AIV1 有界调度
++
++**目标：** 处理 R3 MIX 内回退，保持已验证的 dispatch/weight 并行和原精度，按相同冷缓存/ICache/A5 快速点再对照。R3 metadata 单rank已短于原完整dispatch，首轮不同时改metadata，以便归因。
++
++**设备证据：** R3 BS448均衡case3回退31.93%/33.26%，case4回退29.27%/29.34%；P99回退21.32%/22.30%和18.01%/18.75%。R3独立trace64个rank/负载分组都有dispatch提交和实际展开交集，约3.325～6.693µs；这不代表引擎利用率。原始记录在 `perf-records/20261218_R3_dispatch_validation`。
++
++## 文件与合同
++
++- 修改 `liquid_dispatch_fragment.hpp` 的 Cooperative gather arena 和 GatherStep；保留 Sender、Tail、PeerHandshake、Projector精度及MatmulBatch。通过独立编译开关选择R4，保留R3候选和基线。
++- 修改 `int4_dispatch.py` 的CPU覆盖模型，支持8-row stripe参数；新增测试覆盖每个fragment行唯一写者、跨源/跨128-row packet/尾fragment边界，以及所有被AIC等待的worker旗标均会发布。
++- 修改 `int4_native.py` 编译选择和缓存身份、`bench_fragment_acceptance.py` 候选开关；fixed shape和trace的生成锚点保持可核验，若只支持正常测量就先拒绝trace组合。
++
++## 执行顺序
++
++- [x] 先红测：把256-row fragment分为8-row stripe，worker按stripe编号模28分配；小fragment的空worker仍发布AIC等待的input-ready。每次run只在mapped位置连续且同源且全部达到packet阈值时合并。测试随机源切换、row127/128、masked空fragment和连续replay。
++- [x] 初版单8-row UB bank，容量`8*(H+4)`向32B对齐，放在Projector所有TQue之前；与case4 Projector的106560B合计小于248KiB。通过同一TPipe保留手动MTE2_MTE3事件，MTE3_S保护bank重用和ready发布。先不增加双bank或AIV1权重展开，以便归因。
++- [x] 每轮最多gather一个fragment的本worker stripes，先提交128-row payload quantum，再非阻塞检查输入，不能等下一fragment或未完成GMM2。projector仍以当前fragment全部tile就绪为条件。空worker的ready不省略，AIC仍等待min(rows,28)个flag。
++- [x] 编译四套case/BS固定shape；EP16 Golden BS1/448/1，覆盖mask、预量化、变图专家和窗口复用。
++- [x] 同一stream完整冷缓存范式准备，两个case、BS1/448、balanced/P99、ABBA/BAAB、8 replay。保存各rank/replay、真实span和原始profile。比较R3时同口径同固定shape，不用热缓存或放行端点代替。
++- [ ] 无论收益、回退或失败，代码/原始输出/说明/结论同次提交推送；未完成范式项继续标为未按范式验收。随后再独立尝试AIV1半K128展开与投影quantum、metadata小消息优化以及78点扫描。
++
++## 后续资源尝试
++
++完整K256 producer只在AIV0，R1/R2均衡已有回退。半K128 producer99328B与case4 projector106560B合计205888B，加8-row gather32800B共238688B，低于248KiB的253952B上限；事件、UB地址、L1空slot和激活ready的依赖仍需统一设计，不能把阻塞Produce直接放入AIV1热循环。该尝试单列为下一轮，用真实trace验证并保存回退。
++
++## R4 结果
++
++12项相关CPU回归、四套固定shape、两case Golden和四场冷缓存profile会话均通过正确性检查。R4在全部快速点对基线仍回退：BS448均衡case3为+25.39%/+25.99%，case4为+30.52%/+30.57%；P99 case3为+24.52%/+24.23%，case4为+24.84%/+24.40%。case3均衡比R3跨会话同口径改善，其他大点没有稳定改善；正式记录附原始值及基线归一比，不把跨会话比较当作直接AB。保留为失败尝试，下一轮先处理AIV0独占完整K展开。官方StaticKernel流程、BS1 P99离散偏差、78点仍待完成，当前未按范式验收。
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch.py
+index bf9d2596..1f5af2a2 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_dispatch.py
+@@ -16,8 +16,37 @@ def packet_threshold(base,row):
+     return base+row//128+1
+ 
+ 
+-def gather_rows(begin,rows):
+-    return [list(range(begin+worker,begin+rows,28)) for worker in range(28)]
++def gather_rows(begin,rows,*,quantum=1):
++    if quantum not in (1,8): raise ValueError('Gather quantum requires 1 or 8 rows')
++    result=[[] for _ in range(28)]
++    for worker in range(28):
++        for start in range(begin+worker*quantum,begin+rows,28*quantum):
++            result[worker].extend(range(start,min(start+quantum,begin+rows)))
++    return result
++
++
++def gather_runs(mapped,worker,*,slots,quantum=8):
++    if slots<=0 or not 0<=worker<28 or quantum not in (1,8):
++        raise ValueError('Invalid gather worker, slots or quantum')
++    result=[]
++    for start in range(worker*quantum,len(mapped),28*quantum):
++        stop=min(start+quantum,len(mapped))
++        row=start
++        while row<stop:
++            source=mapped[row]
++            available=min(slots-source%slots,128-(source%slots)%128)
++            count=1
++            while row+count<stop and count<available and mapped[row+count]==source+count:
++                count+=1
++            result.append((row,source,count))
++            row+=count
++    return result
++
++
++def gather_workspace(hidden,quantum):
++    if hidden not in (3840,4096) or quantum not in (1,8):
++        raise ValueError('Gather arena requires case3/case4 and 1 or 8 rows')
++    return hidden*quantum+(quantum*4+31)//32*32
+ 
+ 
+ def input_flag(capacity,fragment,worker):
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 7edf8f3f..e8c29a5c 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -14,7 +14,7 @@ import tempfile
+ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detail=False, decode_unroll=0,
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+-             static_shape=None,dispatch_overlap=False,dispatch_trace=False):
++             static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1):
+     import deep_ep
+ 
+     if static_shape is not None:
+@@ -31,6 +31,9 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         raise ValueError('Streaming dispatch requires fragment overlap without fragment tracing')
+     if type(dispatch_trace) is not bool or (dispatch_trace and (not dispatch_overlap or static_shape is not None)):
+         raise ValueError('Dispatch tracing requires a separate dynamic streaming diagnostic')
++    if type(dispatch_gather_rows) is not int or dispatch_gather_rows not in (1,8) or \
++            (dispatch_gather_rows != 1 and (not dispatch_overlap or dispatch_trace)):
++        raise ValueError('Gather rows requires 1 or 8 and streaming dispatch without scalar tracing')
+     if fragment_overlap and (trace or gmm_prefetch or gmm_activation_prefetch or decode_unroll or gmm_stages != 3):
+         raise ValueError('Fragment overlap uses its own producer and tracing path')
+     if type(trace_detail) is not bool or (trace_detail and not trace):
+@@ -81,6 +84,7 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         source_headers.append(header.with_name('liquid_dispatch_fragment.hpp'))
+         inputs.append(source_headers[-1])
+         flags.append('-DDEEPEP_LIQUID_DISPATCH_OVERLAP=1')
++        flags.append(f'-DDEEPEP_LIQUID_DISPATCH_GATHER_ROWS={dispatch_gather_rows}')
+     generated = {}
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+@@ -247,14 +251,17 @@ class LiquidKernels:
+         self.projection_mode = os.getenv('DEEPEP_MEGAMOE_PROJECTION_MODE', 'baseline') if fused else 'baseline'
+         self.fragment_overlap = urma and fused and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0') == '1'
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
++        self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,
+-                            fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap)
++                            fragment_overlap=self.fragment_overlap,dispatch_overlap=self.dispatch_overlap,
++                            dispatch_gather_rows=self.dispatch_gather_rows)
+ 
+     def with_static_shape(self,shape):
+         import copy
+         kernels = copy.copy(self)
+         kernels.lib = _compile(True,fused=self.fused,fragment_overlap=self.fragment_overlap,
+-                               static_shape=shape,dispatch_overlap=self.dispatch_overlap)
++                               static_shape=shape,dispatch_overlap=self.dispatch_overlap,
++                               dispatch_gather_rows=self.dispatch_gather_rows)
+         for name in ('barrier','route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                      'gmm','static_epilogue','static_quant','quant','decode','reduce','fragment'):
+             if name == 'fragment' and not self.fragment_overlap: continue
+diff --git a/experiments/megamoe/scripts/bench_fragment_acceptance.py b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+index 1e486ca7..565651d8 100644
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -30,6 +30,7 @@ def main():
+     parser.add_argument('--static-shape',action='store_true',help='Compile both arms for each complete case/BS shape')
+     parser.add_argument('--profile',action='store_true',help='Collect an independent NPU task timeline for every arm')
+     parser.add_argument('--dispatch-overlap',action='store_true',help='Candidate streams dispatch/gather inside fragment MIX')
++    parser.add_argument('--dispatch-gather-rows',type=int,choices=(1,8),default=1,help='Contiguous gather stripe size in streaming dispatch')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
+@@ -41,6 +42,8 @@ def main():
+         parser.error('Profiler is a separate diagnostic without fragment timers')
+     if args.static_shape and args.trace:
+         parser.error('Fragment scalar tracing and full fixed-shape generation are separate variants')
++    if args.dispatch_gather_rows != 1 and (not args.dispatch_overlap or args.trace):
++        parser.error('Gather rows 8 requires streaming dispatch without scalar tracing')
+     import torch
+     import torch_npu
+     import torch.distributed as dist
+@@ -79,9 +82,11 @@ def main():
+         baseline = buf._runtime.kernels
+         candidate = copy.copy(baseline)
+         if args.arms != 'baseline':
+-            candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap)
++            candidate.lib = _compile(True,fused=True,fragment_overlap=True,dispatch_overlap=args.dispatch_overlap,
++                                     dispatch_gather_rows=args.dispatch_gather_rows)
+             candidate.fragment_overlap = True
+             candidate.dispatch_overlap = args.dispatch_overlap
++            candidate.dispatch_gather_rows = args.dispatch_gather_rows
+             for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
+                          'gmm','static_epilogue','static_quant','quant','decode','reduce'):
+                 old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
+@@ -101,6 +106,7 @@ def main():
+                 standard_sha256=hashlib.sha256((Path(__file__).parents[1]/'docs/acceptance-standard-snapshot.md').read_bytes()).hexdigest(),
+                 baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                 dispatch_overlap=args.dispatch_overlap,
++                dispatch_gather_rows=args.dispatch_gather_rows,
+                 diagnostic_only=args.trace or args.profile,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+@@ -215,6 +221,7 @@ def main():
+                         samples = [[record['ranks'][peer]['release_to_completion_us'] for record in records] for peer in range(16)]
+                         report = dict(bs=bs,load=load,arm=arm,fragment=on,profile=profile,
+                             dispatch_overlap=on and args.dispatch_overlap,
++                            dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
+                             baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),
+diff --git a/experiments/megamoe/tests/w4a8/test_dispatch_gather.py b/experiments/megamoe/tests/w4a8/test_dispatch_gather.py
+new file mode 100644
+index 00000000..3ddbd514
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_dispatch_gather.py
+@@ -0,0 +1,73 @@
++"""Contiguous gather stripes preserve unique writers and packet boundaries."""
++import importlib.util
++import inspect
++from pathlib import Path
++import random
++import sys
++import types
++import unittest
++from unittest.mock import patch
++
++SOURCE=Path(__file__).resolve().parents[2]/'python/deep_ep_experimental/megamoe/int4_dispatch.py'
++
++
++class DispatchGatherTests(unittest.TestCase):
++    def module(self):
++        spec=importlib.util.spec_from_file_location('dispatch_contract',SOURCE)
++        module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
++        return module
++
++    def test_eight_row_stripes_cover_every_fragment_row_once(self):
++        m=self.module()
++        self.assertIn('quantum',inspect.signature(m.gather_rows).parameters,'Gather stripe quantum is missing')
++        for rows in (0,1,7,8,9,27,28,90,224,225,256):
++            workers=m.gather_rows(731,rows,quantum=8)
++            self.assertEqual(sorted(row for work in workers for row in work),list(range(731,731+rows)))
++            for worker,work in enumerate(workers):
++                self.assertTrue(all((row-731)//8%28==worker for row in work))
++            # Even empty stripe workers within min(rows,28) must publish ready.
++            waited=list(range(min(rows,28)))
++            self.assertTrue(all(worker in waited for worker,work in enumerate(workers) if work))
++
++    def test_bulk_copies_never_cross_source_or_packet_and_keep_q_scale_aligned(self):
++        m=self.module()
++        self.assertTrue(hasattr(m,'gather_runs'),'Contiguous gather run planner is missing')
++        rng=random.Random(20261218)
++        inputs=[list(range(125,141)),[0,1,8,9,2048,2049,2050,2060],
++                [source*4096+offset for source in range(16) for offset in range(rng.randrange(1,16))]]
++        for mapped in inputs:
++            covered=[]
++            for worker in range(28):
++                for row,source,count in m.gather_runs(mapped,worker,slots=4096,quantum=8):
++                    self.assertGreater(count,0)
++                    self.assertLessEqual(count,8)
++                    self.assertEqual(source//4096,(source+count-1)//4096)
++                    self.assertEqual((source%4096)//128,((source+count-1)%4096)//128)
++                    self.assertEqual(mapped[row:row+count],list(range(source,source+count)))
++                    self.assertEqual(row//8%28,worker)
++                    covered.extend(range(row,row+count))
++            self.assertEqual(sorted(covered),list(range(len(mapped))))
++
++    def test_one_bank_fits_with_projection_and_future_half_k_producer(self):
++        m=self.module()
++        self.assertTrue(hasattr(m,'gather_workspace'),'Gather UB reservation is missing')
++        self.assertEqual(m.gather_workspace(4096,8),32800)
++        self.assertEqual(m.gather_workspace(3840,8),30752)
++        self.assertLessEqual(m.gather_workspace(4096,8)+106560+99328,248*1024)
++
++    def test_invalid_gather_variants_fail_before_compiler_or_npu_access(self):
++        spec=importlib.util.spec_from_file_location('native_contract',SOURCE.with_name('int4_native.py'))
++        native=importlib.util.module_from_spec(spec); spec.loader.exec_module(native)
++        with patch.dict(sys.modules,{'deep_ep':types.ModuleType('deep_ep')}):
++            for value in (0,2,True,'8'):
++                with self.assertRaisesRegex(ValueError,'Gather'):
++                    native._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,
++                                    dispatch_gather_rows=value)
++            with self.assertRaisesRegex(ValueError,'Gather'):
++                native._compile(True,fused=True,fragment_overlap=True,dispatch_gather_rows=8)
++            with self.assertRaisesRegex(ValueError,'Gather'):
++                native._compile(True,fused=True,fragment_overlap=True,dispatch_overlap=True,
++                                dispatch_trace=True,dispatch_gather_rows=8)
++
++
++if __name__=='__main__': unittest.main()

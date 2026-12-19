@@ -1,0 +1,641 @@
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_route_source.py
+@@ -0,0 +1,103 @@
++"""Select frozen plain28 or cached17/11 from this invocation's stable ends."""
++
++
++def route_variant(plain, source, enabled):
++    if type(enabled) is not bool:
++        raise ValueError('Route adaptive requires a boolean selector')
++    if not enabled:
++        return source
++
++    def unique(text, anchor):
++        if text.count(anchor) != 1:
++            raise ValueError('Route adaptive source anchor changed: '+anchor.splitlines()[0])
++
++    def replace(old, new):
++        nonlocal source
++        unique(source,old)
++        source=source.replace(old,new)
++
++    def function(text, marker):
++        unique(text,marker)
++        start=text.index(marker);opening=text.index('{',start);end=opening+1;depth=1
++        while depth:
++            depth+=(text[end]=='{')-(text[end]=='}');end+=1
++        return text[start:end]
++
++    for anchor in ('constexpr uint32_t phase0Cores = 17;\n',
++                   'constexpr uint32_t phase1Cores = 11;\n',
++                   '            if (readyFragment != f.id) {\n',
++                   '    Cursor cursor;\n'):
++        unique(source,anchor)
++    marker='template <uint32_t phase, uint32_t n, uint32_t k, bool streaming = false, bool halfProducer = false>\n'
++    serial=function(plain,marker).replace('void MatmulBatch(', 'void SerialMatmulBatch(')
++    anchor='#endif\n\n#ifdef __DAV_C310_VEC__\ntemplate <uint32_t H, uint32_t I>\nstruct Projector {'
++    replace(anchor,serial+'\n'+anchor)
++    replace('    template <uint32_t phase, uint32_t N, uint32_t W>\n',
++            '    template <uint32_t phase, uint32_t N, uint32_t W, bool split = true>\n')
++    replace('''        constexpr uint32_t phaseCores = phase == 0 ? phase0Cores : phase1Cores;
++        const uint32_t worker = phase == 0 ? get_block_idx() : get_block_idx() - phase0Cores;''',
++            '''        constexpr uint32_t phaseCores = split ? (phase == 0 ? phase0Cores : phase1Cores) : cores;
++        const uint32_t worker = split && phase == 1 ? get_block_idx() - phase0Cores : get_block_idx();''')
++    drain='#ifdef __DAV_C310_CUBE__\n    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);'
++    unique(source,drain);unique(plain,drain)
++    begin=source.index('    Cursor cursor;\n');end=source.index(drain,begin)
++    split_schedule=source[begin:end]
++    unique(plain,'    Cursor first, second;\n')
++    begin_plain=plain.index('    Cursor first, second;\n')
++    serial_schedule=plain[begin_plain:plain.index(drain,begin_plain)]
++    serial_schedule=serial_schedule.replace('MatmulBatch<','SerialMatmulBatch<')
++    serial_schedule=serial_schedule.replace('projection.template Run<0, 2 * I, I>',
++                                            'projection.template Run<0, 2 * I, I, false>')
++    serial_schedule=serial_schedule.replace('projection.template Run<1, H, H>',
++                                            'projection.template Run<1, H, H, false>')
++    replace(split_schedule,'    if (UseSplit(ends, experts)) {\n'+split_schedule+
++            '    } else {\n'+serial_schedule+'    }\n')
++    predicate='''// Ends are stable for the invocation and already satisfy the integer buffer contract.
++// Read fresh per worker: no host synchronization, load label or cross-call route cache.
++__aicore__ inline bool UseSplit(__gm__ int64_t* ends, uint32_t experts)
++{
++    uint64_t previous = 0, maximum = 0;
++    for (uint32_t expert = 0; expert < experts; ++expert) {
++        const int64_t end = AscendC::ReadGmBypassDCache(ends + expert);
++        if (end < 0 || static_cast<uint64_t>(end) < previous) return false;
++        const uint64_t current = static_cast<uint64_t>(end);
++        const uint64_t rows = current - previous;
++        if (rows > maximum) maximum = rows;
++        previous = current;
++    }
++    return previous > 0 && 5 * maximum >= 2 * previous;
++}
++
++'''
++    replace('template <uint32_t H, uint32_t I>\n__global__ __aicore__ void LiquidFragment(',
++            predicate+'template <uint32_t H, uint32_t I>\n__global__ __aicore__ void LiquidFragment(')
++    return source
++
++
++def route_trace_source(source):
++    """Clone the actual MIX only for a separate instrumented diagnostic library."""
++    marker='template <uint32_t H, uint32_t I>\n__global__ __aicore__ void LiquidFragment('
++    if source.count(marker)!=1 or source.count('    if (UseSplit(ends, experts)) {')!=1:
++        raise ValueError('Route trace requires one adaptive MIX source')
++    start=source.index(marker);opening=source.index('{',start);end=opening+1;depth=1
++    while depth:
++        depth+=(source[end]=='{')-(source[end]=='}');end+=1
++    kernel=source[start:end].replace('void LiquidFragment(', 'void LiquidFragmentRouteTrace(',1)
++    kernel=kernel.replace('uint32_t capacity, uint32_t experts)\n',
++                          'uint32_t capacity, uint32_t experts, __gm__ uint32_t* trace)\n',1)
++    kernel=kernel.replace('    if (UseSplit(ends, experts)) {','''    const bool routeSplit = UseSplit(ends, experts);
++#ifdef __DAV_C310_CUBE__
++    const uint32_t worker = get_block_idx();
++#else
++    const uint32_t worker = 28 + get_block_idx() * 2 + get_subblockid();
++#endif
++    AscendC::WriteGmBypassDCache(trace + worker, uint32_t(routeSplit ? 1 : 2));
++    if (routeSplit) {''',1)
++    wrapper=source[source.index('extern "C" void liquid_fragment('):]
++    wrapper=wrapper.replace('void liquid_fragment(', 'void liquid_fragment_route_trace(',1)
++    wrapper=wrapper.replace('int capacity, int experts, int h)',
++                            'int capacity, int experts, int h, uint32_t* trace)',1)
++    wrapper=wrapper.replace('::LiquidFragment<', '::LiquidFragmentRouteTrace<')
++    wrapper=wrapper.replace('destinations, flags, capacity, experts);',
++                            'destinations, flags, capacity, experts, trace);')
++    return '#pragma once\nnamespace liquid256::fragment {\n'+kernel+'\n}\n'+wrapper
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -16,9 +16,17 @@
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+-             fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19):
++             fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,
++             fragment_route_adaptive=False,fragment_route_trace=False):
+     import deep_ep
+ 
++    if type(fragment_route_trace) is not bool or (fragment_route_trace and
++            (not fragment_route_adaptive or static_shape is not None)):
++        raise ValueError('Route trace requires a separate dynamic adaptive fragment')
++    if type(fragment_route_adaptive) is not bool or (fragment_route_adaptive and
++            (not (urma and fused and fragment_overlap and fragment_phase_split and fragment_ready_cache) or
++             fragment_phase0_cores != 17 or fragment_batch != 4 or dispatch_overlap or fragment_trace)):
++        raise ValueError('Route adaptive requires isolated cached17/11 batch4 fragments')
+     if type(fragment_phase0_cores) is not int or fragment_phase0_cores not in (17,19) or (
+             fragment_phase0_cores != 19 and not fragment_phase_split):
+         raise ValueError('Fragment phase-0 cores require 17 or 19; 17 requires phase split')
+@@ -134,6 +142,17 @@
+         inputs.append(Path(__file__).with_name('int4_fragment_ready_source.py'))
+         generated['liquid_fragment.hpp'] = ready_variant(generated['liquid_fragment.hpp'],True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_READY_CACHE=1')
++    if fragment_route_adaptive:
++        from .int4_fragment_route_source import route_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_route_source.py'))
++        generated['liquid_fragment.hpp'] = route_variant(header.with_name('liquid_fragment.hpp').read_text(),
++                                                        generated['liquid_fragment.hpp'],True)
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1')
++    if fragment_route_trace:
++        from .int4_fragment_route_source import route_trace_source
++        generated['liquid_fragment_route_trace.hpp'] = route_trace_source(generated['liquid_fragment.hpp'])
++        source_headers.append(header.with_name('liquid_fragment_route_trace.hpp'))
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_ROUTE_TRACE=1')
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -292,6 +311,9 @@
+     if fragment_trace:
+         lib.liquid_fragment_trace.argtypes = lib.liquid_fragment.argtypes + [ctypes.c_void_p]
+         lib.liquid_fragment_trace.restype = None
++    if fragment_route_trace:
++        lib.liquid_fragment_route_trace.argtypes = lib.liquid_fragment.argtypes + [ctypes.c_void_p]
++        lib.liquid_fragment_route_trace.restype = None
+     if static_shape is not None:
+         from .int4_static_source import StaticLibrary
+         return StaticLibrary(lib,static_shape)
+@@ -322,6 +344,10 @@
+         if phase0_cores not in ('17','19'):
+             raise ValueError('Fragment phase-0 core environment requires 17 or 19')
+         self.fragment_phase0_cores = int(phase0_cores)
++        route_adaptive = os.getenv('DEEPEP_MEGAMOE_FRAGMENT_ROUTE_ADAPTIVE','0')
++        if route_adaptive not in ('0','1'):
++            raise ValueError('Route adaptive environment requires 0 or 1')
++        self.fragment_route_adaptive = route_adaptive == '1'
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+@@ -331,6 +357,7 @@
+                             fragment_phase_split=self.fragment_phase_split,
+                             fragment_ready_cache=self.fragment_ready_cache,
+                             fragment_phase0_cores=self.fragment_phase0_cores,
++                            fragment_route_adaptive=self.fragment_route_adaptive,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -343,6 +370,7 @@
+                                fragment_phase_split=self.fragment_phase_split,
+                                fragment_ready_cache=self.fragment_ready_cache,
+                                fragment_phase0_cores=self.fragment_phase0_cores,
++                               fragment_route_adaptive=self.fragment_route_adaptive,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -25,7 +25,8 @@
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_BATCH'] = '4'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT'] = '1' if getattr(args,'baseline_phase_split',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE'] = '1' if getattr(args,'baseline_ready_cache',False) else '0'
+-    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE0_CORES'] = '19'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE0_CORES'] = str(getattr(args,'baseline_phase0_cores',19))
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_ADAPTIVE'] = '0'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+ 
+@@ -39,12 +40,14 @@
+                                  fragment_phase_split=getattr(args,'fragment_phase_split',False),
+                                  fragment_ready_cache=getattr(args,'fragment_ready_cache',False),
+                                  fragment_phase0_cores=getattr(args,'fragment_phase0_cores',19),
++                                 fragment_route_adaptive=getattr(args,'fragment_route_adaptive',False),
+                                  combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+         candidate.fragment_overlap = args.combine_mode == 'baseline'
+         candidate.fragment_batch = args.fragment_batch
+         candidate.fragment_phase_split = getattr(args,'fragment_phase_split',False)
+         candidate.fragment_ready_cache = getattr(args,'fragment_ready_cache',False)
+         candidate.fragment_phase0_cores = getattr(args,'fragment_phase0_cores',19)
++        candidate.fragment_route_adaptive = getattr(args,'fragment_route_adaptive',False)
+         candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+         candidate.dispatch_overlap = args.dispatch_overlap
+         candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -65,6 +68,9 @@
+                 baseline_phase_split=baseline.fragment_phase_split,
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_phase0_cores=getattr(selected,'fragment_phase0_cores',19),
++                fragment_route_adaptive=getattr(selected,'fragment_route_adaptive',False),
++                phase_cores_options=[[28,28],[17,11]] if getattr(selected,'fragment_route_adaptive',False) else
++                    [[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores]] if selected.fragment_phase_split else [[28,28]],
+                 phase_cores=[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores] if selected.fragment_phase_split else [28,28],
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+                 baseline_fragment=baseline.fragment_overlap,selected_library=selected.lib._name)
+@@ -89,14 +95,21 @@
+     parser.add_argument('--fragment-phase-split',action='store_true',help='Independent GMM1/GMM2 physical core groups')
+     parser.add_argument('--fragment-phase0-cores',type=int,choices=(17,19),default=19,help='GMM1 cores; GMM2 uses the remainder of 28')
+     parser.add_argument('--fragment-ready-cache',action='store_true',help='Reuse successful fragment activation readiness on each AIC')
++    parser.add_argument('--fragment-route-adaptive',action='store_true',help='Choose plain28 or cached17/11 from stable rank-local slot counts')
+     parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
+     parser.add_argument('--baseline-phase-split',action='store_true',help='Use original 19/9 fragment with ready cache disabled as A control')
+     parser.add_argument('--baseline-ready-cache',action='store_true',help='Use R17 cached 19/9 as A control')
++    parser.add_argument('--baseline-phase0-cores',type=int,choices=(17,19),default=19,help='Cached A-control phase0 physical cores')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
++    if args.fragment_route_adaptive and not (args.fragment_phase_split and args.fragment_ready_cache and
++            args.fragment_phase0_cores == 17 and args.fragment_batch == 4 and not args.dispatch_overlap and not args.trace):
++        parser.error('Route adaptive requires isolated cached17/11 batch4 fragments')
+     if args.fragment_ready_cache and not args.fragment_phase_split:
+         parser.error('Activation ready cache requires phase split')
++    if args.baseline_phase0_cores != 19 and not (args.baseline_fragment and args.baseline_phase_split):
++        parser.error('Nondefault baseline cores require phase split baseline')
+     if args.baseline_phase_split and not args.baseline_fragment:
+         parser.error('Phase-split control requires baseline fragment')
+     if args.baseline_ready_cache and not (args.baseline_fragment and args.baseline_phase_split):
+@@ -187,6 +200,7 @@
+                 baseline_phase_split=args.baseline_phase_split,
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_phase0_cores=candidate.fragment_phase0_cores,
++                fragment_route_adaptive=getattr(candidate,'fragment_route_adaptive',False),
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+                 candidate_phase_cores=[candidate.fragment_phase0_cores,28-candidate.fragment_phase0_cores] if candidate.fragment_phase_split else [28,28],
+                 diagnostic_only=args.trace or args.profile,
+--- /dev/null
++++ b/experiments/megamoe/scripts/probe_fragment_route.py
+@@ -0,0 +1,86 @@
++"""Separate actual MIX branch diagnostic; never produces performance numbers."""
++import argparse
++import copy
++import hashlib
++import json
++import os
++from pathlib import Path
++import sys
++
++import torch
++import torch.distributed as dist
++import torch_npu
++
++from deep_ep_experimental.megamoe import IntWeightSpec,prepare_int8_int4_weights
++from deep_ep_experimental.megamoe.int4_native import LiquidKernels,_compile
++from deep_ep_experimental.megamoe.int4_runtime import SHAPES
++
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/w4a8'))
++from liquid_ep16 import projection,digest
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--case',choices=('case3','case4'),required=True)
++    parser.add_argument('--output',type=Path,required=True)
++    args=parser.parse_args()
++    rank=int(os.environ['LOCAL_RANK']);torch.set_num_threads(1);torch.npu.set_device(rank)
++    dist.init_process_group('gloo')
++    h,i,local=SHAPES[args.case]
++    w1,_=projection(2*i,h,local,rank,100);w2,_=projection(h,i,local,rank,200)
++    weights=prepare_int8_int4_weights(w1,w2,spec1=IntWeightSpec.liquid256(0,'fc1'),
++        spec2=IntWeightSpec.liquid256(0,'fc2'),smooth1=torch.ones(h,device='npu'),smooth2=torch.ones(i,device='npu'))
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,
++                 fragment_ready_cache=True,fragment_phase0_cores=17,fragment_route_adaptive=True)
++    library=_compile(True,fragment_route_trace=True,**options)
++    candidate=LiquidKernels(True,fused=True)
++    sentinel=0x5a17ee00;guard=torch.full((86,),sentinel,dtype=torch.int32,device='npu')
++    trace=guard[1:85]
++    class TraceLibrary:
++        def __getattr__(self,name):return getattr(library,name)
++        def liquid_fragment(self,*values):library.liquid_fragment_route_trace(*values,trace.data_ptr())
++    candidate.lib=TraceLibrary()
++    cached=copy.copy(candidate);cached.lib=_compile(True,**{**options,'fragment_route_adaptive':False})
++    plain=copy.copy(candidate);plain.lib=_compile(True,fused=True,fragment_overlap=True)
++    folder=args.output/f'rank_{rank:02d}';folder.mkdir(parents=True,exist_ok=False)
++    results=[]
++    def counts(total,hot):
++        if hot is None:return [total*(j+1)//local-total*j//local for j in range(local)]
++        return [hot]+[(total-hot)*(j+1)//(local-1)-(total-hot)*j//(local-1) for j in range(local-1)]
++    for rows in (1,2048,1):
++        rng=torch.Generator().manual_seed(20261218+rank+rows)
++        q=torch.randint(-127,128,(rows,h),generator=rng,dtype=torch.int8).npu()
++        scale=torch.full((rows,),1/127,device='npu');ends=torch.empty(local,device='npu',dtype=torch.int64)
++        routes=([counts(rows,None),counts(rows,rows),counts(rows,None)] if rows==1 else
++                [counts(rows,None),counts(rows,1053),counts(rows,None),counts(rows,819),counts(rows,820),counts(rows,None)])
++        initial=torch.tensor(routes[0],dtype=torch.int64).cumsum(0);ends.copy_(initial)
++        graph=torch.npu.NPUGraph()
++        with torch.npu.graph(graph):output,scales=candidate.grouped(q,scale,ends,None,weights)
++        torch.npu.synchronize()
++        for replay,route in enumerate(routes):
++            total=sum(route);expected_split=total>0 and 5*max(route)>=2*total
++            cpu_ends=torch.tensor(route,dtype=torch.int64).cumsum(0);ends.copy_(cpu_ends)
++            guard.fill_(sentinel);trace.zero_();graph.replay();torch.npu.synchronize()
++            branch=trace.cpu().tolist();guards=guard[[0,85]].cpu().tolist()
++            reference=cached if expected_split else plain
++            ref_q,ref_s=reference.grouped(q,scale,ends,None,weights);torch.npu.synchronize()
++            actual_q,actual_s=output.cpu(),scales.cpu();target_q,target_s=ref_q.cpu(),ref_s.cpu()
++            record=dict(rank=rank,case=args.case,rows=rows,replay=replay,route_counts=route,
++                expected_branch=1 if expected_split else 2,actual_aic=branch[:28],actual_aiv=branch[28:],
++                guards=guards,guard_value=sentinel,code_mismatches=int((actual_q!=target_q).sum()),
++                scale_mismatches=int((actual_s.view(torch.int32)!=target_s.view(torch.int32)).sum()),
++                route_sha256=digest(cpu_ends),output_sha256=digest(actual_q),reference_sha256=digest(target_q),
++                diagnostic_library=library._name,reference_library=reference.lib._name,performance='not measured')
++            results.append(record)
++            (folder/f'{len(results):02d}-branch.json').write_text(json.dumps(record,indent=2)+'\n')
++            assert guards==[sentinel,sentinel] and branch==[record['expected_branch']]*84
++            assert not record['code_mismatches'] and not record['scale_mismatches']
++        del graph
++    (folder/'manifest.json').write_text(json.dumps(dict(case=args.case,rank=rank,samples=len(results),
++        actual_mix_workers=84,graph_routes_changed=True,sequence=[1,2048,1],performance='not measured'),indent=2)+'\n')
++    dist.barrier()
++    if rank==0:print('R22_ACTUAL_MIX_BRANCH_PASS',args.case,'16 ranks / 12 replays / 84 workers / exact codes+scales',flush=True)
++    dist.destroy_process_group()
++
++
++if __name__=='__main__':main()
+--- /dev/null
++++ b/experiments/megamoe/docs/fragment-route-adaptive-plan-20261218.md
+@@ -0,0 +1,16 @@
++# R22 可选后续：按本rank稳定slot分布选择串行/17-11并行
++
++状态（08:40）：R20 core17完整冷缓存16点证明单fragment交替在BS448相对自身pooled control仍回退6.52%～12.65%；R21 Golden独立运行。依据R18同场P99稳定改善及归档路由上的清晰分支预测，先开始R22本地实现/行为测试；远端bisheng必须等NPU结束再运行。当前还没有候选、编译或性能数据。实现不依赖R21未测收益。
++
++依据：R18 cached17/11相对同场serial，BS1 P99四点-9.11%～-6.26%，BS448 P99四点-8.25%～-6.56%；balanced的八点中六点回退。R19 pooled取消独立AIV1 phase后显著回退。各轮使用自身baseline，不能把R20/R21对不佳pooled基线的收益当作优于串行。
++
++1. 冻结R18实际生成source和完整binary身份，建立独立r22-source，生产默认保持0dd000fb。只新增显式启用selector，默认source/cache key/binary保持一致；启用只允许batch4、cached17/11、无dispatch overlap。
++2. RED：实际C++执行生成的分布选择器，empty、40%阈值两侧、最大合法row、1→57344→1与换路由调用；不读bench load标签，不缓存历史路由。使用64位total/max，比较5*max>=2*total，非法非单调ends失败或维持既有输入合同。
++3. RED：分别执行真实plain28/28及split17/11的AIC/AIV0任务、三L1 producer序列、projector全部行与scale唯一写、ActFlag发布与消费者。保留原plain Matmul行为和split ready-cache；每rank只在入口读取稳定ends，所有worker得出相同分支。flags分配/清零join/SHMEM/输出BF16合同不变。
++4. 实现只合并调度入口，Projector只分配一份UB，plain/split模板复用原数学；严禁提前返回绕开drain/SyncAll。增加动态/固定shape/env/CLI/report传递和无效配置前置拒绝。
++5. GREEN与必要回归；即时保留失败C++与静态generated源。隔离bisheng动态和四完整shape；冻结的serial/split控制逐项header/flags/binary SHA一致。NPU计时期间不编译。
++6. 独立Golden两case BS1→448→1及同图换路由；需要实际选中分支的原始NPU可审计证据，CPU分布预测不足以声称NPU执行分支。诊断入口与正常性能入口分开，不能把插桩性能用于验收。
++7. 先serial→adaptive同场16快速点，随后cached17/11→adaptive同场控制；每pair单独读标准、原同stream冷准备、discard3、rank-max、ABBA/BAAB、两load。即使selected分布符合预期，ICache/分布读取成本也可能回退，照实保存。
++8. 代码、计划、失败、原始rank/replay/profiler、branch证据、汇总与结论同提交Git/push/bundle/clean同步；若时间不足或失败，明确未按范式验收，保留未完成项。
++
++预算门槛：剩余不足75分钟时不开始新实现，优先完成已有R20/R21测量和R11已编译的full78扫描。11:00结束NPU工作，保留至少10分钟备份和最终记录。
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_fragment_route_adaptive.py
+@@ -0,0 +1,271 @@
++"""Execute the actual route predicate and both frozen scheduling branches."""
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import subprocess
++import types
++
++import pytest
++
++spec = importlib.util.spec_from_file_location('route_common',Path(__file__).with_name('test_combine_prefetch.py'))
++common = importlib.util.module_from_spec(spec);spec.loader.exec_module(common)
++native,load,body = common.native,common.load,common.body
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADER = ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp'
++
++
++def frozen():
++    plain = HEADER.read_text()
++    split = load('int4_fragment_phase_source').phase_variant(plain,True)
++    split = load('int4_fragment_core_source').core_variant(split,17)
++    return plain,load('int4_fragment_ready_source').ready_variant(split,True)
++
++
++def selected():
++    assert (PY/'int4_fragment_route_source.py').is_file(), 'Route-adaptive generator is missing'
++    return load('int4_fragment_route_source').route_variant(*frozen(),True)
++
++
++def execute(tmp_path,text,name):
++    path=tmp_path/(name+'.cpp');path.write_text(text)
++    subprocess.run(['c++','-std=c++17','-O2',str(path),'-o',str(path.with_suffix(''))],check=True)
++    subprocess.run([str(path.with_suffix(''))],check=True)
++
++
++def test_actual_cpp_route_threshold_empty_large_and_route_changes(tmp_path):
++    predicate = body(selected(),'__aicore__ inline bool UseSplit(')
++    cpp = r'''
++#include <cstdint>
++#include <stdexcept>
++#include <vector>
++#include <iostream>
++#define __aicore__
++#define __gm__
++namespace AscendC {template<class T>T ReadGmBypassDCache(T* p){return *p;}}
++PREDICATE
++void check(std::vector<int64_t> ends,bool expected){
++if(UseSplit(ends.data(),ends.size())!=expected)throw std::runtime_error("route branch mismatch");}
++int main(){check({},false);check({0,0,0},false);check({1},true);
++check({39,70,100},false);check({40,70,100},true);check({41,70,100},true);
++check({2147483647,4294967294LL,6442450941LL},false);
++check({2147483647,2147483648LL},true);
++check({1},true);check({3584,7168,10752,14336,17920,21504,25088,28672,32256,35840,39424,43008,46592,50176,53760,57344},false);
++check({1},true);check({29475,57344},true);check({-1},false);check({10,9},false);
++std::cout<<"R22_ROUTE_CPP_PASS empty / threshold / uint64 / 1-57344-1 / fresh routes\n";}
++'''
++    execute(tmp_path,cpp.replace('PREDICATE',predicate),'predicate')
++
++
++def test_frozen_math_matmul_and_single_projector_allocation():
++    plain,split=frozen();text=selected()
++    marker='template <uint32_t phase, uint32_t n, uint32_t k, bool streaming'
++    assert body(text,marker)==body(split,marker)
++    serial=body(plain,marker).replace('void MatmulBatch(','void SerialMatmulBatch(')
++    assert serial in text, 'Serial math/flags/producer must remain byte-identical'
++    assert text.count('Projector<H, I> projection;')==1
++    assert text.count('pipe.InitBuffer(inputs, 2, H * 8);')==1
++    assert body(text,'__aicore__ inline void Produce(')==body(plain,'__aicore__ inline void Produce(')
++    assert body(text,'__aicore__ inline void Consume(')==body(plain,'__aicore__ inline void Consume(')
++    mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    old=body(plain,'template <uint32_t H, uint32_t I>\n__global__')
++    prefix=old[:old.index('    Cursor first, second;')]
++    suffix=old[old.index('\n#ifdef __DAV_C310_CUBE__',old.index('    if (batch) {')):]
++    assert mix.startswith(prefix) and mix.endswith(suffix), 'Init, reset, join and drain changed'
++    assert 'if (UseSplit(ends, experts)) {' in mix
++    assert 'projection.template Run<0, 2 * I, I, false>' in mix
++    assert 'projection.template Run<1, H, H, false>' in mix
++
++
++@pytest.mark.parametrize('h,i',[(3840,1280),(4096,1536)])
++def test_actual_cpp_both_schedules_aic_and_aiv0(tmp_path,h,i):
++    text=selected()
++    constants='\n'.join(line for line in text.splitlines() if line.startswith('constexpr uint32_t ') and
++                        any(word+' =' in line for word in ('cores','batchSize','phase0Cores','phase1Cores')))
++    structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    marker='template <uint32_t phase, uint32_t n, uint32_t k, bool streaming'
++    split=body(text,marker)
++    start=text.rfind(marker,0,text.index('void SerialMatmulBatch('))
++    serial=body(text[start:],marker)
++    functions='\n'.join((split,serial)).replace('const uint32_t col = task % columns;',
++        'const uint32_t col = task % columns; current={phase,f.expert,f.row,f.rows,col,0,0};')
++    functions=functions.replace('for (uint32_t g = 0; g < groups; ++g, ++sequence) {',
++        'for (uint32_t g = 0; g < groups; ++g, ++sequence) { current.group=g;')
++    mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    begin=mix.index('    if (UseSplit(ends, experts)) {')
++    schedule=mix[begin:mix.index('\n#ifdef __DAV_C310_CUBE__',mix.index('    Cursor first, second;',begin))]
++    # The first Cube guard after the serial tail begins the common drain.
++    assert schedule.rstrip().endswith('}') and 'SyncAll' not in schedule
++    cpp=r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++MODE
++uint32_t block=0;uint32_t get_block_idx(){return block;}
++void ensure(bool ok,const char* m){if(!ok)throw std::runtime_error(m);}
++struct Task{uint32_t phase,expert,row,rows,col,group,sequence;
++bool operator==(const Task& b)const{return phase==b.phase&&expert==b.expert&&row==b.row&&rows==b.rows&&col==b.col&&group==b.group&&sequence==b.sequence;}};
++Task current;std::vector<Task> actual;
++namespace AscendC{template<class T>T ReadGmBypassDCache(T* p){return *p;}
++enum class HardEvent{FIX_M,M_FIX};template<HardEvent>void SetFlag(int){}template<HardEvent>void WaitFlag(int){}}
++namespace gmm{void Produce(uint8_t*,uint8_t*,uint32_t tile,uint32_t seq){current.group=tile%(current.phase==0?H_VALUE/256:I_VALUE/256);current.sequence=seq;actual.push_back(current);}
++void Consume(int8_t*,uint32_t,uint32_t,uint32_t seq,bool){current.sequence=seq;actual.push_back(current);}}
++void Produce(uint8_t* a,uint8_t* b,uint32_t t,uint32_t s){gmm::Produce(a,b,t,s);}
++void Consume(int8_t* a,uint32_t k,uint32_t m,uint32_t s,bool f){gmm::Consume(a,k,m,s,f);}
++void PublishFix(uint32_t*){}void Wait(uint32_t*){}
++uint32_t* TileFlag(uint32_t*,uint32_t,uint32_t,uint32_t){return nullptr;}
++uint32_t* ActFlag(uint32_t*,uint32_t,uint32_t,uint32_t){return nullptr;}
++uint32_t* InputFlag(uint32_t*,uint32_t,uint32_t,uint32_t){return nullptr;}
++#define __cc__
++enum class asc_store_l2_cache_mode{NORMAL_FIRST_VICTIM};enum class asc_unit_flag_mode{DISABLE};enum class QuantMode_t{NoQuant};enum class asc_relu_pre_mode{NONE};
++template<class... Args>void asc_copy_l0c2gm(Args...){}
++CONSTANTS
++STRUCTS
++PREDICATE
++FUNCTIONS
++struct ProjectorStub{template<uint32_t phase,uint32_t N,uint32_t W,bool split=true,class... Args>void Run(Args...) {}};
++template<uint32_t H,uint32_t I>void run(int64_t* ends,uint32_t experts){
++int8_t *x=nullptr,*act=nullptr;uint8_t *w1=nullptr,*p1=nullptr,*w2=nullptr,*p2=nullptr;
++int32_t *d1=nullptr,*d2=nullptr;uint32_t *flags=nullptr;uint32_t capacity=9999;
++float *s1=nullptr,*s2=nullptr,*xs=nullptr,*actScale=nullptr,*outputScale=nullptr;
++int8_t* output=nullptr;int32_t* destinations=nullptr;ProjectorStub projection;const bool projector=false;
++SCHEDULE
++}
++int main(){for(auto counts:std::vector<std::vector<uint32_t>>{{0,0,0},{1,0,8,128,256,257},{3584,0,1,90,511},{57344},{1},{3584,3584,3584,3584,3584,3584,3584,3584,3584,3584,3584,3584,3584,3584,3584,3584},{1}}){
++std::vector<int64_t> ends;uint64_t sum=0,max=0;for(auto n:counts){sum+=n;max=std::max(max,uint64_t(n));ends.push_back(sum);}
++bool split=sum>0&&5*max>=2*sum;std::vector<Task> fragments;uint32_t row=0;
++for(uint32_t e=0;e<counts.size();++e){uint32_t left=counts[e];while(left){auto n=std::min(left,256U);fragments.push_back({0,e,row,n,0,0,0});row+=n;left-=n;}}
++for(block=0;block<28;++block){actual.clear();run<H_VALUE,I_VALUE>(ends.data(),ends.size());std::vector<Task> expected;uint32_t seq=0;
++auto batch=[&](uint32_t p,uint32_t b){uint32_t workers=split?(p==0?17:11):28,local=split?(p==0?block:block-17):block;
++uint32_t columns=p==0?2*I_VALUE/256:H_VALUE/256,groups=p==0?H_VALUE/256:I_VALUE/256;
++for(uint32_t index=4*b;index<std::min(uint32_t(fragments.size()),4*b+4);++index)for(uint32_t col=0;col<columns;++col)
++if((index*columns+col)%workers==local){auto f=fragments[index];for(uint32_t g=0;g<groups;++g){f.phase=p;f.col=col;f.group=g;f.sequence=seq++;expected.push_back(f);}}};
++uint32_t batches=(fragments.size()+3)/4;
++if(split){uint32_t p=block<17?0:1;for(uint32_t b=0;b<batches;++b)batch(p,b);}
++else{for(uint32_t b=0;b<batches;++b){batch(0,b);if(b)batch(1,b-1);}if(batches)batch(1,batches-1);}
++ensure(actual==expected,"adaptive schedule / phase ownership / K groups / producer sequence mismatch");
++}}std::cout<<"R22_TASK_CPP_PASS both branches / actual AIC-AIV0 / paired three L1 ring / route changes\n";}
++'''
++    for mode in ('VEC','CUBE'):
++        generated=cpp
++        for key,value in dict(MODE='#define __DAV_C310_'+mode+'__',CONSTANTS=constants,STRUCTS=structs,
++            PREDICATE=body(text,'__aicore__ inline bool UseSplit('),FUNCTIONS=functions,SCHEDULE=schedule,
++            H_VALUE=str(h),I_VALUE=str(i)).items():generated=generated.replace(key,value)
++        execute(tmp_path,generated,'tasks-'+mode.lower())
++
++
++@pytest.mark.parametrize('h,i',[(3840,1280),(4096,1536)])
++@pytest.mark.parametrize('split',[False,True])
++def test_actual_cpp_projector_both_row_and_flag_groups(tmp_path,monkeypatch,h,i,split):
++    spec=importlib.util.spec_from_file_location('route_phase',Path(__file__).with_name('test_fragment_phase_split.py'))
++    phase=importlib.util.module_from_spec(spec);spec.loader.exec_module(phase)
++    def extract(text,marker):
++        if marker=='template <uint32_t phase, uint32_t N, uint32_t W>':
++            marker='template <uint32_t phase, uint32_t N, uint32_t W, bool split = true>'
++        elif not split and marker.startswith('template <uint32_t phase, uint32_t n, uint32_t k, bool streaming'):
++            start=text.rfind(marker,0,text.index('void SerialMatmulBatch('))
++            text=text[start:]
++        return body(text,marker)
++    monkeypatch.setattr(phase,'body',extract)
++    def run(path,cpp,name):
++        if not split:
++            cpp=cpp.replace('currentPhase==0?17:11','28').replace('currentPhase==0?block:block-17','block')
++            cpp=cpp.replace('phase==0&&block<17','phase==0').replace('phase==1&&block>=17','phase==1')
++            cpp=cpp.replace('std::min(f.rows,17U)','std::min(f.rows,28U)')
++            cpp=cpp.replace('projector.Run<0,2*'+str(i)+','+str(i)+'>','projector.Run<0,2*'+str(i)+','+str(i)+',false>')
++            cpp=cpp.replace('projector.Run<1,'+str(h)+','+str(h)+'>','projector.Run<1,'+str(h)+','+str(h)+',false>')
++        execute(path,cpp,name+('-split' if split else '-serial'))
++    monkeypatch.setattr(phase,'execute',run)
++    phase.test_actual_projector_rows_flags_and_consumers(tmp_path,h,i,generated_source=selected(),phase0_cores=17)
++
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_native_static_candidate_and_exact_disabled_identity(native,shape):
++    module,_=native
++    assert 'fragment_route_adaptive' in inspect.signature(module._compile).parameters
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,
++                 fragment_ready_cache=True,fragment_phase0_cores=17,static_shape=shape)
++    baseline=module._compile(True,**options)
++    same=module._compile(True,fragment_route_adaptive=False,**options)
++    candidate=module._compile(True,fragment_route_adaptive=True,**options)
++    assert baseline._name==same._name and candidate._name!=same._name
++    generated=Path(candidate._name).with_suffix('.sources')
++    manifest=json.loads((generated/'manifest.json').read_text())
++    assert manifest['shape']==list(shape)
++    assert '-DDEEPEP_LIQUID_FRAGMENT_ROUTE_ADAPTIVE=1' in manifest['flags']
++    assert 'if (UseSplit(ends, experts)) {' in (generated/'liquid_fragment.hpp').read_text()
++
++
++def test_runtime_env_benchmark_and_fixed_shape(native,monkeypatch):
++    module,_=native
++    for key,value in dict(FRAGMENT_OVERLAP='1',FRAGMENT_BATCH='4',FRAGMENT_PHASE_SPLIT='1',
++        FRAGMENT_READY_CACHE='1',FRAGMENT_PHASE0_CORES='17',FRAGMENT_ROUTE_ADAPTIVE='1').items():
++        monkeypatch.setenv('DEEPEP_MEGAMOE_'+key,value)
++    kernels=module.LiquidKernels(True,fused=True)
++    assert getattr(kernels,'fragment_route_adaptive',None) is True
++    assert kernels.with_static_shape((4096,1536,40,448)).fragment_route_adaptive
++    spec=importlib.util.spec_from_file_location('route_bench',ROOT/'scripts/bench_fragment_acceptance.py')
++    bench=importlib.util.module_from_spec(spec);spec.loader.exec_module(bench)
++    args=types.SimpleNamespace(baseline_fragment=False,fragment_batch=4,fragment_phase_split=True,
++        fragment_ready_cache=True,fragment_phase0_cores=17,fragment_route_adaptive=True,arms='abba',
++        combine_mode='baseline',combine_prefetch=2,dispatch_overlap=False,dispatch_gather_rows=1,
++        dispatch_half_producer=False,dispatch_half_quantum=1)
++    bench.configure_baseline(args);baseline=module.LiquidKernels(True,fused=True)
++    assert not baseline.fragment_route_adaptive
++    candidate=bench.select_candidate(baseline,args,module._compile)
++    assert candidate.fragment_route_adaptive
++    fixed=candidate.with_static_shape((4096,1536,40,448))
++    assert bench.arm_identity(baseline,fixed,True)['fragment_route_adaptive']
++    assert bench.arm_identity(baseline,fixed,True)['phase_cores_options']==[[28,28],[17,11]]
++
++
++def test_invalid_selectors_reject_before_sdk(native,monkeypatch):
++    module,_=native
++    assert 'fragment_route_adaptive' in inspect.signature(module._compile).parameters
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,fragment_phase0_cores=17)
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError):module._compile(True,fragment_route_adaptive=value,**options)
++    for extra in (dict(fragment_phase_split=False),dict(fragment_ready_cache=False),dict(fragment_phase0_cores=19),
++                  dict(fragment_overlap=False),dict(fragment_batch=2),dict(dispatch_overlap=True),dict(fragment_trace=True)):
++        config=dict(options);config.update(extra)
++        with pytest.raises(ValueError):module._compile(True,fragment_route_adaptive=True,**config)
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_ROUTE_ADAPTIVE','maybe')
++    with pytest.raises(ValueError):module.LiquidKernels(True,fused=True)
++
++
++def test_generator_rejects_source_drift_and_preserves_disabled():
++    plain,split=frozen();selected();module=load('int4_fragment_route_source')
++    assert module.route_variant(plain,split,False)==split
++    for value in (1,0,None,'1'):
++        with pytest.raises(ValueError):module.route_variant(plain,split,value)
++    for old in ('Cursor cursor;','constexpr uint32_t phase0Cores = 17;','readyFragment != f.id'):
++        with pytest.raises(ValueError):module.route_variant(plain,split.replace(old,old+' /* drift */'),True)
++    with pytest.raises(ValueError):module.route_variant(plain+plain,split,True)
++
++
++def test_trace_is_separate_actual_mix_branch_and_guarded_workers(native):
++    module,_=native
++    generator=load('int4_fragment_route_source')
++    assert hasattr(generator,'route_trace_source'), 'Separate actual MIX route diagnostic is missing'
++    source=generator.route_trace_source(selected())
++    assert 'const bool routeSplit = UseSplit(ends, experts);' in source
++    assert 'if (routeSplit) {' in source
++    assert '28 + get_block_idx() * 2 + get_subblockid()' in source
++    assert 'AscendC::WriteGmBypassDCache(trace + worker, uint32_t(routeSplit ? 1 : 2));' in source
++    assert 'liquid_fragment_route_trace(' in source
++    assert 'fragment_route_trace' in inspect.signature(module._compile).parameters
++    options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,
++                 fragment_phase0_cores=17,fragment_route_adaptive=True)
++    plain=module._compile(True,**options)
++    trace=module._compile(True,fragment_route_trace=True,**options)
++    assert plain._name!=trace._name
++    folder=Path(trace._name).with_suffix('.sources')
++    manifest=json.loads((folder/'manifest.json').read_text())
++    assert '-DDEEPEP_LIQUID_FRAGMENT_ROUTE_TRACE=1' in manifest['flags']
++    assert (folder/'liquid_fragment_route_trace.hpp').is_file()
++    with pytest.raises(ValueError):module._compile(True,fragment_route_trace=True,fused=True)
+--- a/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
+@@ -196,6 +196,7 @@
+             assert report==dict(fragment=control or on,fragment_batch=2 if on else 4,
+                 fragment_phase_split=False,fragment_ready_cache=False,baseline_phase_split=False,phase_cores=[28,28],
+                 baseline_ready_cache=False,fragment_phase0_cores=19,baseline_phase_cores=[28,28],
++                fragment_route_adaptive=False,phase_cores_options=[[28,28]],
+                 baseline_fragment=control,selected_library=chosen.lib._name)
+             header=Path(chosen.lib._name).with_suffix('.sources')/'liquid_fragment.hpp'
+             if report['fragment']:

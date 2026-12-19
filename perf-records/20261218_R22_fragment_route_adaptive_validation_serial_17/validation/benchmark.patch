@@ -1,0 +1,28 @@
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -101,8 +101,11 @@
+     parser.add_argument('--baseline-ready-cache',action='store_true',help='Use R17 cached 19/9 as A control')
+     parser.add_argument('--baseline-phase0-cores',type=int,choices=(17,19),default=19,help='Cached A-control phase0 physical cores')
+     parser.add_argument('--replays',type=int,default=8)
++    parser.add_argument('--clock-lead-us',type=int,default=200_000,help='Future A5 deadline margin for host preparation; original guard unchanged')
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
++    if not 1000 <= args.clock_lead_us <= 10_000_000:
++        parser.error('Clock lead must be 1000..10000000 us')
+     if args.fragment_route_adaptive and not (args.fragment_phase_split and args.fragment_ready_cache and
+             args.fragment_phase0_cores == 17 and args.fragment_batch == 4 and not args.dispatch_overlap and not args.trace):
+         parser.error('Route adaptive requires isolated cached17/11 batch4 fragments')
+@@ -182,11 +185,12 @@
+         with torch.npu.stream(stream):
+             l2 = L2CacheFlusher('/data03/rrh/code/rrh-alt-ep32-20261210/moe-comm-bench/kernels/cache_flush/build/libspot_cache_flush.so',
+                                 device,l2_bytes=props.L2_cache_size,aic_count=props.cube_core_num)
+-            align = ClockAlign(buf,control)
++            align = ClockAlign(buf,control,lead_us=args.clock_lead_us)
+             calibration = align.calibrate()
+             write(local_out/'environment.json',dict(rank=rank,torch=torch.__version__,torch_npu=torch_npu.__version__,
+                 device=torch.npu.get_device_name(rank),stream=stream.npu_stream,l2=l2.metadata(),
+                 l2_addresses=[t.data_ptr() for t in (l2.source,l2.destination,l2.cmo)],calibration=calibration,
++                clock_lead_us=args.clock_lead_us,
+                 standard_sha256=hashlib.sha256((Path(__file__).parents[1]/'docs/acceptance-standard-snapshot.md').read_bytes()).hexdigest(),
+                 baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                 dispatch_overlap=args.dispatch_overlap,

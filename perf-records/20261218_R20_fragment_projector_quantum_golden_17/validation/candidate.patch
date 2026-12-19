@@ -1,0 +1,371 @@
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_projector_quantum_source.py
+@@ -0,0 +1,47 @@
++"""Interleave pooled whole-row projection at fragment granularity only."""
++
++
++def quantum_variant(source, quantum):
++    if type(quantum) is not int or quantum not in (1,4):
++        raise ValueError('Projector quantum requires 1 or 4')
++    if quantum==4:
++        return source
++    if source.count('constexpr uint32_t phaseCores = cores;')!=1 or source.count('readyFragment != f.id')!=1:
++        raise ValueError('Projector quantum requires the frozen cached pooled source')
++    old='''    if (projector) {
++        Cursor first, second;
++        Batch b1, b2;
++        uint32_t batch = 0;
++        while (first.Next(ends, experts, b1)) {
++            projection.template Run<0, 2 * I, I>(b1, d1, s1, xs, act, actScale, nullptr, flags, capacity);
++            if (batch++) {
++                second.Next(ends, experts, b2);
++                projection.template Run<1, H, H>(b2, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++            }
++        }
++        if (batch) {
++            second.Next(ends, experts, b2);
++            projection.template Run<1, H, H>(b2, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++        }
++    } else'''
++    new='''    if (projector) {
++        Cursor fragments;
++        Batch active, current, previous;
++        bool pending = false;
++        current.count = previous.count = 1;
++        while (fragments.Next(ends, experts, active)) {
++            for (uint32_t index = 0; index < active.count; ++index) {
++                current.items[0] = active.items[index];
++                projection.template Run<0, 2 * I, I>(current, d1, s1, xs, act, actScale, nullptr, flags, capacity);
++                if (pending)
++                    projection.template Run<1, H, H>(previous, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++                previous.items[0] = current.items[0];
++                pending = true;
++            }
++        }
++        if (pending)
++            projection.template Run<1, H, H>(previous, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++    } else'''
++    if source.count(old)!=1:
++        raise ValueError('Projector quantum schedule source anchor changed')
++    return source.replace(old,new)
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -16,9 +16,13 @@
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+-             fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,fragment_projector_pool=False):
++             fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,fragment_projector_pool=False,
++             fragment_projector_quantum=4):
+     import deep_ep
+ 
++    if type(fragment_projector_quantum) is not int or fragment_projector_quantum not in (1,4) or (
++            fragment_projector_quantum==1 and not fragment_projector_pool):
++        raise ValueError('Projector quantum requires 1 or 4; 1 requires pooled projectors')
+     if type(fragment_projector_pool) is not bool or (fragment_projector_pool and not fragment_ready_cache):
+         raise ValueError('Pooled projectors require the isolated cached phase-split fragment')
+     if type(fragment_phase0_cores) is not int or fragment_phase0_cores not in (17,19) or (
+@@ -141,6 +145,11 @@
+         inputs.append(Path(__file__).with_name('int4_fragment_projector_source.py'))
+         generated['liquid_fragment.hpp'] = pool_variant(generated['liquid_fragment.hpp'],True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_POOL=1')
++    if fragment_projector_quantum!=4:
++        from .int4_fragment_projector_quantum_source import quantum_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_projector_quantum_source.py'))
++        generated['liquid_fragment.hpp'] = quantum_variant(generated['liquid_fragment.hpp'],fragment_projector_quantum)
++        flags.append(f'-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_QUANTUM={fragment_projector_quantum}')
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -333,6 +342,10 @@
+         if projector_pool not in ('0','1'):
+             raise ValueError('Pooled projector environment requires 0 or 1')
+         self.fragment_projector_pool = projector_pool == '1'
++        projector_quantum = os.getenv('DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_QUANTUM','4')
++        if projector_quantum not in ('1','4'):
++            raise ValueError('Projector quantum environment requires 1 or 4')
++        self.fragment_projector_quantum = int(projector_quantum)
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+@@ -343,6 +356,7 @@
+                             fragment_ready_cache=self.fragment_ready_cache,
+                             fragment_phase0_cores=self.fragment_phase0_cores,
+                             fragment_projector_pool=self.fragment_projector_pool,
++                            fragment_projector_quantum=self.fragment_projector_quantum,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -356,6 +370,7 @@
+                                fragment_ready_cache=self.fragment_ready_cache,
+                                fragment_phase0_cores=self.fragment_phase0_cores,
+                                fragment_projector_pool=self.fragment_projector_pool,
++                               fragment_projector_quantum=self.fragment_projector_quantum,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -26,7 +26,8 @@
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT'] = '1' if getattr(args,'baseline_phase_split',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE'] = '1' if getattr(args,'baseline_ready_cache',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE0_CORES'] = str(getattr(args,'baseline_phase0_cores',19))
+-    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_POOL'] = '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_POOL'] = '1' if getattr(args,'baseline_projector_pool',False) else '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_QUANTUM'] = '4'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+ 
+@@ -41,6 +42,7 @@
+                                  fragment_ready_cache=getattr(args,'fragment_ready_cache',False),
+                                  fragment_phase0_cores=getattr(args,'fragment_phase0_cores',19),
+                                  fragment_projector_pool=getattr(args,'fragment_projector_pool',False),
++                                 fragment_projector_quantum=getattr(args,'fragment_projector_quantum',4),
+                                  combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+         candidate.fragment_overlap = args.combine_mode == 'baseline'
+         candidate.fragment_batch = args.fragment_batch
+@@ -48,6 +50,7 @@
+         candidate.fragment_ready_cache = getattr(args,'fragment_ready_cache',False)
+         candidate.fragment_phase0_cores = getattr(args,'fragment_phase0_cores',19)
+         candidate.fragment_projector_pool = getattr(args,'fragment_projector_pool',False)
++        candidate.fragment_projector_quantum = getattr(args,'fragment_projector_quantum',4)
+         candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+         candidate.dispatch_overlap = args.dispatch_overlap
+         candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -69,6 +72,8 @@
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_projector_pool=getattr(selected,'fragment_projector_pool',False),
+                 baseline_projector_pool=getattr(baseline,'fragment_projector_pool',False),
++                fragment_projector_quantum=getattr(selected,'fragment_projector_quantum',4),
++                baseline_projector_quantum=getattr(baseline,'fragment_projector_quantum',4),
+                 projector_cores=[28,28] if getattr(selected,'fragment_projector_pool',False) or not selected.fragment_phase_split else [selected.fragment_phase0_cores,28-selected.fragment_phase0_cores],
+                 fragment_phase0_cores=getattr(selected,'fragment_phase0_cores',19),
+                 phase_cores=[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores] if selected.fragment_phase_split else [28,28],
+@@ -96,13 +101,19 @@
+     parser.add_argument('--fragment-phase0-cores',type=int,choices=(17,19),default=19,help='GMM1 cores; GMM2 uses the remainder of 28')
+     parser.add_argument('--fragment-ready-cache',action='store_true',help='Reuse successful fragment activation readiness on each AIC')
+     parser.add_argument('--fragment-projector-pool',action='store_true',help='Use all 28 AIV1 workers for activation and return')
++    parser.add_argument('--fragment-projector-quantum',type=int,choices=(1,4),default=4,help='Activation/previous-return fragment quantum on pooled AIV1')
+     parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
+     parser.add_argument('--baseline-phase-split',action='store_true',help='Use original 19/9 fragment with ready cache disabled as A control')
+     parser.add_argument('--baseline-ready-cache',action='store_true',help='Use R17 cached 19/9 as A control')
+     parser.add_argument('--baseline-phase0-cores',type=int,choices=(17,19),default=19,help='Select a frozen cached phase-group control')
++    parser.add_argument('--baseline-projector-pool',action='store_true',help='Select frozen R19 same-core pooled projectors as A control')
+     parser.add_argument('--replays',type=int,default=8)
+     parser.add_argument('--output',type=Path,required=True)
+     args = parser.parse_args()
++    if args.fragment_projector_quantum!=4 and not args.fragment_projector_pool:
++        parser.error('Nondefault projector quantum requires pooled projectors')
++    if args.baseline_projector_pool and not args.baseline_ready_cache:
++        parser.error('Pooled control requires the cached phase-split fragment')
+     if args.fragment_projector_pool and not args.fragment_ready_cache:
+         parser.error('Pooled projectors require the isolated cached phase split')
+     if args.fragment_ready_cache and not args.fragment_phase_split:
+@@ -200,6 +211,8 @@
+                 baseline_ready_cache=getattr(baseline,'fragment_ready_cache',False),
+                 fragment_projector_pool=getattr(candidate,'fragment_projector_pool',False),
+                 baseline_projector_pool=getattr(baseline,'fragment_projector_pool',False),
++                fragment_projector_quantum=getattr(candidate,'fragment_projector_quantum',4),
++                baseline_projector_quantum=getattr(baseline,'fragment_projector_quantum',4),
+                 candidate_projector_cores=arm_identity(baseline,candidate,True)['projector_cores'],
+                 fragment_phase0_cores=candidate.fragment_phase0_cores,
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+--- /dev/null
++++ b/experiments/megamoe/docs/fragment-projector-quantum-plan-20261218.md
+@@ -0,0 +1,28 @@
++# R20 Projector Fragment Interleave Implementation Plan
++
++> **For agentic workers:** Execute inline under the user's existing instruction; no subagents or permission handoff.
++
++**Goal:** Test single-fragment activation/previous-return scheduling on pooled AIV1 while keeping the frozen R19 AIC/AIV0 batch4 tasks and ready-cache protocol.
++
++**Architecture:** AIC/AIV0 retain the independent 17/11 or 19/9 loops, original global-column ownership, full K256 producer, three L1 slots and FIX publishing. Pooled AIV1 keeps 28 whole-row projectors and the original Projector.Run; only its batch4 activation/previous-batch-return loop is replaced by activation fragment n / return fragment n−1 / final return. Each call uses a Batch with count=1 and an original Fragment copied from the unchanged Cursor. This hypothesis may add scalar calls and waits; no performance conclusion follows from CPU tests.
++
++**Tech Stack:** Existing Python source transforms/native JIT, actual generated C++ CPU schedule harness, bisheng dav-3510, EP16 ACLGraph cold-cache profiler.
++
++## Files and responsibilities
++
++- Create `python/deep_ep_experimental/megamoe/int4_fragment_projector_quantum_source.py`: strict `quantum_variant(source, quantum)` selector; 4 returns identical bytes, 1 replaces exactly the frozen pooled AIV1 branch and rejects source drift.
++- Modify `python/deep_ep_experimental/megamoe/int4_native.py`: `fragment_projector_quantum=4` argument, strict int choices 1/4 with 1 requiring pool, conditional source generation/identity flag, environment `DEEPEP_MEGAMOE_FRAGMENT_PROJECTOR_QUANTUM` and static propagation.
++- Modify `scripts/bench_fragment_acceptance.py`: candidate quantum and explicit baseline pool selector; baseline quantum remains 4. Record selected/baseline quantum in arm and environment metadata. Existing commands keep their old defaults.
++- Create `tests/w4a8/test_fragment_projector_quantum.py`: actual schedule, task/row/flag ownership, native/static/API and baseline/candidate metadata tests.
++
++## Execution
++
++- [ ] RED: run `test-venv/bin/python -m pytest -q r20-source/experiments/megamoe/tests/w4a8/test_fragment_projector_quantum.py > r20-red.log 2>&1`; each test must fail because the new selector/module is absent, with original complete stdout retained.
++- [ ] Implement strict source transform after pooled generation. The new AIV1 branch uses `Cursor cursor; Batch active, current, previous; bool pending=false; current.count=previous.count=1;`. For each original active fragment, copy it into current, run phase0(current), run phase1(previous) when pending, copy current into previous, and set pending. After the cursor finishes, run phase1(previous) exactly once when pending. Do not edit Projector.Run or MatmulBatch.
++- [ ] Add native selector/conditional flag `-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_QUANTUM=1`; add input generator only for quantum1. Default 4 must preserve R19 generated headers, normalized compiler flags and binary SHA. Runtime/static and benchmark must propagate actual quantum; only `--baseline-projector-pool` selects R19 as A.
++- [ ] GREEN: run the same exact test command and the R19/core/ready/phase regression set. C++ harness must exercise both core groups, empty experts, 1/18/19/20/255/256/257 rows, and repeated 1→57344→1 routes, checking exactly one activation/return call per Fragment id on every AIV1 worker. Preserve first failed actual C++ files immediately.
++- [ ] Freeze chosen same-core R19 control from completed measurements; do not mix medians from different rounds. Compile dynamic plus four full shapes for quantum1, pooled quantum4 and serial. Audit actual generated headers and disabled control binary identities.
++- [ ] Golden both cases BS1→448→1 with independent CPU output/reference/hash and changed-route graph replay before performance. Run same-core pooled quantum4 and serial pairs independently: BS1/448, balanced/P99, ABBA/BAAB, replays8/discard first3, same-stream L2/input→64KiB NOP→A5→operator.
++- [ ] Commit candidate code, RED/GREEN/compiler failures, code patch, original rank/replay/profiler data, comparison and acceptance together under `experiments/megamoe/perf-records/20261218_R20_*`; push/bundle/guarded sync sequentially.
++
++**Evidence and limits:** R18 same-field and serial measurements show mixed balanced/P99 effects; R19 is still being measured when this plan is written. R14 changed global AIC batching; this attempt changes only pooled AIV1 granularity. Preserve the original integer weight expansion, full INT32 dots, whole-row SwiGLU/amax/quant, flags and SHMEM. Do not claim dispatch/dequant overlap from this attempt. Mark 未按范式验收 while online revision, customer StaticKernel API, integer P99 and full78 remain unresolved. Stop launching long pairs near the 11:00 deadline.
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_fragment_projector_quantum.py
+@@ -0,0 +1,155 @@
++"""Execute single-fragment projector schedules while preserving actual matrix ownership."""
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import re
++import types
++
++import pytest
++
++def support(name,filename):
++    spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(filename))
++    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
++
++pool=support('quantum_pool','test_fragment_projector_pool.py')
++phase=pool.phase
++common=pool.common
++native=common.native
++ROOT=Path(__file__).resolve().parents[2]
++PY=ROOT/'python/deep_ep_experimental/megamoe'
++
++def selected(cores):
++    assert (PY/'int4_fragment_projector_quantum_source.py').is_file(),'Projector quantum generator is missing'
++    return common.load('int4_fragment_projector_quantum_source').quantum_variant(pool.selected(cores),1)
++
++@pytest.mark.parametrize('h,i',[(3840,1280),(4096,1536)])
++@pytest.mark.parametrize('cores',[17,19])
++def test_actual_cube_and_aiv0_tasks_keep_frozen_batch4(tmp_path,h,i,cores):
++    phase.test_actual_cpp_disjoint_phase_tasks_and_producer_ring(tmp_path,h,i,generated_source=selected(cores),phase0_cores=cores)
++
++@pytest.mark.parametrize('h,i',[(3840,1280),(4096,1536)])
++@pytest.mark.parametrize('cores',[17,19])
++def test_actual_projector_math_row_ownership_and_activation_publishers(tmp_path,h,i,cores):
++    phase.test_actual_projector_rows_flags_and_consumers(tmp_path,h,i,generated_source=selected(cores),phase0_cores=cores,projector_cores=28)
++
++@pytest.mark.parametrize('cores',[17,19])
++def test_actual_aiv1_fragment_schedule_and_final_return(tmp_path,cores):
++    text=selected(cores)
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores) = \d+;',text))
++    structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    mix=common.body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    begin=mix.index('    Cursor cursor;');schedule=mix[begin:mix.index('\n#ifdef __DAV_C310_CUBE__',begin)]
++    cpp=r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __aicore__
++#define __gm__
++#define __DAV_C310_VEC__
++uint32_t block=0;uint32_t get_block_idx(){return block;}
++namespace AscendC{template<class T>T ReadGmBypassDCache(T* p){return *p;}}
++void ensure(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
++CONSTANTS
++STRUCTS
++struct Call{uint32_t phase,id,expert,row,rows;bool operator==(const Call& b)const{
++return phase==b.phase&&id==b.id&&expert==b.expert&&row==b.row&&rows==b.rows;}};
++std::vector<Call> actual;
++struct ProjectorStub{template<uint32_t phase,uint32_t N,uint32_t W,class... Args>void Run(const Batch& batch,Args...){
++ensure(batch.count==1,"AIV1 call contains more than one fragment");auto f=batch.items[0];
++actual.push_back({phase,f.id,f.expert,f.row,f.rows});}};
++template<uint32_t phase,uint32_t N,uint32_t K,class... Args>void MatmulBatch(Args...){throw std::runtime_error("pooled AIV1 ran producer");}
++template<uint32_t H,uint32_t I>void run(int64_t* ends,uint32_t experts){
++int8_t *x=nullptr,*act=nullptr;uint8_t *w1=nullptr,*p1=nullptr,*w2=nullptr,*p2=nullptr;
++int32_t *d1=nullptr,*d2=nullptr;uint32_t *flags=nullptr;uint32_t capacity=9999;
++float *s1=nullptr,*s2=nullptr,*xs=nullptr,*actScale=nullptr,*outputScale=nullptr;
++int8_t* output=nullptr;int32_t* destinations=nullptr;ProjectorStub projection;const bool projector=true;
++SCHEDULE
++}
++int main(){for(auto counts:std::vector<std::vector<uint32_t>>{{0,0,0},{1,0,18,19,20,255,256,257},{57344},{1},{57344},{1}}){
++std::vector<int64_t> ends;std::vector<Call> fragments;uint32_t rows=0,id=0;
++for(uint32_t expert=0;expert<counts.size();++expert){uint32_t local=0;
++while(local<counts[expert]){uint32_t size=std::min(256U,counts[expert]-local);
++fragments.push_back({0,id++,expert,rows+local,size});local+=size;}rows+=counts[expert];ends.push_back(rows);}
++std::vector<Call> expected;
++for(uint32_t j=0;j<fragments.size();++j){expected.push_back(fragments[j]);
++if(j){auto prior=fragments[j-1];prior.phase=1;expected.push_back(prior);}}
++if(!fragments.empty()){auto last=fragments.back();last.phase=1;expected.push_back(last);}
++for(block=0;block<28;++block){actual.clear();run<4096,1536>(ends.data(),ends.size());
++ensure(actual==expected,"AIV1 fragment order or exact row range differs");}}
++std::cout<<"R20_AIV1_FRAGMENT_ORDER_PASS 28 workers / exact ids and rows / empty and 1-57344-1\n";}
++'''
++    for key,value in dict(CONSTANTS=constants,STRUCTS=structs,SCHEDULE=schedule).items():
++        anchor='\n'+key+'\n';assert cpp.count(anchor)==1
++        cpp=cpp.replace(anchor,'\n'+value+'\n')
++    phase.execute(tmp_path,cpp,'quantum-schedule')
++
++def test_strict_quantum_transform_preserves_disabled_source_and_rejects_drift():
++    selected(19);module=common.load('int4_fragment_projector_quantum_source')
++    original=pool.selected(19)
++    assert module.quantum_variant(original,4)==original
++    for value in (None,True,0,2,'1'):
++        with pytest.raises(ValueError):module.quantum_variant(original,value)
++    for source in (pool.HEADER.read_text(),original+original,selected(19)):
++        with pytest.raises(ValueError):module.quantum_variant(source,1)
++
++@pytest.mark.parametrize('shape',[(3840,1280,24,1),(3840,1280,24,448),(4096,1536,40,1),(4096,1536,40,448)])
++def test_native_static_identity_keeps_quantum4_control(native,shape):
++    module,_=native
++    assert 'fragment_projector_quantum' in inspect.signature(module._compile).parameters,'Native projector quantum selector is missing'
++    opts=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,
++              fragment_phase0_cores=17,fragment_projector_pool=True,static_shape=shape)
++    control=module._compile(True,**opts)
++    disabled=module._compile(True,fragment_projector_quantum=4,**opts)
++    candidate=module._compile(True,fragment_projector_quantum=1,**opts)
++    assert control._name==disabled._name and control._name!=candidate._name
++    generated=Path(candidate._name).with_suffix('.sources')
++    manifest=json.loads((generated/'manifest.json').read_text())
++    assert '-DDEEPEP_LIQUID_FRAGMENT_PROJECTOR_QUANTUM=1' in manifest['flags']
++    assert manifest['shape']==list(shape)
++    text=(generated/'liquid_fragment.hpp').read_text();original=selected(17)
++    marker='template <uint32_t H, uint32_t I>\n__global__'
++    assert text[:text.index(marker)]==original[:original.index(marker)]
++    actual,expected=(common.body(source,marker) for source in (text,original))
++    start='KERNEL_TASK_TYPE_DEFAULT'
++    assert actual[actual.index(start):]==expected[expected.index(start):]
++    assert f'constexpr uint32_t capacity = {(shape[3]*128+255)//256+shape[2]};' in actual
++    assert f'constexpr uint32_t experts = {shape[2]};' in actual
++
++def test_runtime_static_and_same_core_pool_control_report_actual_quantum(native,monkeypatch):
++    module,_=native
++    assert 'fragment_projector_quantum' in inspect.signature(module._compile).parameters
++    for key,value in dict(FRAGMENT_OVERLAP='1',FRAGMENT_BATCH='4',FRAGMENT_PHASE_SPLIT='1',FRAGMENT_READY_CACHE='1',
++                          FRAGMENT_PHASE0_CORES='17',FRAGMENT_PROJECTOR_POOL='1',FRAGMENT_PROJECTOR_QUANTUM='1',
++                          COMBINE_MODE='baseline',COMBINE_PREFETCH='2').items():
++        monkeypatch.setenv('DEEPEP_MEGAMOE_'+key,value)
++    kernels=module.LiquidKernels(True,fused=True)
++    assert kernels.fragment_projector_quantum==1
++    assert kernels.with_static_shape((4096,1536,40,448)).fragment_projector_quantum==1
++    spec=importlib.util.spec_from_file_location('quantum_bench',ROOT/'scripts/bench_fragment_acceptance.py')
++    bench=importlib.util.module_from_spec(spec);spec.loader.exec_module(bench)
++    args=types.SimpleNamespace(baseline_fragment=True,baseline_phase_split=True,baseline_ready_cache=True,
++        baseline_phase0_cores=17,baseline_projector_pool=True,fragment_batch=4,fragment_phase_split=True,
++        fragment_ready_cache=True,fragment_phase0_cores=17,fragment_projector_pool=True,fragment_projector_quantum=1,
++        arms='abba',combine_mode='baseline',combine_prefetch=2,dispatch_overlap=False,dispatch_gather_rows=1,
++        dispatch_half_producer=False,dispatch_half_quantum=1)
++    bench.configure_baseline(args);baseline=module.LiquidKernels(True,fused=True)
++    assert baseline.fragment_projector_pool and baseline.fragment_projector_quantum==4
++    candidate=bench.select_candidate(baseline,args,module._compile)
++    a,b=baseline.with_static_shape((4096,1536,40,448)),candidate.with_static_shape((4096,1536,40,448))
++    assert bench.arm_identity(a,b,False)['fragment_projector_quantum']==4
++    assert bench.arm_identity(a,b,True)['fragment_projector_quantum']==1
++    assert bench.arm_identity(a,b,True)['baseline_projector_quantum']==4
++    assert bench.arm_identity(a,b,False)['projector_cores']==[28,28]
++    assert bench.arm_identity(a,b,True)['phase_cores']==[17,11]
++
++def test_invalid_quantum_requests_fail_before_sdk(native):
++    module,_=native
++    assert 'fragment_projector_quantum' in inspect.signature(module._compile).parameters
++    for value in (None,True,0,2,'1'):
++        with pytest.raises(ValueError):module._compile(True,fused=True,fragment_projector_quantum=value)
++    with pytest.raises(ValueError):module._compile(True,fused=True,fragment_projector_quantum=1)
++    with pytest.raises(ValueError):module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,
++                                               fragment_ready_cache=True,fragment_projector_quantum=1)
+--- a/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_batch2.py
+@@ -197,6 +197,7 @@
+                 fragment_phase_split=False,fragment_ready_cache=False,baseline_phase_split=False,phase_cores=[28,28],
+                 baseline_ready_cache=False,fragment_phase0_cores=19,baseline_phase_cores=[28,28],
+                 fragment_projector_pool=False,baseline_projector_pool=False,projector_cores=[28,28],
++                    fragment_projector_quantum=4,baseline_projector_quantum=4,
+                 baseline_fragment=control,selected_library=chosen.lib._name)
+             header=Path(chosen.lib._name).with_suffix('.sources')/'liquid_fragment.hpp'
+             if report['fragment']:

@@ -1,0 +1,573 @@
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_phase_trace_source.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_phase_trace_source.py
+@@ -0,0 +1,91 @@
++"""Instrument the independently advancing 19/9 groups without changing synchronization."""
++
++
++def instrument(source):
++    def replace(old, new, count=1):
++        nonlocal source
++        if source.count(old) != count:
++            raise ValueError(f'Phase trace anchor mismatch: {old[:80]!r}')
++        source = source.replace(old, new)
++
++    for anchor in ('constexpr uint32_t phase0Cores = 19;', 'constexpr uint32_t phase1Cores = 9;',
++                   '    Cursor cursor;\n', '    uint32_t base = 0, sequence = 0;\n'):
++        replace(anchor, anchor)
++    replace('#pragma once', '#pragma once\n#include "liquid_fragment_timer.hpp"')
++    replace('namespace liquid256::fragment {',
++            'namespace liquid256::fragment_phase_trace {\nusing fragment_profile::Timer;\nusing fragment_profile::Tag;')
++    replace('}  // namespace liquid256::fragment', '}  // namespace liquid256::fragment_phase_trace')
++    replace('extern "C" void liquid_fragment(', 'extern "C" void liquid_fragment_phase_trace(')
++    replace('liquid256::fragment::LiquidFragment', 'liquid256::fragment_phase_trace::LiquidFragment', 2)
++    replace('uint32_t& base, uint32_t& sequence)', 'uint32_t& base, uint32_t& sequence, Timer& timer)')
++    replace('__gm__ int32_t* destinations, __gm__ uint32_t* flags, uint32_t capacity)',
++            '__gm__ int32_t* destinations, __gm__ uint32_t* flags, uint32_t capacity, Timer& timer)')
++    replace('__gm__ uint32_t* flags, uint32_t capacity, uint32_t experts)',
++            '__gm__ uint32_t* flags, uint32_t capacity, uint32_t experts, __gm__ int64_t* trace)')
++    replace('int capacity, int experts, int h)', 'int capacity, int experts, int h, int64_t* trace)')
++    replace('flags, capacity, experts);', 'flags, capacity, experts, trace);', 2)
++    replace('flags, capacity, base, sequence);\n', 'flags, capacity, base, sequence, timer);\n', 2)
++    replace('nullptr, flags, capacity);', 'nullptr, flags, capacity, timer);')
++    replace('destinations, flags, capacity);', 'destinations, flags, capacity, timer);')
++    replace('    asc_init();', '''    asc_init();
++#ifdef __DAV_C310_CUBE__
++    const uint32_t lane = get_block_idx() * 3;
++#else
++    const uint32_t lane = get_block_idx() * 3 + get_subblockid() + 1;
++#endif
++    Timer timer(trace, lane);
++    const auto kernelStart = timer.cycle();''')
++    replace('PublishFix(__gm__ uint32_t* pending)',
++            'PublishFix(__gm__ uint32_t* pending, Timer& timer, int64_t start, uint64_t tag)')
++    replace('AscendC::WriteGmBypassDCache(pending, uint32_t{1});',
++            'AscendC::WriteGmBypassDCache(pending, uint32_t{1});\n    timer.record(9, start, timer.cycle(), tag);')
++    replace('__gm__ uint32_t* pending = nullptr;',
++            '__gm__ uint32_t* pending = nullptr;\n    int64_t pendingStart = 0;\n    uint64_t pendingTag = 0;')
++    replace('PublishFix(pending);\n', 'PublishFix(pending, timer, pendingStart, pendingTag);\n', 2)
++    replace('        const uint32_t col = task % columns;', '''        const uint32_t col = task % columns;
++        const auto tag = Tag(phase, f.id, f.expert, col);
++        const auto taskStart = timer.cycle();''')
++    replace('''        if constexpr (phase == 1) {
++            for (uint32_t worker = 0; worker < phase0Cores && worker < f.rows; ++worker)
++                Wait(ActFlag(flags, capacity, f.id, worker));
++        }''', '''        if constexpr (phase == 1) {
++            const auto waitStart = timer.cycle();
++            for (uint32_t worker = 0; worker < phase0Cores && worker < f.rows; ++worker)
++                Wait(ActFlag(flags, capacity, f.id, worker));
++            timer.record(8, waitStart, timer.cycle(), tag);
++        }''')
++    replace('''        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
++#endif''', '''        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
++        const auto computeStart = timer.cycle();
++#endif''')
++    replace('''        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(0);
++        asc_copy_l0c2gm''', '''        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(0);
++        timer.record(1 + phase, computeStart, timer.cycle(), tag);
++        pendingStart = timer.cycle();
++        pendingTag = tag;
++        asc_copy_l0c2gm''')
++    replace('''        pending = TileFlag(flags, f.id, phase, col);
++#endif''', '''        pending = TileFlag(flags, f.id, phase, col);
++#else
++        timer.record(3 + phase, taskStart, timer.cycle(), tag);
++#endif''')
++    replace('''            for (uint32_t col = 0; col < N / 256; ++col) Wait(TileFlag(flags, f.id, phase, col));''',
++            '''            const auto tag = Tag(phase, f.id, f.expert, worker);
++            const auto waitStart = timer.cycle();
++            for (uint32_t col = 0; col < N / 256; ++col) Wait(TileFlag(flags, f.id, phase, col));
++            const auto projectStart = timer.cycle();
++            timer.record(7, waitStart, projectStart, tag);''')
++    replace('''            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(3);
++            if constexpr''', '''            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(3);
++            timer.record(5 + phase, projectStart, timer.cycle(), tag);
++            if constexpr''')
++    replace('''#endif
++#endif
++}
++}  // namespace liquid256::fragment_phase_trace''', '''#endif
++    timer.record(0, kernelStart, timer.cycle(), 0);
++    timer.flush();
++#endif
++}
++}  // namespace liquid256::fragment_phase_trace''')
++    return source
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_phase_trace.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_phase_trace.py
+@@ -0,0 +1,60 @@
++"""Independent scalar observations of physical GMM1/GMM2 groups; diagnostic only."""
++from .int4_fragment_trace import (CAPACITY, LANES, LANE_WORDS, VERSION, EVENTS, SEMANTICS, FragmentTrace,
++                                 decode_lane as decode_fragment_lane, overlaps, chrome_trace)
++
++
++def decode_lane(data, rank, lane):
++    records = decode_fragment_lane(data, rank, lane)
++    expected = {'gmm1_observed': 1, 'weight_gmm1_submit': 1, 'swiglu_observed': 1,
++                'gmm2_observed': 2, 'weight_gmm2_submit': 2, 'return_quant_observed': 2,
++                'gmm2_wait_activation': 2}
++    for record in records:
++        if record['event'] == EVENTS[0]:
++            continue
++        phase = record['phase']
++        if record['event'] in expected and phase != expected[record['event']]:
++            raise ValueError('Trace event does not match phase')
++        if phase != (1 if lane // 3 < 19 else 2):
++            raise ValueError('Trace event does not match physical phase group')
++    return records
++
++
++class PhaseTrace:
++    """Compile and allocate before capture; preserve the buffer's SHMEM entry types."""
++    headers = FragmentTrace.headers
++
++    @classmethod
++    def create(cls, buf):
++        import copy
++        import torch
++        from .int4_native import _compile
++
++        if buf.schedule != 'static' or buf.mma_type != 'int8xint4' or buf._plan is None:
++            raise ValueError('Prepare an INT8xINT4 static buffer before phase tracing')
++        if buf._stream_is_capturing():
++            raise RuntimeError('Create phase trace before graph capture')
++        result = cls()
++        result.data = torch.full((LANES, LANE_WORDS), -1, dtype=torch.int64, device=buf._device)
++        result.lib = _compile(True, fused=True, fragment_overlap=True, fragment_phase_split=True,
++                              fragment_phase_trace=True)
++        result.kernels = copy.copy(buf._plan.kernels)
++        result.kernels.fragment_overlap = True
++        result.kernels.fragment_batch = 4
++        result.kernels.fragment_phase_split = True
++        class Proxy:
++            def __getattr__(self, name):
++                return getattr(result.lib, name)
++        proxy = Proxy()
++        proxy.liquid_fragment = lambda *args: result.lib.liquid_fragment_phase_trace(*args, result.data.data_ptr())
++        for name in ('barrier', 'send', 'map', 'move', 'route', 'pack_dispatch', 'smooth_dispatch', 'combine'):
++            old, new = getattr(buf._plan.kernels.lib, 'liquid_'+name), getattr(result.lib, 'liquid_'+name)
++            new.argtypes, new.restype = old.argtypes, old.restype
++        result.kernels.lib = proxy
++        return result
++
++    def reset(self):
++        self.data.fill_(-1)
++
++    def read(self, rank):
++        return [record for lane, data in enumerate(self.data.cpu().tolist())
++                for record in decode_lane(data, rank, lane)]
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_trace.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_trace.py
+@@ -123,6 +123,11 @@
+     def reset(self):
+         self.data.fill_(-1)
+ 
++    def headers(self):
++        return [dict(lane=lane,version=values[0],count=values[1],capacity=CAPACITY,
++                     active=any(value != -1 for value in values),overflow=values[1] > CAPACITY)
++                for lane,values in enumerate(self.data[:, :4].cpu().tolist())]
++
+     def read(self, rank):
+         return [record for lane,data in enumerate(self.data.cpu().tolist())
+                 for record in decode_lane(data, rank, lane)]
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -16,9 +16,12 @@
+              gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False,fragment_trace=False,
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+-             fragment_phase_split=False):
++             fragment_phase_split=False,fragment_phase_trace=False):
+     import deep_ep
+ 
++    if type(fragment_phase_trace) is not bool or (fragment_phase_trace and
++            (not fragment_phase_split or static_shape is not None or fragment_trace)):
++        raise ValueError('Phase trace requires independent dynamic phase split without other tracing')
+     if type(fragment_phase_split) is not bool or (fragment_phase_split and
+             (not (urma and fused and fragment_overlap) or trace or fragment_trace or dispatch_overlap or
+              dispatch_trace or dispatch_half_producer or dispatch_gather_rows != 1 or dispatch_half_quantum != 1 or
+@@ -119,6 +122,13 @@
+         inputs.append(Path(__file__).with_name('int4_fragment_phase_source.py'))
+         generated['liquid_fragment.hpp'] = phase_variant(header.with_name('liquid_fragment.hpp').read_text(),True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1')
++    if fragment_phase_trace:
++        from .int4_fragment_phase_trace_source import instrument as instrument_phase
++        inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
++                       Path(__file__).with_name('int4_fragment_phase_trace_source.py')))
++        generated['liquid_fragment_phase_trace.hpp'] = instrument_phase(generated['liquid_fragment.hpp'])
++        source_headers.append(header.with_name('liquid_fragment_phase_trace.hpp'))
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_PHASE_TRACE=1')
+     if fragment_trace:
+         from .int4_fragment_source import instrument as instrument_fragment
+         inputs.extend((header.with_name('liquid_fragment_timer.hpp'),
+@@ -234,7 +244,7 @@
+                         for name, content in generated.items():
+                             (Path(scratch) / name).write_text(content)
+                     source.write_text("".join(f'#include "{item.name}"\n' for item in source_headers))
+-                    if static_shape is not None:
++                    if static_shape is not None or fragment_trace or fragment_phase_trace:
+                         import json
+                         saved = target.with_suffix('.sources')
+                         saved.mkdir(exist_ok=True)
+@@ -277,6 +287,9 @@
+     if fragment_trace:
+         lib.liquid_fragment_trace.argtypes = lib.liquid_fragment.argtypes + [ctypes.c_void_p]
+         lib.liquid_fragment_trace.restype = None
++    if fragment_phase_trace:
++        lib.liquid_fragment_phase_trace.argtypes = lib.liquid_fragment.argtypes + [ctypes.c_void_p]
++        lib.liquid_fragment_phase_trace.restype = None
+     if static_shape is not None:
+         from .int4_static_source import StaticLibrary
+         return StaticLibrary(lib,static_shape)
+--- a/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -66,6 +66,7 @@
+     parser.add_argument('--load',choices=('balanced','p99','both'),default='both')
+     parser.add_argument('--arms',choices=('baseline','fragment','abba','baab'),default='abba')
+     parser.add_argument('--trace',action='store_true',help='Independent instrumented fragment diagnostic only')
++    parser.add_argument('--phase-trace',action='store_true',help='Independent scalar trace of the 19/9 phase split')
+     parser.add_argument('--static-shape',action='store_true',help='Compile both arms for each complete case/BS shape')
+     parser.add_argument('--profile',action='store_true',help='Collect an independent NPU task timeline for every arm')
+     parser.add_argument('--dispatch-overlap',action='store_true',help='Candidate streams dispatch/gather inside fragment MIX')
+@@ -82,6 +83,10 @@
+     args = parser.parse_args()
+     if args.replays < 5 or any(not 1 <= bs <= 512 for bs in args.bs):
+         parser.error('Need >=5 replays and BS in 1..512')
++    if args.phase_trace and (not args.fragment_phase_split or args.arms != 'fragment' or args.trace or
++            args.profile or args.static_shape or args.baseline_fragment or args.fragment_batch != 4 or
++            args.dispatch_overlap or args.combine_mode != 'baseline'):
++        parser.error('Phase trace requires separate dynamic phase split --arms fragment without other diagnostics')
+     if args.trace and args.arms != 'fragment':
+         parser.error('Trace is a separate fragment-only diagnostic; use --arms fragment')
+     if args.profile and args.trace:
+@@ -161,7 +166,7 @@
+                 baseline_fragment=args.baseline_fragment,fragment_batch=args.fragment_batch,
+                 fragment_phase_split=args.fragment_phase_split,
+                 candidate_phase_cores=[19,9] if args.fragment_phase_split else [28,28],
+-                diagnostic_only=args.trace or args.profile,
++                diagnostic_only=args.trace or args.phase_trace or args.profile,phase_trace=args.phase_trace,
+                 superkernel=False,static_kernel='Dedicated full-shape binary per case/BS' if args.static_shape else
+                     'Candidate H/I template fixed; complete baseline static-shape audit pending',
+                 measurement='A5 release to same-stream completion; includes launch gaps',
+@@ -193,9 +198,12 @@
+                         buf.prepare(bs)
+                         buf._plan.kernels = candidate if on else baseline
+                         trace = None
+-                        if args.trace:
++                        if args.trace or args.phase_trace:
+                             from deep_ep_experimental.megamoe.int4_fragment_trace import FragmentTrace,chrome_trace,overlaps
+-                            if args.dispatch_overlap:
++                            if args.phase_trace:
++                                from deep_ep_experimental.megamoe.int4_fragment_phase_trace import PhaseTrace
++                                trace = PhaseTrace.create(buf)
++                            elif args.dispatch_overlap:
+                                 from deep_ep_experimental.megamoe.int4_dispatch_trace import DispatchTrace
+                                 trace = DispatchTrace.create(buf)
+                             else:
+@@ -203,7 +211,8 @@
+                             buf._plan.kernels = trace.kernels
+                             trace.reset()
+                             write(local_out/f'{bs}-{load}-trace-environment.json',dict(
+-                                library=trace.lib._name,shape=list(trace.data.shape),diagnostic_only=True))
++                                library=trace.lib._name,shape=list(trace.data.shape),diagnostic_only=True,
++                                phase_split=args.phase_trace,phase_cores=[19,9] if args.phase_trace else [28,28]))
+                         buf.topk_idx[:bs].copy_(ids)
+                         buf.topk_weights[:bs].copy_(probs)
+                         stats.zero_()
+@@ -247,6 +256,7 @@
+                                 records.append(dict(replay=replay,ranks=align.read_iteration(ref)))
+                                 write(local_out/f'{bs}-{load}-arm{arm}-raw.json',records)
+                                 if trace is not None:
++                                    write(local_out/f'{bs}-{load}-arm{arm}-replay{replay}-trace-headers.json',trace.headers())
+                                     write(local_out/f'{bs}-{load}-arm{arm}-replay{replay}-trace-raw.json',trace.read(rank))
+                                 if args.profile: profiler.step()
+                         span_summary = None
+@@ -280,7 +290,9 @@
+                             dispatch_gather_rows=args.dispatch_gather_rows if on else 1,
+                             dispatch_half_producer=on and args.dispatch_half_producer,
+                             dispatch_half_quantum=args.dispatch_half_quantum if on else 1,
+-                            diagnostic_only=args.trace or args.profile,static_shape=(h,i,local,bs) if args.static_shape else None,
++                            diagnostic_only=args.trace or args.phase_trace or args.profile,phase_trace=args.phase_trace,
++                            trace_library=trace.lib._name if trace is not None else None,
++                            static_shape=(h,i,local,bs) if args.static_shape else None,
+                             baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
+                             graph_correct=all(correct),summary=summarize(samples),
+                             operator_span_summary=span_summary,
+--- a/experiments/megamoe/tests/w4a8/test_fragment_phase_trace.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_phase_trace.py
+@@ -0,0 +1,230 @@
++"""Exercise the real phase scheduler, isolated JIT entry and physical event roles."""
++import ast
++import copy
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import re
++import subprocess
++import sys
++import types
++
++import pytest
++
++spec=importlib.util.spec_from_file_location('phase_trace_support',Path(__file__).with_name('test_fragment_phase_split.py'))
++support=importlib.util.module_from_spec(spec);spec.loader.exec_module(support)
++native,load,body=support.native,support.load,support.body
++ROOT,PY,HEADER=support.ROOT,support.PY,support.HEADER
++
++
++def selected():
++    path=PY/'int4_fragment_phase_trace_source.py'
++    assert path.is_file(), 'Phase trace generator is missing'
++    return load(path.stem).instrument(support.selected())
++
++
++def phase_trace(monkeypatch):
++    path=PY/'int4_fragment_phase_trace.py'
++    assert path.is_file(), 'Phase trace decoder and proxy are missing'
++    if 'r11_combine_pkg' not in sys.modules:
++        package=types.ModuleType('r11_combine_pkg');package.__path__=[str(PY)]
++        monkeypatch.setitem(sys.modules,'r11_combine_pkg',package)
++    name='r11_combine_pkg.int4_fragment_phase_trace'
++    spec=importlib.util.spec_from_file_location(name,path)
++    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
++    return module
++
++
++@pytest.mark.parametrize('h,i',[(4096,1536),(3840,1280)])
++def test_actual_cpp_weight_tasks_and_tags_keep_disjoint_scheduler(tmp_path,h,i):
++    text=selected()
++    structs=text[text.index('struct Fragment'):text.index('__aicore__ inline __gm__ uint32_t* TileFlag')]
++    matmul=body(text,'template <uint32_t phase, uint32_t n, uint32_t k, bool streaming')
++    matmul=matmul.replace('const uint32_t col = task % columns;',
++        'const uint32_t col = task % columns; current={phase,f.expert,f.row,f.rows,col,0,0};')
++    mix=body(text,'template <uint32_t H, uint32_t I>\n__global__')
++    begin=mix.index('    Cursor cursor;');schedule=mix[begin:mix.index('\n#ifdef __DAV_C310_CUBE__',begin)]
++    constants='\n'.join(re.findall(r'constexpr uint32_t (?:cores|batchSize|phase0Cores|phase1Cores) = \d+;',text))
++    cpp=support.support.constant(Path(__file__).with_name('test_fragment_phase_split.py'),
++        'test_actual_cpp_disjoint_phase_tasks_and_producer_ring','cpp')
++    timer=r'''
++struct Event {uint32_t event;uint64_t tag;Task task;};std::vector<Event> events;
++uint64_t Tag(uint32_t phase,uint32_t id,uint32_t expert,uint32_t col){
++return (uint64_t{phase+1}<<56)|(uint64_t{id}<<32)|(uint64_t{expert}<<16)|col;}
++struct Timer {int64_t time=100;int64_t cycle(){return time++;}
++void record(uint32_t event,int64_t start,int64_t end,uint64_t tag){
++ensure(end>=start,"reversed cycle");events.push_back({event,tag,current});}};
++'''
++    cpp=cpp.replace('CONSTANTS',timer+'\n'+constants).replace('STRUCTS',structs).replace('MATMUL',matmul)
++    cpp=cpp.replace('ProjectorStub projection;const bool projector=false;',
++        'ProjectorStub projection;const bool projector=false;Timer timer;')
++    cpp=cpp.replace('actual.clear();','actual.clear();events.clear();')
++    cpp=cpp.replace('ensure(actual==expected,"phase owners/column/K-group or complete tail differ");',r'''
++ensure(actual==expected,"phase owners/column/K-group or complete tail differ");
++ensure(events.size()==expected.size()/groups,"missing or duplicate weight submit event");
++for(uint32_t n=0;n<events.size();++n){auto ev=events[n];auto wanted=expected[n*groups];
++ensure(ev.event==3+phase,"event ran on wrong physical phase");
++ensure((ev.tag>>56)==phase+1,"tag phase does not match physical group");
++auto id=uint32_t((ev.tag>>32)&0xffffff);ensure(id<fragments.size(),"tag fragment exceeds scheduler");
++ensure(fragments[id].row==wanted.row&&((ev.tag>>16)&0xffff)==wanted.expert&&
++(ev.tag&0xffff)==wanted.col,"tag fragment/expert/column differs from real task");}
++''')
++    for k,v in dict(SCHEDULE=schedule,H_VALUE=str(h),I_VALUE=str(i)).items():cpp=cpp.replace(k,v)
++    support.execute(tmp_path,cpp,'phase_trace_tasks')
++
++
++@pytest.mark.parametrize('h,i',[(4096,1536),(3840,1280)])
++def test_actual_projector_timer_preserves_rows_flags_and_consumers(tmp_path,monkeypatch,h,i):
++    text=selected()
++    monkeypatch.setattr(support,'selected',lambda:text)
++    execute=support.execute
++    def execute_instrumented(path,cpp,name):
++        timer=r'''
++uint32_t activeId=0;uint64_t projectionEvents=0;
++uint64_t Tag(uint32_t phase,uint32_t id,uint32_t expert,uint32_t col){
++return (uint64_t{phase+1}<<56)|(uint64_t{id}<<32)|(uint64_t{expert}<<16)|col;}
++struct Timer{int64_t time=100;int64_t cycle(){return time++;}
++void record(uint32_t event,int64_t start,int64_t end,uint64_t tag){
++ensure(end>=start,"reversed projector cycle");
++if(event==8){ensure(tag>>56==2,"activation wait tag phase");return;}
++ensure((tag>>56)==currentPhase+1,"projector event phase mismatch");
++ensure(((tag>>32)&0xffffff)==activeId,"projector event fragment mismatch");
++ensure((tag&0xffff)==(currentPhase==0?block:block-19),"projector event local worker mismatch");
++ensure((currentPhase==0)==(block<19),"projector event physical group mismatch");
++ensure(event==7||event==5+currentPhase,"projector event number");
++++projectionEvents;}};
++'''
++        cpp=cpp.replace('template<uint32_t H,uint32_t I>struct Projector{',timer+'\ntemplate<uint32_t H,uint32_t I>struct Projector{')
++        cpp=cpp.replace('activeBegin=f.row; activeEnd=f.row+f.rows;',
++                        'activeBegin=f.row; activeEnd=f.row+f.rows; activeId=f.id;')
++        cpp=cpp.replace('uint32_t capacity){', 'uint32_t capacity){Timer timer;auto tag=Tag(1,f.id,f.expert,0);')
++        cpp=cpp.replace('Projector<H_VALUE,I_VALUE> projector;', 'Projector<H_VALUE,I_VALUE> projector;Timer timer;')
++        # H/I placeholders are expanded by the existing ownership harness before this callback.
++        cpp=cpp.replace(f'Projector<{h},{i}> projector;',f'Projector<{h},{i}> projector;Timer timer;')
++        cpp=cpp.replace('nullptr,flags,capacity);','nullptr,flags,capacity,timer);')
++        cpp=cpp.replace('destinations.data(),flags,capacity);','destinations.data(),flags,capacity,timer);')
++        cpp=cpp.replace('currentPhase=phase;width=', 'currentPhase=phase;projectionEvents=0;width=')
++        cpp=cpp.replace('for(auto n:codeWrites)ensure',r'''
++uint64_t expectedEvents=0;for(auto b:batches)for(uint32_t j=0;j<b.count;++j)
++expectedEvents+=2*std::min(b.items[j].rows,currentPhase==0?19U:9U);
++ensure(projectionEvents==expectedEvents,"missing or duplicate projector events");
++for(auto n:codeWrites)ensure''')
++        execute(path,cpp,'phase_trace_projector')
++    monkeypatch.setattr(support,'execute',execute_instrumented)
++    support.test_actual_projector_rows_flags_and_consumers(tmp_path,h,i)
++
++
++def test_instrument_preserves_every_hardware_and_flag_operation():
++    original=support.selected();text=selected()
++    assert 'namespace liquid256::fragment_phase_trace {' in text
++    assert 'extern "C" void liquid_fragment_phase_trace(' in text
++    assert 'extern "C" void liquid_fragment(' not in text
++    for marker in ('WaitFlag<','SetFlag<','asc_sync_intra_wait(','asc_sync_intra_arrive(','SyncAll<',
++                   'gmm::Produce(','gmm::Consume(','WriteGmBypassDCache(','ReadGmBypassDCache(',
++                   'Wait(ActFlag(','Wait(TileFlag('):
++        assert original.count(marker)==text.count(marker),marker
++    assert 'worker < phase0Cores && worker < f.rows' in text
++    assert 'timer.record(7, waitStart, projectStart, tag);' in text
++    assert 'timer.record(5 + phase, projectStart, timer.cycle(), tag);' in text
++    module=load('int4_fragment_phase_trace_source')
++    for anchor in ('flags, capacity, base, sequence);','worker < phase0Cores && worker < f.rows',
++                   'PublishFix(pending);','Cursor cursor;'):
++        with pytest.raises(ValueError):module.instrument(original.replace(anchor,anchor+' /* drift */'))
++    with pytest.raises(ValueError):module.instrument(original+original)
++    with pytest.raises(ValueError):module.instrument(HEADER.read_text())
++
++
++def test_native_dynamic_trace_separate_entry_manifest_and_default(native):
++    module,_=native
++    assert 'fragment_phase_trace' in inspect.signature(module._compile).parameters, 'Native phase trace selector is missing'
++    a=module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True)
++    b=module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_phase_trace=True)
++    assert a._name!=b._name
++    assert a._name==module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_phase_trace=False)._name
++    sources=Path(b._name).with_suffix('.sources');manifest=json.loads((sources/'manifest.json').read_text())
++    assert manifest['shape'] is None
++    assert '-DDEEPEP_LIQUID_FRAGMENT_PHASE_TRACE=1' in manifest['flags']
++    assert '-DDEEPEP_LIQUID_FRAGMENT_PHASE_SPLIT=1' in manifest['flags']
++    assert (sources/'liquid_fragment_phase_trace.hpp').read_text()==selected()
++    assert 'fragment_phase_trace' not in (sources/'liquid_fragment.hpp').read_text()
++    assert b.liquid_fragment_phase_trace.argtypes==b.liquid_fragment.argtypes+[module.ctypes.c_void_p]
++    plain=module._compile(True,fused=True,fragment_overlap=True)
++    assert plain._name==module._compile(True,fused=True,fragment_overlap=True,fragment_phase_trace=False)._name
++
++
++def test_invalid_trace_variants_fail_before_compiler(native):
++    module,_=native
++    assert 'fragment_phase_trace' in inspect.signature(module._compile).parameters
++    for extra in (dict(fragment_phase_split=False),dict(fragment_overlap=False),dict(fragment_batch=2),
++                  dict(trace=True),dict(fragment_trace=True),dict(static_shape=(4096,1536,40,1)),
++                  dict(dispatch_overlap=True),dict(combine_mode='simd4')):
++        options=dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_phase_trace=True);options.update(extra)
++        with pytest.raises(ValueError):module._compile(True,**options)
++    for value in (1,0,None,'1'):
++        with pytest.raises(ValueError):module._compile(True,fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_phase_trace=value)
++
++
++@pytest.mark.parametrize('core,event,phase',[(0,1,1),(18,3,1),(18,5,1),(19,2,2),(27,4,2),(27,6,2)])
++def test_decode_validates_physical_group_and_role(monkeypatch,core,event,phase):
++    module=phase_trace(monkeypatch);role=0 if event in (1,2) else 1 if event in (3,4) else 2
++    lane=core*3+role;data=[-1]*module.LANE_WORDS;data[:2]=[1,1]
++    data[4:8]=[100,130,event,(phase<<56)|(3<<32)|(2<<16)|4]
++    record,=module.decode_lane(data,0,lane)
++    assert record['phase']==phase and record['fragment']==3 and record['lane']==lane
++    other=(19 if phase==1 else 18)*3+role
++    with pytest.raises(ValueError,match='group'):module.decode_lane(data,0,other)
++    data[7]=((3-phase)<<56)|4
++    with pytest.raises(ValueError,match='phase'):module.decode_lane(data,0,lane)
++
++
++def test_empty_kernel_lane_overflow_and_union_are_retained(monkeypatch):
++    module=phase_trace(monkeypatch);data=[-1]*module.LANE_WORDS
++    assert module.decode_lane(data,0,57)==[]
++    data[:2]=[1,1];data[4:8]=[100,120,0,0]
++    assert module.decode_lane(data,0,57)[0]['phase']==0
++    data[1]=module.CAPACITY+1
++    with pytest.raises(ValueError,match='overflow'):module.decode_lane(data,0,57)
++    def event(rank,fragment,start,end,name):
++        return dict(rank=rank,lane=0,event=name,fragment=fragment,start_cycle=start,end_cycle=end)
++    rows=[event(0,0,100,200,'gmm1_observed'),event(0,1,180,240,'gmm1_observed'),
++          event(0,2,150,220,'gmm2_observed'),event(1,2,100,900,'gmm2_observed'),
++          event(0,0,100,140,'gmm2_observed')]
++    result=module.overlaps(rows)
++    assert result['per_rank']['0']['gmm1_gmm2_cycles']==70
++    assert result['per_rank']['1']['gmm1_gmm2_cycles']==0
++    assert not result['cross_rank_clock_aligned']
++
++
++def test_proxy_calls_actual_phase_entry_and_preserves_shmem(native,monkeypatch):
++    module,_=native;trace=phase_trace(monkeypatch)
++    monkeypatch.setitem(sys.modules,'r11_combine_pkg.int4_native',module)
++    data=types.SimpleNamespace(data_ptr=lambda:123,fill_=lambda value:None)
++    torch=types.SimpleNamespace(int64='int64',full=lambda *args,**kw:data)
++    monkeypatch.setitem(sys.modules,'torch',torch)
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','1')
++    kernels=module.LiquidKernels(True,fused=True)
++    buf=types.SimpleNamespace(schedule='static',mma_type='int8xint4',_device='npu:0',
++        _plan=types.SimpleNamespace(kernels=kernels),_stream_is_capturing=lambda:False)
++    result=trace.PhaseTrace.create(buf)
++    assert result.kernels.fragment_phase_split and result.kernels.fragment_batch==4
++    assert not kernels.fragment_phase_split
++    calls=[];result.lib.liquid_fragment_phase_trace=lambda *args:calls.append(args)
++    result.kernels.lib.liquid_fragment(1,2,3)
++    assert calls==[(1,2,3,123)]
++    for name in ('barrier','send','map','move','route','pack_dispatch','smooth_dispatch','combine'):
++        assert getattr(result.lib,'liquid_'+name).argtypes==getattr(kernels.lib,'liquid_'+name).argtypes
++    buf._stream_is_capturing=lambda:True
++    with pytest.raises(RuntimeError,match='capture'):trace.PhaseTrace.create(buf)
++
++
++def test_cli_rejects_mixed_diagnostics_before_torch_import():
++    script=ROOT/'scripts/bench_fragment_acceptance.py';text=script.read_text()
++    assert "'--phase-trace'" in text, 'Benchmark phase trace switch is missing'
++    for flags in ([],['--fragment-phase-split'],['--fragment-phase-split','--arms','fragment','--profile'],
++                  ['--fragment-phase-split','--arms','fragment','--static-shape'],
++                  ['--fragment-phase-split','--arms','fragment','--trace']):
++        result=subprocess.run([sys.executable,str(script),'--case','case4','--output','/tmp/not-created',
++            '--phase-trace',*flags],capture_output=True,text=True)
++        assert result.returncode==2 and 'Phase trace' in result.stderr
++        assert 'ModuleNotFoundError' not in result.stderr
+--- a/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_phase_split.py
+@@ -259,6 +259,9 @@
+     namespace=dict(os=os,copy=copy,_compile=module._compile);exec(compile(ast.Module(body=nodes,type_ignores=[]),'arms','exec'),namespace)
+     args=types.SimpleNamespace(baseline_fragment=control,fragment_batch=4,fragment_phase_split=True,arms='abba',combine_mode='baseline',
+         dispatch_overlap=False,dispatch_gather_rows=1,dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2)
++    for name,default in (('FRAGMENT_OVERLAP','0'),('FRAGMENT_BATCH','4'),('COMBINE_MODE','baseline'),('COMBINE_PREFETCH','2')):
++        key='DEEPEP_MEGAMOE_'+name
++        monkeypatch.setenv(key,os.environ.get(key,default))
+     monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_PHASE_SPLIT','1');monkeypatch.setenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0')
+     namespace['configure_baseline'](args);a=module.LiquidKernels(True,fused=True);b=namespace['select_candidate'](a,args,module._compile)
+     assert not a.fragment_phase_split and b.fragment_phase_split
+--- a/experiments/megamoe/tests/w4a8/test_fragment_trace_headers.py
++++ b/experiments/megamoe/tests/w4a8/test_fragment_trace_headers.py
+@@ -0,0 +1,31 @@
++"""Overflow evidence must survive before the strict interval decoder rejects a replay."""
++import importlib.util
++from pathlib import Path
++import types
++
++
++def test_trace_headers_preserve_unused_and_overflow_lanes():
++    path=Path(__file__).resolve().parents[2]/'python/deep_ep_experimental/megamoe/int4_fragment_trace.py'
++    spec=importlib.util.spec_from_file_location('headers_trace',path)
++    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
++    assert hasattr(module.FragmentTrace,'headers'), 'Raw trace lane header reader is missing'
++    rows=[[-1,-1,-1,-1],[1,10,-1,-1],[1,module.CAPACITY+1,-1,-1]]
++    class Data:
++        def __getitem__(self,key):
++            assert key==(slice(None),slice(None,4))
++            return types.SimpleNamespace(cpu=lambda:types.SimpleNamespace(tolist=lambda:rows))
++    trace=module.FragmentTrace();trace.data=Data()
++    headers=trace.headers()
++    assert not headers[0]['active'] and headers[0]['count']==-1
++    assert headers[1]['active'] and headers[1]['count']==10 and not headers[1]['overflow']
++    assert headers[2]['overflow'] and headers[2]['count']==module.CAPACITY+1
++    assert [item['lane'] for item in headers]==[0,1,2]
++    assert all(item['capacity']==module.CAPACITY for item in headers)
++
++
++def test_benchmark_saves_headers_before_decoding_each_replay():
++    path=Path(__file__).resolve().parents[2]/'scripts/bench_fragment_acceptance.py'
++    source=path.read_text()
++    marker="f'{bs}-{load}-arm{arm}-replay{replay}-trace-headers.json'"
++    assert marker in source, 'Per replay raw trace headers are missing'
++    assert source.index(marker)<source.index("f'{bs}-{load}-arm{arm}-replay{replay}-trace-raw.json'")

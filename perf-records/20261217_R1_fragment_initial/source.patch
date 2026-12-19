@@ -1,0 +1,750 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp
+new file mode 100644
+index 0000000..01dd340
+--- /dev/null
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp
+@@ -0,0 +1,345 @@
++#pragma once
++
++// liquid.hpp and liquid_gmm.hpp precede this file in the compilation unit.
++// AIV0 supplies full K256 weights; AIV1 owns whole-row activations/returns.
++namespace liquid256::fragment {
++constexpr uint32_t batchSize = 4;
++constexpr uint32_t cores = 28;
++constexpr uint32_t maxColumns = 16;
++constexpr uint32_t flagStride = 32;  // a single writer per 128-byte line
++constexpr uint32_t fullInputBytes = gmm::tileBytes / 2 + gmm::metaBytes;
++static_assert(2 * (fullInputBytes + gmm::tileBytes) <= 248 * 1024);
++
++struct Fragment { uint32_t expert, row, rows, id; };
++struct Batch { Fragment items[batchSize]; uint32_t count = 0; };
++
++struct Cursor {
++    uint32_t expert = 0, row = 0, id = 0;
++    __aicore__ inline bool Next(__gm__ int64_t* ends, uint32_t experts, Batch& batch)
++    {
++        batch.count = 0;
++        while (expert < experts && batch.count < batchSize) {
++            const uint32_t end = AscendC::ReadGmBypassDCache(ends + expert);
++            if (row == end) { ++expert; continue; }
++            const uint32_t rows = end - row < 256 ? end - row : 256;
++            batch.items[batch.count++] = {expert, row, rows, id++};
++            row += rows;
++        }
++        return batch.count != 0;
++    }
++};
++
++__aicore__ inline __gm__ uint32_t* TileFlag(__gm__ uint32_t* flags, uint32_t id, uint32_t phase, uint32_t col)
++{ return flags + (id * 32 + phase * maxColumns + col) * flagStride; }
++
++__aicore__ inline __gm__ uint32_t* ActFlag(__gm__ uint32_t* flags, uint32_t capacity, uint32_t id, uint32_t worker)
++{ return flags + (capacity * 32 + id * cores + worker) * flagStride; }
++
++__aicore__ inline void Wait(__gm__ uint32_t* flag)
++{ while (AscendC::ReadGmBypassDCache(flag) != 1) {} }
++
++#ifdef __DAV_C310_VEC__
++using namespace AscendC::Reg;
++__simd_vf__ inline void ExpandK256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
++{
++    auto bytes = CreateMask<uint8_t, MaskPattern::ALL>();
++    auto pairs = CreateMask<uint16_t, MaskPattern::ALL>();
++    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + gmm::tileBytes / 2);
++    RegTensor<uint8_t> low, high, nibbles;
++    RegTensor<int8_t> shifts;
++    RegTensor<uint16_t> meta, step, offset, byteMask, signBits;
++    Duplicate<uint8_t, MaskMergeMode::ZEROING>(low, 0, bytes);
++    Duplicate<uint8_t, MaskMergeMode::ZEROING>(high, 4, bytes);
++    Select(reinterpret_cast<RegTensor<uint8_t>&>(shifts), low, high, pairs);
++    Duplicate<uint8_t, MaskMergeMode::ZEROING>(nibbles, 15, bytes);
++    Duplicate<uint16_t, MaskMergeMode::ZEROING>(byteMask, 255, pairs);
++    Duplicate<uint16_t, MaskMergeMode::ZEROING>(signBits, 0x8080, pairs);
++    for (uint16_t i = 0; i < 32; ++i) {
++        auto metadata = CreateAddrReg<uint16_t>(i, 8);
++        auto src = CreateAddrReg<uint8_t>(i, 128);
++        auto dst = CreateAddrReg<uint8_t>(i, 256);
++        LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta, params, metadata);
++        And(step, meta, byteMask, pairs);
++        ShiftRights(offset, meta, static_cast<int16_t>(8), pairs);
++        Muls(offset, offset, static_cast<uint16_t>(257), pairs);
++        gmm::ExpandPlane<0>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<2>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<3>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<4>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<5>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<6>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++        gmm::ExpandPlane<7>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
++    }
++}
++
++__aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params, uint32_t tile, uint32_t sequence)
++{
++    const uint32_t bank = sequence % 2, slot = sequence % gmm::stages;
++    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * fullInputBytes);
++    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(2 * fullInputBytes + bank * gmm::tileBytes);
++    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * gmm::tileBytes);
++    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
++    copy_gm_to_ubuf_align_v2(input, packed + tile * (gmm::tileBytes / 2),
++                            0, 1, gmm::tileBytes / 2, 0, 0, false, 0, 0, 0);
++    copy_gm_to_ubuf_align_v2(input + gmm::tileBytes / 2, params + tile * gmm::metaBytes,
++                            0, 1, gmm::metaBytes, 0, 0, false, 0, 0, 0);
++    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
++    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
++    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
++    ExpandK256(input, output);
++    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
++    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
++    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
++    asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);
++    copy_ubuf_to_cbuf(l1, output, 0, 1, gmm::tileBytes / 32, 0, 0);
++    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
++    asc_sync_intra_arrive(PIPE_MTE3, slot);
++}
++#endif
++
++#ifdef __DAV_C310_CUBE__
++__aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence, bool first)
++{
++    const uint32_t slot = sequence % gmm::stages, mBlocks = (m + 15) / 16;
++    auto* a = reinterpret_cast<__cbuf__ int8_t*>((gmm::stages + slot) * gmm::tileBytes);
++    auto* b = reinterpret_cast<__cbuf__ int8_t*>(slot * gmm::tileBytes);
++    auto* acc = reinterpret_cast<__cc__ int32_t*>(0);
++    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
++    asc_set_gm2l1_nz_para(1, 1, mBlocks * 16, 0);
++    asc_copy_gm2l1_nd2nz(a, x, k, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, m, 256, 0, false);
++    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
++    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
++    asc_sync_intra_wait(PIPE_MTE1, slot);
++    for (uint32_t part = 0; part < 2; ++part) {
++        auto* left = reinterpret_cast<__ca__ int8_t*>(part * gmm::halfBytes);
++        auto* right = reinterpret_cast<__cb__ int8_t*>(part * gmm::halfBytes);
++        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
++        asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
++        asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
++        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
++        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(part);
++        asc_mmad(acc, left, right, m, 128, 256, asc_unit_flag_mode::DISABLE, true, false, first && part == 0);
++        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(part);
++    }
++    asc_sync_intra_arrive(PIPE_MTE1, gmm::emptyFlag + slot);
++    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
++}
++
++__aicore__ inline void PublishFix(__gm__ uint32_t* pending)
++{
++    if (pending == nullptr) return;
++    // FIX_M protects accumulator reuse; FIX_S separately prevents an early
++    // scalar publication before the GM result is visible to other AIVs.
++    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(3);
++    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(3);
++    AscendC::WriteGmBypassDCache(pending, uint32_t{1});
++}
++#endif
++
++#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
++template <uint32_t phase, uint32_t n, uint32_t k>
++__aicore__ inline void MatmulBatch(const Batch& batch, __gm__ int8_t* x,
++    __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int32_t* dot,
++    __gm__ uint32_t* flags, uint32_t capacity, uint32_t& base, uint32_t& sequence)
++{
++    constexpr uint32_t columns = n / 256, groups = k / 256;
++#ifdef __DAV_C310_CUBE__
++    __gm__ uint32_t* pending = nullptr;
++#endif
++    const uint32_t first = (get_block_idx() + cores - base % cores) % cores;
++    for (uint32_t task = first; task < batch.count * columns; task += cores) {
++        const Fragment f = batch.items[task / columns];
++        const uint32_t col = task % columns;
++#ifdef __DAV_C310_CUBE__
++        PublishFix(pending);
++        if constexpr (phase == 1) {
++            for (uint32_t worker = 0; worker < cores && worker < f.rows; ++worker)
++                Wait(ActFlag(flags, capacity, f.id, worker));
++        }
++        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
++#endif
++        for (uint32_t g = 0; g < groups; ++g, ++sequence) {
++#ifdef __DAV_C310_VEC__
++            Produce(packed, params, (f.expert * columns + col) * groups + g, sequence);
++#else
++            Consume(x + f.row * k + g * 256, k, f.rows, sequence, g == 0);
++#endif
++        }
++#ifdef __DAV_C310_CUBE__
++        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(0);
++        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(0);
++        asc_copy_l0c2gm(dot + f.row * n + col * 256, reinterpret_cast<__cc__ int32_t*>(0),
++            256, f.rows, n, (f.rows + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
++            asc_unit_flag_mode::DISABLE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
++        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(0);
++        pending = TileFlag(flags, f.id, phase, col);
++#endif
++    }
++#ifdef __DAV_C310_CUBE__
++    PublishFix(pending);
++#endif
++    base += batch.count * columns;
++}
++#endif
++
++#ifdef __DAV_C310_VEC__
++template <uint32_t H, uint32_t I>
++struct Projector {
++    AscendC::TPipe pipe;
++    AscendC::TQue<AscendC::QuePosition::VECIN, 2> inputs;
++    AscendC::TQue<AscendC::QuePosition::VECOUT, 2> outputs;
++    AscendC::TBuf<AscendC::TPosition::VECCALC> scratch;
++    __aicore__ inline void Init(__gm__ float* smooth)
++    {
++        static_assert(2 * I <= H);
++        pipe.InitBuffer(inputs, 2, H * 8);
++        pipe.InitBuffer(outputs, 2, H + 32);
++        pipe.InitBuffer(scratch, H * 8);
++        AscendC::GlobalTensor<float> gSmooth;
++        gSmooth.SetGlobalBuffer(smooth);
++        AscendC::DataCopy(scratch.template Get<float>()[H], gSmooth, I);
++    }
++
++    template <uint32_t phase, uint32_t N, uint32_t W>
++    __aicore__ inline void Run(const Batch& batch, __gm__ int32_t* dot, __gm__ float* channels,
++        __gm__ float* rowScales, __gm__ int8_t* codes, __gm__ float* scales,
++        __gm__ int32_t* destinations, __gm__ uint32_t* flags, uint32_t capacity)
++    {
++        AscendC::GlobalTensor<int32_t> gDot;
++        AscendC::GlobalTensor<float> gChannels, gScales;
++        AscendC::GlobalTensor<int8_t> gCodes;
++        gDot.SetGlobalBuffer(dot); gChannels.SetGlobalBuffer(channels);
++        gCodes.SetGlobalBuffer(codes); gScales.SetGlobalBuffer(scales);
++        const uint32_t worker = get_block_idx();
++        for (uint32_t fragment = 0; fragment < batch.count; ++fragment) {
++            const Fragment f = batch.items[fragment];
++            if (worker >= f.rows) continue;
++            for (uint32_t col = 0; col < N / 256; ++col) Wait(TileFlag(flags, f.id, phase, col));
++            const uint32_t first = f.row + worker, end = f.row + f.rows;
++            row_quant::LoadProjection(inputs, gDot, gChannels, first, f.expert, N);
++            for (uint32_t row = first; row < end; row += cores) {
++                if (row + cores < end)
++                    row_quant::LoadProjection(inputs, gDot, gChannels, row + cores, f.expert, N);
++                union { uint32_t bits; float value; } rowScale;
++                rowScale.bits = AscendC::ReadGmBypassDCache(reinterpret_cast<__gm__ uint32_t*>(rowScales + row));
++                const uint32_t target = destinations == nullptr ? row : AscendC::ReadGmBypassDCache(destinations + row);
++                auto data = inputs.template DeQue<int32_t>();
++                auto out = outputs.template AllocTensor<int8_t>();
++                auto* dots = reinterpret_cast<__ubuf__ int32_t*>(data.GetPhyAddr());
++                auto* values = reinterpret_cast<__ubuf__ float*>(scratch.template Get<float>().GetPhyAddr());
++                auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
++                row_quant::ProjectRow<phase == 0 ? Activation : Return>(
++                    dots, reinterpret_cast<__ubuf__ float*>(dots + N), values + H, values,
++                    q, reinterpret_cast<__ubuf__ float*>(q + W), rowScale.value, W / 64);
++                inputs.FreeTensor(data);
++                outputs.EnQue(out);
++                auto ready = outputs.template DeQue<int8_t>();
++                AscendC::DataCopy(gCodes[target * W], ready, W);
++                AscendC::DataCopyPad(gScales[target], ready[W].template ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
++                outputs.FreeTensor(ready);
++            }
++            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(3);
++            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(3);
++            if constexpr (phase == 0)
++                AscendC::WriteGmBypassDCache(ActFlag(flags, capacity, f.id, worker), uint32_t{1});
++        }
++    }
++};
++#endif
++
++template <uint32_t H, uint32_t I>
++__global__ __aicore__ void LiquidFragment(__gm__ int8_t* x, __gm__ float* xs, __gm__ int64_t* ends,
++    __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ float* s1,
++    __gm__ uint8_t* w2, __gm__ uint8_t* p2, __gm__ float* s2, __gm__ float* smooth,
++    __gm__ int32_t* d1, __gm__ int32_t* d2, __gm__ int8_t* act, __gm__ float* actScale,
++    __gm__ int8_t* output, __gm__ float* outputScale, __gm__ int32_t* destinations,
++    __gm__ uint32_t* flags, uint32_t capacity, uint32_t experts)
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
++#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
++    AscendC::InitSocState();
++    asc_init();
++#ifdef __DAV_C310_VEC__
++    const bool projector = get_subblockid() == 1;
++    if (projector) {
++        const uint32_t lines = capacity * (32 + cores);
++        for (uint32_t line = get_block_idx(); line < lines; line += cores)
++            AscendC::WriteGmBypassDCache(flags + line * flagStride, uint32_t{0});
++    }
++#endif
++    // Invocation-only local join: no rank barrier or global join in the hot loop.
++    AscendC::SyncAll<false>();
++#ifdef __DAV_C310_CUBE__
++    for (uint32_t slot = 0; slot < gmm::stages; ++slot) {
++        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
++        asc_sync_intra_arrive(PIPE_MTE1, gmm::emptyFlag + slot);
++    }
++    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bank);
++    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(0);
++    asc_set_l0c_copy_nz_para(1, 0, 0);
++#else
++    Projector<H, I> projection;
++    if (projector) projection.Init(smooth);
++    else {
++        for (uint32_t bank = 0; bank < 2; ++bank) {
++            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
++            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
++        }
++    }
++#endif
++    Cursor first, second;
++    Batch b1, b2;
++    uint32_t batch = 0, base1 = 0, base2 = 0, sequence = 0;
++    while (first.Next(ends, experts, b1)) {
++#ifdef __DAV_C310_VEC__
++        if (projector) projection.template Run<0, 2 * I, I>(b1, d1, s1, xs, act, actScale, nullptr, flags, capacity);
++        else
++#endif
++            MatmulBatch<0, 2 * I, H>(b1, x, w1, p1, d1, flags, capacity, base1, sequence);
++        if (batch++) {
++            second.Next(ends, experts, b2);
++#ifdef __DAV_C310_VEC__
++            if (projector) projection.template Run<1, H, H>(b2, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++            else
++#endif
++                MatmulBatch<1, H, I>(b2, act, w2, p2, d2, flags, capacity, base2, sequence);
++        }
++    }
++    if (batch) {
++        second.Next(ends, experts, b2);
++#ifdef __DAV_C310_VEC__
++        if (projector) projection.template Run<1, H, H>(b2, d2, s2, actScale, output, outputScale, destinations, flags, capacity);
++        else
++#endif
++            MatmulBatch<1, H, I>(b2, act, w2, p2, d2, flags, capacity, base2, sequence);
++    }
++#ifdef __DAV_C310_CUBE__
++    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(0);
++    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
++    for (uint32_t slot = 0; slot < gmm::stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
++#else
++    if (!projector) {
++        for (uint32_t bank = 0; bank < 2; ++bank) {
++            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
++            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
++        }
++        for (uint32_t slot = 0; slot < gmm::stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, gmm::emptyFlag + slot);
++    }
++#endif
++#endif
++}
++}  // namespace liquid256::fragment
++
++extern "C" void liquid_fragment(void* stream, int8_t* x, float* xs, int64_t* ends,
++    uint8_t* w1, uint8_t* p1, float* s1, uint8_t* w2, uint8_t* p2, float* s2, float* smooth,
++    int32_t* d1, int32_t* d2, int8_t* act, float* actScale, int8_t* output, float* outputScale,
++    int32_t* destinations, uint32_t* flags, int capacity, int experts, int h)
++{
++    if (h == 4096)
++        liquid256::fragment::LiquidFragment<4096, 1536><<<28, nullptr, stream>>>(x, xs, ends, w1, p1, s1,
++            w2, p2, s2, smooth, d1, d2, act, actScale, output, outputScale, destinations, flags, capacity, experts);
++    else
++        liquid256::fragment::LiquidFragment<3840, 1280><<<28, nullptr, stream>>>(x, xs, ends, w1, p1, s1,
++            w2, p2, s2, smooth, d1, d2, act, actScale, output, outputScale, destinations, flags, capacity, experts);
++}
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment.py
+new file mode 100644
+index 0000000..c21da7e
+--- /dev/null
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment.py
+@@ -0,0 +1,51 @@
++"""CPU contract for the device-side two-batch fragment schedule.
++
++The kernel walks device prefixes on every replay. This model is for independent
++coverage validation; it never copies routing metadata to the host at runtime.
++"""
++
++
++def fragments(ends):
++    result, begin = [], 0
++    for expert,end in enumerate(ends):
++        if type(end) is not int or end < begin:
++            raise ValueError('Expected monotone integer expert ends')
++        result.extend((expert,row,min(row+256,end)) for row in range(begin,end,256))
++        begin = end
++    return result
++
++
++def task_order(batches):
++    result = []
++    for batch in range(batches):
++        result.append((1,batch))
++        if batch:
++            result.append((2,batch-1))
++    if batches:
++        result.append((2,batches-1))
++    return result
++
++
++def column_tasks(count,columns,offset):
++    result = [[] for _ in range(28)]
++    for fragment in range(count):
++        for column in range(columns):
++            result[(offset+fragment*columns+column)%28].append((fragment,column))
++    return result
++
++
++def tile_flag(fragment,phase,column):
++    return (fragment*32+(phase-1)*16+column)*32
++
++
++def activation_flag(capacity,fragment,worker):
++    return (capacity*32+fragment*28+worker)*32
++
++
++def activation_workers(rows):
++    return list(range(min(rows,28)))
++
++
++def reset_flags(memory):
++    for address in memory:
++        memory[address] = 0
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 7ba7b82..170af17 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -13,9 +13,13 @@ import tempfile
+ 
+ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detail=False, decode_unroll=0,
+              gmm_stages=3, projection_mode='baseline', gmm_prefetch=False, combine_mode='baseline',
+-             gmm_activation_prefetch=False,trace_scalar_only=False):
++             gmm_activation_prefetch=False,trace_scalar_only=False,fragment_overlap=False):
+     import deep_ep
+ 
++    if type(fragment_overlap) is not bool or (fragment_overlap and not (urma and fused)):
++        raise ValueError('Fragment overlap requires fused URMA kernels')
++    if fragment_overlap and (trace or gmm_prefetch or gmm_activation_prefetch or decode_unroll or gmm_stages != 3):
++        raise ValueError('Fragment overlap uses its own producer and tracing path')
+     if type(trace_detail) is not bool or (trace_detail and not trace):
+         raise ValueError('Detailed tracing requires trace=True')
+     if type(trace_scalar_only) is not bool or (trace_scalar_only and not trace):
+@@ -56,6 +60,10 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         include = [root, shmem / "include", shmem / "src", shmem / "src/device", shmem / "src/device_simt"]
+         flags.extend(f"-I{folder}" for folder in include)
+         flags.extend(["-std=c++17", "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1", "-DDEEPEP_MEGAMOE_URMA=1"])
++    if fragment_overlap:
++        source_headers.append(header.with_name('liquid_fragment.hpp'))
++        inputs.append(source_headers[-1])
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_OVERLAP=1')
+     generated = {}
+     if projection_mode != 'baseline':
+         from .int4_projection_source import projection_variant
+@@ -161,6 +169,9 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         epilogue = lib.liquid_static_epilogue_pipeline if trace else lib.liquid_static_epilogue
+         epilogue.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 3 + ([ctypes.c_void_p] if trace else [])
+         epilogue.restype = None
++    if fragment_overlap:
++        lib.liquid_fragment.argtypes = [ctypes.c_void_p] * 19 + [ctypes.c_int] * 3
++        lib.liquid_fragment.restype = None
+     return lib
+ 
+ 
+@@ -172,7 +183,8 @@ class LiquidKernels:
+         self.gmm_prefetch, self.combine_mode = False, 'baseline'
+         self.gmm_activation_prefetch = False
+         self.projection_mode = os.getenv('DEEPEP_MEGAMOE_PROJECTION_MODE', 'baseline') if fused else 'baseline'
+-        self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode)
++        self.fragment_overlap = urma and fused and os.getenv('DEEPEP_MEGAMOE_FRAGMENT_OVERLAP','0') == '1'
++        self.lib = _compile(urma, fused=fused, projection_mode=self.projection_mode,fragment_overlap=self.fragment_overlap)
+ 
+     def quantize(self, x, smooth=None):
+         import torch
+@@ -271,6 +283,30 @@ class LiquidKernels:
+         return self.grouped(q, scale, ends, row_experts, weights, small=small)
+ 
+     def grouped(self, q, scale, ends, row_experts, weights, *, small=False, destinations=None):
++        if self.fragment_overlap:
++            import torch
++
++            rows, h = q.shape
++            i = weights.w2.tiles.size(2) * 256
++            if (h,i) not in ((4096,1536),(3840,1280)):
++                raise ValueError('Fragment overlap supports case3/case4 fixed shapes')
++            d1 = torch.empty((rows,2*i),device=q.device,dtype=torch.int32)
++            d2 = torch.empty((rows,h),device=q.device,dtype=torch.int32)
++            act = torch.empty((rows,i),device=q.device,dtype=torch.int8)
++            act_scale = torch.empty_like(scale)
++            codes = torch.empty_like(q)
++            scales = torch.empty_like(scale)
++            capacity = (rows+255)//256+ends.numel()
++            flags = torch.empty(capacity*60*32,device=q.device,dtype=torch.int32)
++            self.lib.liquid_fragment(
++                torch.npu.current_stream(q.device).npu_stream,q.data_ptr(),scale.data_ptr(),ends.data_ptr(),
++                weights.w1.tiles.data_ptr(),weights.w1.params.data_ptr(),weights.w1.scales.data_ptr(),
++                weights.w2.tiles.data_ptr(),weights.w2.params.data_ptr(),weights.w2.scales.data_ptr(),
++                weights.w2.smooth.data_ptr(),d1.data_ptr(),d2.data_ptr(),act.data_ptr(),act_scale.data_ptr(),
++                codes.data_ptr(),scales.data_ptr(),None if destinations is None else destinations.data_ptr(),
++                flags.data_ptr(),capacity,ends.numel(),h,
++            )
++            return codes,scales
+         qa, sa = self.project(q, scale, weights.w1, ends, row_experts, weights.w2.smooth, small=small)
+         return self.project(qa, sa, weights.w2, ends, row_experts, small=small, destinations=destinations)
+ 
+diff --git a/experiments/megamoe/scripts/bench_fragment_acceptance.py b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+new file mode 100644
+index 0000000..1172f46
+--- /dev/null
++++ b/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -0,0 +1,170 @@
++"""Cold-cache EP16 fragment ABBA with same-stream A5 graph preparation.
++
++The endpoint is release-to-completion, including stream launch gaps. Keep this
++separate from the profiler's true operator span and final acceptance status.
++"""
++import argparse
++import copy
++import ctypes
++import gc
++import hashlib
++import json
++import os
++from pathlib import Path
++import sys
++import traceback
++
++
++def write(path,value):
++    path.write_text(json.dumps(value,indent=2,ensure_ascii=False,allow_nan=False)+'\n')
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--case',choices=('case3','case4'),required=True)
++    parser.add_argument('--bs',type=int,nargs='+',default=[1,448])
++    parser.add_argument('--load',choices=('balanced','p99','both'),default='both')
++    parser.add_argument('--arms',choices=('baseline','fragment','abba','baab'),default='abba')
++    parser.add_argument('--replays',type=int,default=8)
++    parser.add_argument('--output',type=Path,required=True)
++    args = parser.parse_args()
++    if args.replays < 4 or any(not 1 <= bs <= 512 for bs in args.bs):
++        parser.error('Need >=4 replays and BS in 1..512')
++    import torch
++    import torch_npu
++    import torch.distributed as dist
++    from deep_ep_experimental.megamoe import IntWeightSpec,SymmBuffer,prepare_int8_int4_weights,int8_int4_mega_moe
++    from deep_ep_experimental.megamoe.int4_runtime import SHAPES
++    from deep_ep_experimental.megamoe.int4_native import _compile
++    from deep_ep_experimental.megamoe.int4_acceptance import make_routes,route_profile,summarize
++    from deep_ep_experimental.megamoe.int4_acceptance_clock import ClockAlign
++    from moe_comm_bench.cache.l2 import L2CacheFlusher
++    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/w4a8'))
++    from liquid_ep16 import projection,reference,digest
++
++    rank = int(os.environ['LOCAL_RANK'])
++    torch.set_num_threads(1)
++    torch.npu.set_device(rank)
++    device = torch.device(f'npu:{rank}')
++    dist.init_process_group('hccl')
++    control = dist.new_group(backend='gloo')
++    local_out = args.output/f'rank_{rank:02d}'
++    local_out.mkdir(parents=True,exist_ok=False)
++    buf = None
++    try:
++        h,i,local = SHAPES[args.case]
++        w1,ref1 = projection(2*i,h,local,rank,100)
++        w2,ref2 = projection(h,i,local,rank,200)
++        m1 = 0.5+torch.arange(h).remainder(13).float()/16
++        m2 = 0.5+torch.arange(i).remainder(17).float()/16
++        weights = prepare_int8_int4_weights(w1,w2,
++            spec1=IntWeightSpec.liquid256(0,'fc1'),spec2=IntWeightSpec.liquid256(0,'fc2'),
++            smooth1=m1.npu(),smooth2=m2.npu())
++        del w1,w2
++        os.environ['DEEPEP_MEGAMOE_FRAGMENT_OVERLAP'] = '0'
++        buf = SymmBuffer(dist.group.WORLD,16*local,512,8,h,i,mma_type='int8xint4',
++                         quant_spec=weights.spec,schedule='static',control_group=control)
++        stream = buf._runtime.stream
++        baseline = buf._runtime.kernels
++        candidate = copy.copy(baseline)
++        if args.arms != 'baseline':
++            candidate.lib = _compile(True,fused=True,fragment_overlap=True)
++            candidate.fragment_overlap = True
++            for name in ('route','smooth_dispatch','pack_dispatch','send','map','move','combine',
++                         'gmm','static_epilogue','static_quant','quant','decode','reduce'):
++                old,new = getattr(baseline.lib,'liquid_'+name),getattr(candidate.lib,'liquid_'+name)
++                new.argtypes,new.restype = old.argtypes,old.restype
++        arms = {'baseline':[False],'fragment':[True],'abba':[False,True,True,False],
++                'baab':[True,False,False,True]}[args.arms]
++        props = torch.npu.get_device_properties(rank)
++        with torch.npu.stream(stream):
++            l2 = L2CacheFlusher('/data03/rrh/code/rrh-alt-ep32-20261210/moe-comm-bench/kernels/cache_flush/build/libspot_cache_flush.so',
++                                device,l2_bytes=props.L2_cache_size,aic_count=props.cube_core_num)
++            align = ClockAlign(buf,control)
++            calibration = align.calibrate()
++            write(local_out/'environment.json',dict(rank=rank,torch=torch.__version__,torch_npu=torch_npu.__version__,
++                device=torch.npu.get_device_name(rank),stream=stream.npu_stream,l2=l2.metadata(),
++                l2_addresses=[t.data_ptr() for t in (l2.source,l2.destination,l2.cmo)],calibration=calibration,
++                standard_sha256=hashlib.sha256((Path(__file__).parents[1]/'docs/acceptance-standard-snapshot.md').read_bytes()).hexdigest(),
++                baseline_library=baseline.lib._name,candidate_library=candidate.lib._name,
++                superkernel=False,static_kernel='Candidate H/I template fixed; complete baseline static-shape audit pending',
++                measurement='A5 release to same-stream completion; includes launch gaps',
++                acceptance='待验收：真实算子 span 与完整 StaticKernel 证据未完成'))
++            for bs in args.bs:
++                for load in (('balanced','p99') if args.load == 'both' else (args.load,)):
++                    routes = make_routes(bs,local,load,seed=20261217)
++                    ids = torch.tensor(routes[rank],dtype=torch.int32)
++                    profile = route_profile(routes,local)
++                    rng = torch.Generator().manual_seed(20261217+rank*1009+bs)
++                    x = torch.randn((bs,h),generator=rng).bfloat16()
++                    probs = torch.randn((bs,8),generator=rng)/8
++                    expected = reference(x,ids,probs,m1,m2,ref1,ref2)
++                    device_x = x.npu()
++                    y = torch.empty_like(device_x)
++                    stats = torch.empty(local,dtype=torch.int32,device=device)
++                    counts = torch.bincount(torch.tensor(routes).flatten().long(),minlength=16*local)[rank*local:(rank+1)*local]
++                    write(local_out/f'{bs}-{load}-inputs.json',dict(bs=bs,load=load,profile=profile,
++                        routes=routes[rank],input_sha256=digest(x),probability_sha256=digest(probs),reference_sha256=digest(expected)))
++                    for arm,on in enumerate(arms):
++                        buf.prepare(bs)
++                        buf._plan.kernels = candidate if on else baseline
++                        buf.topk_idx[:bs].copy_(ids)
++                        buf.topk_weights[:bs].copy_(probs)
++                        stats.zero_()
++                        int8_int4_mega_moe(y,weights,buf,x=device_x,cumulative_local_expert_recv_stats=stats)
++                        observed = y.cpu()
++                        check = dict(output_sha256=digest(observed),mismatches=int((observed!=expected).sum()),
++                                     stats_match=torch.equal(stats.cpu().long(),counts))
++                        checks = align.gather(check)
++                        write(local_out/f'{bs}-{load}-arm{arm}-accuracy.json',checks)
++                        if any(c['mismatches'] or not c['stats_match'] for c in checks):
++                            raise AssertionError('Independent EP16 integer reference or receive counts failed')
++                        def reload_input():
++                            rc = l2._cmo_fn(ctypes.c_void_p(device_x.data_ptr()),ctypes.c_size_t(device_x.numel()*device_x.element_size()),
++                                            0,ctypes.c_void_p(torch.npu.current_stream(device).npu_stream))
++                            if rc: raise RuntimeError(f'Activation CMO failed: {rc}')
++                        graph = torch.npu.NPUGraph()
++                        with torch.npu.graph(graph,stream=stream):
++                            l2()
++                            reload_input()
++                            align.icache()
++                            align.sleep()
++                            int8_int4_mega_moe(y,weights,buf,x=device_x)
++                            align.finish()
++                        stream.synchronize()
++                        records = []
++                        for replay in range(args.replays):
++                            ref = align.next_deadline()
++                            graph.replay()
++                            stream.synchronize()
++                            records.append(dict(replay=replay,ranks=align.read_iteration(ref)))
++                            write(local_out/f'{bs}-{load}-arm{arm}-raw.json',records)
++                        correct = align.gather(torch.equal(y.cpu(),expected))
++                        samples = [[record['ranks'][peer]['release_to_completion_us'] for record in records] for peer in range(16)]
++                        report = dict(bs=bs,load=load,arm=arm,fragment=on,profile=profile,
++                            graph_correct=all(correct),summary=summarize(samples),
++                            preparation=['L2 full read','D2D independent copy','CMO unrelated buffer','CMO activation only',
++                                         '16384 NOPs','A5 deadline','MegaMoE','completion endpoint'],
++                            acceptance='未按范式验收：StaticKernel全链路/真实算子span尚未完成')
++                        write(local_out/f'{bs}-{load}-arm{arm}-summary.json',report)
++                        if not all(correct): raise AssertionError('Graph result failed after repeated replay')
++                        if rank == 0: print(json.dumps(report,ensure_ascii=False),flush=True)
++                        del graph
++                        # Free per-arm graph arguments before the next capture.
++                        buf._plan.graph_inputs.clear()
++                        buf._graph_plans.clear()
++                        gc.collect()
++                    del device_x,y,stats
++        dist.barrier(group=control)
++        if rank == 0: print(json.dumps(dict(status='PASS',output=str(args.output),acceptance='待验收'),ensure_ascii=False),flush=True)
++    except BaseException:
++        write(local_out/'failure.json',dict(rank=rank,traceback=traceback.format_exc(),acceptance='未按范式验收'))
++        raise
++    finally:
++        if buf is not None: buf.destroy()
++        dist.destroy_process_group(control)
++        dist.destroy_process_group()
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/experiments/megamoe/tests/w4a8/test_fragment_overlap.py b/experiments/megamoe/tests/w4a8/test_fragment_overlap.py
+new file mode 100644
+index 0000000..d1224a7
+--- /dev/null
++++ b/experiments/megamoe/tests/w4a8/test_fragment_overlap.py
+@@ -0,0 +1,79 @@
++"""Independent coverage and dependency checks for the fragment schedule."""
++import importlib.util
++from pathlib import Path
++import random
++import unittest
++
++SOURCE = Path(__file__).resolve().parents[2] / 'python/deep_ep_experimental/megamoe/int4_fragment.py'
++
++
++class FragmentOverlapTests(unittest.TestCase):
++    def module(self):
++        self.assertTrue(SOURCE.is_file(), 'Fragment scheduler is missing')
++        spec = importlib.util.spec_from_file_location('fragment_model', SOURCE)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_fragment_rows_cover_each_expert_exactly_without_padding(self):
++        m = self.module()
++        rng = random.Random(20261217)
++        for counts in ([0]*40, [1,0,257,512,3], *[[rng.randrange(800) for _ in range(24)] for _ in range(12)]):
++            ends, total = [], 0
++            for count in counts:
++                total += count
++                ends.append(total)
++            fragments = m.fragments(ends)
++            expected = [(e,row) for e,count in enumerate(counts) for row in range(sum(counts[:e]),sum(counts[:e+1]))]
++            actual = [(e,row) for e,begin,end in fragments for row in range(begin,end)]
++            self.assertEqual(actual,expected)
++            self.assertTrue(all(0 < end-begin <= 256 for _,begin,end in fragments))
++
++    def test_depth_two_has_no_gmm2_before_gmm1_and_has_one_batch_lookahead(self):
++        m = self.module()
++        for batches in range(18):
++            order = m.task_order(batches)
++            self.assertEqual(sorted(order),sorted((phase,batch) for phase in (1,2) for batch in range(batches)))
++            for batch in range(batches):
++                g1,g2 = order.index((1,batch)),order.index((2,batch))
++                self.assertLess(g1,g2)
++                if batch+1 < batches:
++                    self.assertLess(order.index((1,batch+1)),g2)
++                if batch+2 < batches:
++                    self.assertLess(g2,order.index((1,batch+2)))
++
++    def test_column_tasks_use_all_cores_with_global_phase_offset(self):
++        m = self.module()
++        for columns in (10,12,15,16):
++            offset = 0
++            counts = [0]*28
++            for fragments in (4,4,4,3):
++                assignments = m.column_tasks(fragments,columns,offset)
++                flattened = [task for tasks in assignments for task in tasks]
++                self.assertEqual(sorted(flattened),[(f,c) for f in range(fragments) for c in range(columns)])
++                for core,tasks in enumerate(assignments):
++                    self.assertTrue(all((offset+f*columns+c)%28 == core for f,c in tasks))
++                    counts[core] += len(tasks)
++                offset += fragments*columns
++            self.assertLessEqual(max(counts)-min(counts),1)
++
++    def test_flags_are_disjoint_and_every_consumer_has_all_row_producers(self):
++        m = self.module()
++        flags = []
++        for f in range(13):
++            for phase,columns in ((1,12),(2,16)):
++                flags.extend(m.tile_flag(f,phase,c) for c in range(columns))
++            flags.extend(m.activation_flag(13,f,worker) for worker in range(28))
++        self.assertEqual(len(flags),len(set(flags)))
++        self.assertTrue(all(f%32 == 0 for f in flags))
++        self.assertEqual(m.activation_workers(1),[0])
++        self.assertEqual(m.activation_workers(27),list(range(27)))
++        self.assertEqual(m.activation_workers(256),list(range(28)))
++        # A new replay must not acquire data on old completion flags.
++        memory = dict.fromkeys(flags,1)
++        m.reset_flags(memory)
++        self.assertFalse(any(memory.values()))
++
++
++if __name__ == '__main__':
++    unittest.main()

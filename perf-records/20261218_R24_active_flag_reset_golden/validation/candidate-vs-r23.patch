@@ -1,0 +1,382 @@
+diff --git a/tmp/megamoe-goal-1217/r23-source/.pytest_cache/v/cache/nodeids b/tmp/megamoe-r24-20261218/runtime-source/.pytest_cache/v/cache/nodeids
+index a014be2..2a3acd4 100644
+--- a/tmp/megamoe-goal-1217/r23-source/.pytest_cache/v/cache/nodeids
++++ b/tmp/megamoe-r24-20261218/runtime-source/.pytest_cache/v/cache/nodeids
+@@ -8,6 +8,17 @@
+   "experiments/megamoe/tests/w4a8/test_combine_prefetch.py::test_full_shape_compilation_retains_prefetch_source_and_identity[shape3]",
+   "experiments/megamoe/tests/w4a8/test_combine_prefetch.py::test_invalid_prefetch_combinations_rejected_before_sdk",
+   "experiments/megamoe/tests/w4a8/test_combine_prefetch.py::test_prefetch_source_rejects_changed_anchor_and_bad_depth",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_generator_disabled_identity_and_drift",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_invalid_selector_rejected_before_sdk",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_plain_dynamic_candidate_keeps_generated_evidence",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_compile_selector_and_frozen_baseline[None]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_compile_selector_and_frozen_baseline[shape1]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_compile_selector_and_frozen_baseline[shape2]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_reset_covers_current_fragments_preserves_unused_storage[False-641]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_reset_covers_current_fragments_preserves_unused_storage[False-864]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_reset_covers_current_fragments_preserves_unused_storage[True-641]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_real_reset_covers_current_fragments_preserves_unused_storage[True-864]",
++  "experiments/megamoe/tests/w4a8/test_fragment_active_reset.py::test_runtime_and_benchmark_preserve_r23_control",
+   "experiments/megamoe/tests/w4a8/test_fragment_batch2.py::test_acceptance_reports_same_batch_as_selected_library",
+   "experiments/megamoe/tests/w4a8/test_fragment_batch2.py::test_actual_cpp_tasks_cover_all_columns_and_preserve_producer_sequence[3840-1280]",
+   "experiments/megamoe/tests/w4a8/test_fragment_batch2.py::test_actual_cpp_tasks_cover_all_columns_and_preserve_producer_sequence[4096-1536]",
+diff --git a/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_reset_source.py b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_reset_source.py
+new file mode 100644
+index 0000000..3ca536e
+--- /dev/null
++++ b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_fragment_reset_source.py
+@@ -0,0 +1,37 @@
++"""Reset only current fragment flags while retaining the allocated flag layout."""
++
++
++def active_reset_variant(source, enabled):
++    if type(enabled) is not bool:
++        raise ValueError('Active fragment reset requires a boolean selector')
++    if not enabled:
++        return source
++    old = '''        const uint32_t lines = capacity * (32 + cores);
++        for (uint32_t line = get_block_idx(); line < lines; line += cores)
++            AscendC::WriteGmBypassDCache(flags + line * flagStride, uint32_t{0});'''
++    anchor = '__aicore__ inline __gm__ uint32_t* TileFlag('
++    if source.count(old) != 1 or source.count(anchor) != 1 or 'ResetActiveFlags(' in source:
++        raise ValueError('Active fragment reset source anchor changed')
++    helper = '''// Each fragment contains at least one row, so count <= current total rows.
++// ActFlag keeps its capacity-based origin, including for sparse invocations.
++__aicore__ inline void ResetActiveFlags(__gm__ uint32_t* flags, uint32_t capacity,
++    __gm__ int64_t* ends, uint32_t experts)
++{
++    const uint64_t rows = experts == 0 ? 0 :
++        static_cast<uint64_t>(AscendC::ReadGmBypassDCache(ends + experts - 1));
++    const uint32_t used = rows < capacity ? static_cast<uint32_t>(rows) : capacity;
++    if (used == capacity) {
++        const uint32_t lines = capacity * (32 + cores);
++        for (uint32_t line = get_block_idx(); line < lines; line += cores)
++            AscendC::WriteGmBypassDCache(flags + line * flagStride, uint32_t{0});
++        return;
++    }
++    for (uint32_t line = get_block_idx(); line < used * 32; line += cores)
++        AscendC::WriteGmBypassDCache(flags + line * flagStride, uint32_t{0});
++    for (uint32_t line = get_block_idx(); line < used * cores; line += cores)
++        AscendC::WriteGmBypassDCache(flags + (capacity * 32 + line) * flagStride, uint32_t{0});
++}
++
++'''
++    source = source.replace(old, '        ResetActiveFlags(flags, capacity, ends, experts);')
++    return source.replace(anchor, helper+anchor)
+diff --git a/tmp/megamoe-goal-1217/r23-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+index 01ecc17..f1bce75 100644
+--- a/tmp/megamoe-goal-1217/r23-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
++++ b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py
+@@ -17,9 +17,13 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+              static_shape=None,dispatch_overlap=False,dispatch_trace=False,dispatch_gather_rows=1,
+              dispatch_half_producer=False,dispatch_half_quantum=1,combine_prefetch=2,fragment_batch=4,
+              fragment_phase_split=False,fragment_ready_cache=False,fragment_phase0_cores=19,
+-             fragment_route_adaptive=False,fragment_route_trace=False,fragment_route_shortcut=False):
++             fragment_route_adaptive=False,fragment_route_trace=False,fragment_route_shortcut=False,
++             fragment_active_reset=False):
+     import deep_ep
+ 
++    if type(fragment_active_reset) is not bool or (fragment_active_reset and
++            (not (urma and fused and fragment_overlap) or dispatch_overlap or fragment_trace or fragment_route_trace)):
++        raise ValueError('Active reset requires isolated fused URMA fragments without dispatch or tracing')
+     if type(fragment_route_shortcut) is not bool or (fragment_route_shortcut and not fragment_route_adaptive):
+         raise ValueError('Route shortcut requires the isolated adaptive fragment')
+     if type(fragment_route_trace) is not bool or (fragment_route_trace and
+@@ -154,6 +158,12 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+         from .int4_fragment_route_source import route_shortcut_variant
+         generated['liquid_fragment.hpp'] = route_shortcut_variant(generated['liquid_fragment.hpp'],True)
+         flags.append('-DDEEPEP_LIQUID_FRAGMENT_ROUTE_SHORTCUT=1')
++    if fragment_active_reset:
++        from .int4_fragment_reset_source import active_reset_variant
++        inputs.append(Path(__file__).with_name('int4_fragment_reset_source.py'))
++        generated['liquid_fragment.hpp'] = active_reset_variant(
++            generated.get('liquid_fragment.hpp',header.with_name('liquid_fragment.hpp').read_text()),True)
++        flags.append('-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1')
+     if fragment_route_trace:
+         from .int4_fragment_route_source import route_trace_source
+         generated['liquid_fragment_route_trace.hpp'] = route_trace_source(generated['liquid_fragment.hpp'])
+@@ -274,7 +284,7 @@ def _compile(urma=False, *, fused=False, trace=False, trace_cores=1, trace_detai
+                         for name, content in generated.items():
+                             (Path(scratch) / name).write_text(content)
+                     source.write_text("".join(f'#include "{item.name}"\n' for item in source_headers))
+-                    if static_shape is not None or fragment_ready_cache or fragment_phase0_cores != 19:
++                    if static_shape is not None or fragment_ready_cache or fragment_phase0_cores != 19 or fragment_active_reset:
+                         import json
+                         saved = target.with_suffix('.sources')
+                         saved.mkdir(exist_ok=True)
+@@ -358,6 +368,10 @@ class LiquidKernels:
+         if route_shortcut not in ('0','1'):
+             raise ValueError('Route shortcut environment requires 0 or 1')
+         self.fragment_route_shortcut = route_shortcut == '1'
++        active_reset = os.getenv('DEEPEP_MEGAMOE_FRAGMENT_ACTIVE_RESET','0')
++        if active_reset not in ('0','1'):
++            raise ValueError('Active reset environment requires 0 or 1')
++        self.fragment_active_reset = active_reset == '1'
+         self.dispatch_overlap = self.fragment_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_OVERLAP','0') == '1'
+         self.dispatch_gather_rows = int(os.getenv('DEEPEP_MEGAMOE_DISPATCH_GATHER_ROWS','1')) if self.dispatch_overlap else 1
+         self.dispatch_half_producer = self.dispatch_overlap and os.getenv('DEEPEP_MEGAMOE_DISPATCH_HALF_PRODUCER','0') == '1'
+@@ -369,6 +383,7 @@ class LiquidKernels:
+                             fragment_phase0_cores=self.fragment_phase0_cores,
+                             fragment_route_adaptive=self.fragment_route_adaptive,
+                             fragment_route_shortcut=self.fragment_route_shortcut,
++                            fragment_active_reset=self.fragment_active_reset,
+                             dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                             dispatch_half_quantum=self.dispatch_half_quantum,
+                             combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+@@ -383,6 +398,7 @@ class LiquidKernels:
+                                fragment_phase0_cores=self.fragment_phase0_cores,
+                                fragment_route_adaptive=self.fragment_route_adaptive,
+                                fragment_route_shortcut=self.fragment_route_shortcut,
++                               fragment_active_reset=self.fragment_active_reset,
+                                dispatch_gather_rows=self.dispatch_gather_rows,dispatch_half_producer=self.dispatch_half_producer,
+                                dispatch_half_quantum=self.dispatch_half_quantum,
+                                combine_mode=self.combine_mode,combine_prefetch=self.combine_prefetch)
+diff --git a/tmp/megamoe-goal-1217/r23-source/experiments/megamoe/scripts/bench_fragment_acceptance.py b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/scripts/bench_fragment_acceptance.py
+index 8e5a0c1..98e06e4 100644
+--- a/tmp/megamoe-goal-1217/r23-source/experiments/megamoe/scripts/bench_fragment_acceptance.py
++++ b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/scripts/bench_fragment_acceptance.py
+@@ -27,7 +27,8 @@ def configure_baseline(args):
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_READY_CACHE'] = '1' if getattr(args,'baseline_ready_cache',False) else '0'
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_PHASE0_CORES'] = str(getattr(args,'baseline_phase0_cores',19))
+     os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_ADAPTIVE'] = '1' if getattr(args,'baseline_route_adaptive',False) else '0'
+-    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_SHORTCUT'] = '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ROUTE_SHORTCUT'] = '1' if getattr(args,'baseline_route_shortcut',False) else '0'
++    os.environ['DEEPEP_MEGAMOE_FRAGMENT_ACTIVE_RESET'] = '0'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_MODE'] = 'baseline'
+     os.environ['DEEPEP_MEGAMOE_COMBINE_PREFETCH'] = '2'
+ 
+@@ -43,6 +44,7 @@ def select_candidate(baseline,args,compiler):
+                                  fragment_phase0_cores=getattr(args,'fragment_phase0_cores',19),
+                                  fragment_route_adaptive=getattr(args,'fragment_route_adaptive',False),
+                                  fragment_route_shortcut=getattr(args,'fragment_route_shortcut',False),
++                                 fragment_active_reset=getattr(args,'fragment_active_reset',False),
+                                  combine_mode=args.combine_mode,combine_prefetch=args.combine_prefetch)
+         candidate.fragment_overlap = args.combine_mode == 'baseline'
+         candidate.fragment_batch = args.fragment_batch
+@@ -51,6 +53,7 @@ def select_candidate(baseline,args,compiler):
+         candidate.fragment_phase0_cores = getattr(args,'fragment_phase0_cores',19)
+         candidate.fragment_route_adaptive = getattr(args,'fragment_route_adaptive',False)
+         candidate.fragment_route_shortcut = getattr(args,'fragment_route_shortcut',False)
++        candidate.fragment_active_reset = getattr(args,'fragment_active_reset',False)
+         candidate.combine_mode,candidate.combine_prefetch = args.combine_mode,args.combine_prefetch
+         candidate.dispatch_overlap = args.dispatch_overlap
+         candidate.dispatch_gather_rows = args.dispatch_gather_rows
+@@ -73,6 +76,8 @@ def arm_identity(baseline,candidate,on):
+                 fragment_phase0_cores=getattr(selected,'fragment_phase0_cores',19),
+                 fragment_route_adaptive=getattr(selected,'fragment_route_adaptive',False),
+                 fragment_route_shortcut=getattr(selected,'fragment_route_shortcut',False),
++                fragment_active_reset=getattr(selected,'fragment_active_reset',False),
++                baseline_route_shortcut=getattr(baseline,'fragment_route_shortcut',False),
+                 phase_cores_options=[[28,28],[17,11]] if getattr(selected,'fragment_route_adaptive',False) else
+                     [[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores]] if selected.fragment_phase_split else [[28,28]],
+                 phase_cores=[selected.fragment_phase0_cores,28-selected.fragment_phase0_cores] if selected.fragment_phase_split else [28,28],
+@@ -101,7 +106,9 @@ def main():
+     parser.add_argument('--fragment-ready-cache',action='store_true',help='Reuse successful fragment activation readiness on each AIC')
+     parser.add_argument('--fragment-route-adaptive',action='store_true',help='Choose plain28 or cached17/11 from stable rank-local slot counts')
+     parser.add_argument('--fragment-route-shortcut',action='store_true',help='Check the first stable slot before full adaptive scan')
++    parser.add_argument('--fragment-active-reset',action='store_true',help='Reset current flag prefix with original allocated addresses')
+     parser.add_argument('--baseline-route-adaptive',action='store_true',help='Use frozen R22 full-scan adaptive routing as A control')
++    parser.add_argument('--baseline-route-shortcut',action='store_true',help='Use frozen R23 first-slot shortcut as A control')
+     parser.add_argument('--baseline-fragment',action='store_true',help='Use batch4 plain-fragment as the same-field A control')
+     parser.add_argument('--baseline-phase-split',action='store_true',help='Use original 19/9 fragment with ready cache disabled as A control')
+     parser.add_argument('--baseline-ready-cache',action='store_true',help='Use R17 cached 19/9 as A control')
+@@ -114,6 +121,10 @@ def main():
+         parser.error('Clock lead must be 1000..10000000 us')
+     if args.fragment_route_shortcut and not args.fragment_route_adaptive:
+         parser.error('Route shortcut requires adaptive fragments')
++    if args.baseline_route_shortcut and not args.baseline_route_adaptive:
++        parser.error('Baseline route shortcut requires adaptive baseline')
++    if args.fragment_active_reset and (args.dispatch_overlap or args.trace or args.combine_mode != 'baseline'):
++        parser.error('Active reset requires plain fragments without dispatch or tracing')
+     if args.baseline_route_adaptive and not (args.baseline_fragment and args.baseline_phase_split and
+             args.baseline_ready_cache and args.baseline_phase0_cores == 17):
+         parser.error('Adaptive control requires cached17/11 baseline fragments')
+@@ -217,6 +228,8 @@ def main():
+                 fragment_phase0_cores=candidate.fragment_phase0_cores,
+                 fragment_route_adaptive=getattr(candidate,'fragment_route_adaptive',False),
+                 fragment_route_shortcut=getattr(candidate,'fragment_route_shortcut',False),
++                fragment_active_reset=getattr(candidate,'fragment_active_reset',False),
++                baseline_route_shortcut=getattr(baseline,'fragment_route_shortcut',False),
+                 baseline_route_adaptive=getattr(baseline,'fragment_route_adaptive',False),
+                 baseline_phase_cores=[baseline.fragment_phase0_cores,28-baseline.fragment_phase0_cores] if baseline.fragment_phase_split else [28,28],
+                 candidate_phase_cores=[candidate.fragment_phase0_cores,28-candidate.fragment_phase0_cores] if candidate.fragment_phase_split else [28,28],
+diff --git a/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/tests/w4a8/test_fragment_active_reset.py b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/tests/w4a8/test_fragment_active_reset.py
+new file mode 100644
+index 0000000..abe838b
+--- /dev/null
++++ b/tmp/megamoe-r24-20261218/runtime-source/experiments/megamoe/tests/w4a8/test_fragment_active_reset.py
+@@ -0,0 +1,174 @@
++"""Run the real flag reset on CPU; NPU correctness/performance is separate."""
++import importlib.util
++import inspect
++import json
++from pathlib import Path
++import random
++import re
++import subprocess
++import types
++
++import pytest
++
++spec = importlib.util.spec_from_file_location('reset_support', Path(__file__).with_name('test_combine_prefetch.py'))
++support = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(support)
++native, load, body = support.native, support.load, support.body
++ROOT = Path(__file__).resolve().parents[2]
++PY = ROOT/'python/deep_ep_experimental/megamoe'
++HEADER = ROOT/'csrc/kernels/mega_moe_urma/int8_int4/liquid_fragment.hpp'
++
++
++def selected(enabled=True):
++    source = HEADER.read_text()
++    path = PY/'int4_fragment_reset_source.py'
++    return load('int4_fragment_reset_source').active_reset_variant(source, enabled) if path.exists() else source
++
++
++@pytest.mark.parametrize('capacity', [641, 864])
++@pytest.mark.parametrize('enabled', [False, True])
++def test_real_reset_covers_current_fragments_preserves_unused_storage(tmp_path, capacity, enabled):
++    source = selected(enabled)
++    if 'ResetActiveFlags(' in source:
++        helper = body(source, '__aicore__ inline void ResetActiveFlags(')
++    else:
++        # RED executes the existing device writes, rather than failing to import.
++        reset = body(source, '    if (projector) {')
++        helper = 'void ResetActiveFlags(uint32_t* flags,uint32_t capacity,int64_t* ends,uint32_t experts)'+reset[reset.index('{'):]
++    flags = '\n'.join(body(source,'__aicore__ inline __gm__ uint32_t* '+name) for name in ('TileFlag','ActFlag','InputFlag'))
++    rng = random.Random(20261218)
++    cases = [[], [0]*40]
++    for total in (1,8,14,128,448,3584):
++        for hot in (0,19,39):
++            counts = [0]*40
++            counts[hot] = (total*2+4)//5
++            for _ in range(total-counts[hot]):
++                counts[rng.randrange(40)] += 1
++            cases.append(counts)
++    cases += [[1]*40,[448]*40,[1]*40,[0]*39+[1],[448]+[0]*39,[0]*39+[1]]
++    # The final cumulative end is read as int64_t, not truncated to uint32_t.
++    cases += [[(1<<32)+1],[-1]]
++    fixtures = []
++    for counts in cases:
++        ends, fragments, rows = [], [], 0
++        for count in counts:
++            rows += count
++            ends.append(rows)
++            if 0 < count < 100000:
++                fragments.extend(min(256,count-begin) for begin in range(0,count,256))
++        fixtures.append('{ {'+','.join(map(str,ends))+'}, {'+','.join(map(str,fragments))+'} }')
++    cpp = r'''
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#define __gm__
++#define __aicore__
++constexpr uint32_t cores=28,maxColumns=16,flagStride=32;
++uint32_t block=0;uint32_t get_block_idx(){return block;}
++uint32_t* storage=nullptr;uint32_t allocated=0;std::vector<uint32_t> writes;
++void ensure(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
++namespace AscendC {
++template<class T>T ReadGmBypassDCache(T* p){return *p;}
++void WriteGmBypassDCache(uint32_t* p,uint32_t value){
++ensure(p>=storage&&p<storage+allocated,"flag outside allocation");
++ensure((p-storage)%32==0,"unaligned flag write");++writes[p-storage];*p=value;}}
++FLAGS
++HELPER
++struct Case{std::vector<int64_t> ends;std::vector<uint32_t> fragments;};
++int main(){uint32_t capacity=CAPACITY;allocated=capacity*88*32;
++std::vector<uint32_t> guarded(allocated+64,0xdeadbeef);storage=guarded.data()+32;
++std::vector<Case> cases={FIXTURES};uint32_t generation=0;
++for(const auto& c:cases){++generation;
++std::fill(storage,storage+allocated,generation);writes.assign(allocated,0);
++auto* ends=c.ends.empty()?nullptr:const_cast<int64_t*>(c.ends.data());
++for(block=0;block<28;++block)ResetActiveFlags(storage,capacity,ends,c.ends.size());
++uint64_t total=c.ends.empty()?0:static_cast<uint64_t>(c.ends.back());
++uint32_t used=ENABLED?std::min<uint64_t>(capacity,total):capacity;
++for(uint32_t word=0;word<allocated;++word){uint32_t line=word/32;
++bool active=word%32==0&&(line<used*32||(line>=capacity*32&&line<capacity*32+used*28));
++ensure(storage[word]==(active?0:generation),"unused flag tail or padding was overwritten");
++ensure(writes[word]==(active?1:0),"flag not cleared exactly once");}
++for(uint32_t id=0;id<c.fragments.size();++id){
++for(uint32_t phase=0;phase<2;++phase)for(uint32_t col=0;col<16;++col)
++ensure(*TileFlag(storage,id,phase,col)==0,"actual fragment tile flag was not reset");
++for(uint32_t worker=0;worker<std::min(c.fragments[id],28U);++worker)
++ensure(*ActFlag(storage,capacity,id,worker)==0,"actual fragment activation flag was not reset");
++for(uint32_t worker=0;worker<28;++worker)
++ensure(*InputFlag(storage,capacity,id,worker)==generation,"input flag storage changed");}
++for(uint32_t n=0;n<32;++n)ensure(guarded[n]==0xdeadbeef&&guarded[guarded.size()-1-n]==0xdeadbeef,"guard changed");}
++std::cout<<"R24_CPP_RESET_PASS cases="<<cases.size()<<" capacity="<<capacity<<" enabled="<<ENABLED<<"\n";}
++'''
++    for key,value in dict(FLAGS=flags,HELPER=helper,FIXTURES=','.join(fixtures),CAPACITY=str(capacity),ENABLED=str(int(enabled))).items():
++        cpp = cpp.replace(key,value)
++    path = tmp_path/'reset.cpp'
++    path.write_text(cpp)
++    subprocess.run(['c++','-std=c++17','-O2',str(path),'-o',str(path.with_suffix(''))],check=True)
++    subprocess.run([str(path.with_suffix(''))],check=True)
++
++
++def test_generator_disabled_identity_and_drift():
++    assert (PY/'int4_fragment_reset_source.py').is_file(), 'Active reset generator is missing'
++    module = load('int4_fragment_reset_source')
++    source = HEADER.read_text()
++    assert module.active_reset_variant(source,False) == source
++    assert selected().count('AscendC::SyncAll<false>();') == source.count('AscendC::SyncAll<false>();')
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError): module.active_reset_variant(source,value)
++    for changed in (source+source,source.replace('capacity * (32 + cores)','capacity * 61')):
++        with pytest.raises(ValueError): module.active_reset_variant(changed,True)
++
++
++@pytest.mark.parametrize('shape', [None,(4096,1536,40,1),(4096,1536,40,448)])
++def test_real_compile_selector_and_frozen_baseline(native,shape):
++    module,_ = native
++    assert 'fragment_active_reset' in inspect.signature(module._compile).parameters, 'Active reset compiler selector missing'
++    options = dict(fused=True,fragment_overlap=True,fragment_phase_split=True,fragment_ready_cache=True,
++                   fragment_phase0_cores=17,fragment_route_adaptive=True,fragment_route_shortcut=True,static_shape=shape)
++    a = module._compile(True,**options)
++    b = module._compile(True,fragment_active_reset=True,**options)
++    assert a._name == module._compile(True,fragment_active_reset=False,**options)._name
++    assert a._name != b._name
++    for library,on in ((a,False),(b,True)):
++        folder = Path(library._name).with_suffix('.sources')
++        manifest = json.loads((folder/'manifest.json').read_text())
++        assert ('-DDEEPEP_LIQUID_FRAGMENT_ACTIVE_RESET=1' in manifest['flags']) == on
++        assert ('ResetActiveFlags(' in (folder/'liquid_fragment.hpp').read_text()) == on
++
++
++def test_runtime_and_benchmark_preserve_r23_control(native,monkeypatch):
++    module,_ = native
++    assert 'fragment_active_reset' in inspect.signature(module._compile).parameters
++    spec = importlib.util.spec_from_file_location('reset_bench',ROOT/'scripts/bench_fragment_acceptance.py')
++    bench = importlib.util.module_from_spec(spec);spec.loader.exec_module(bench)
++    args = types.SimpleNamespace(baseline_fragment=True,baseline_phase_split=True,baseline_ready_cache=True,
++                                 baseline_phase0_cores=17,baseline_route_adaptive=True,baseline_route_shortcut=True)
++    bench.configure_baseline(args)
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_ACTIVE_RESET','1')
++    b = module.LiquidKernels(True,fused=True)
++    assert b.fragment_active_reset and b.with_static_shape((4096,1536,40,1)).fragment_active_reset
++    bench.configure_baseline(args)
++    a = module.LiquidKernels(True,fused=True)
++    assert a.fragment_route_shortcut and not a.fragment_active_reset
++    assert not bench.arm_identity(a,b,False)['fragment_active_reset']
++    assert bench.arm_identity(a,b,True)['fragment_active_reset']
++    monkeypatch.setenv('DEEPEP_MEGAMOE_FRAGMENT_ACTIVE_RESET','true')
++    with pytest.raises(ValueError): module.LiquidKernels(True,fused=True)
++
++
++def test_invalid_selector_rejected_before_sdk(native):
++    module,_ = native
++    assert 'fragment_active_reset' in inspect.signature(module._compile).parameters
++    for value in (0,1,None,'1'):
++        with pytest.raises(ValueError): module._compile(True,fused=True,fragment_overlap=True,fragment_active_reset=value)
++    for options in ({},{'fused':True},{'fused':True,'fragment_overlap':True,'dispatch_overlap':True}):
++        with pytest.raises(ValueError): module._compile(True,fragment_active_reset=True,**options)
++
++
++def test_plain_dynamic_candidate_keeps_generated_evidence(native):
++    module,_ = native
++    library = module._compile(True,fused=True,fragment_overlap=True,fragment_active_reset=True)
++    folder = Path(library._name).with_suffix('.sources')
++    assert (folder/'manifest.json').is_file(), 'Plain active reset lost generated source evidence'
++    assert 'ResetActiveFlags(' in (folder/'liquid_fragment.hpp').read_text()
