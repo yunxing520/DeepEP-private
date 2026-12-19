@@ -93,7 +93,7 @@ class UrmaPlan:
         ids = buf.topk_idx[:self.bs].flatten()
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
-        route_pack = fuse_smooth and ids.element_size() == 4 and self.bs >= 256
+        route_pack = fuse_smooth and ids.element_size() == 4 and (self.bs <= 56 or self.bs >= 256)
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)

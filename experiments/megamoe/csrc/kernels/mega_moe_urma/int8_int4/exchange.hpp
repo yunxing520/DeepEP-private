@@ -307,11 +307,11 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
-// With at most 128 slots, a warp can scan the entire input in four steps.
-// Produce the packed position of each original slot, including masked slots.
-template <typename Index>
+// One warp scans the input for each packed position or expert prefix.
+template <typename Index, bool saveRows = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
-    __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts, int slots)
+    __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts, int slots,
+    __ubuf__ int32_t* targets)
 {
     const int tid = Simt::GetThreadIdx<0>();
     const int lane = tid % 32;
@@ -329,8 +329,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
         }
         const int prefix = Simt::WarpReduceAddSync(count);
         if (lane == 0) {
-            if (slot) inverse[item] = prefix;
-            else ends[key] = prefix;
+            if (slot) {
+                inverse[item] = prefix;
+                if constexpr (saveRows) targets[tid / 32] = key < experts ? prefix : slots;
+            } else {
+                ends[key] = prefix;
+            }
         }
     }
 }
@@ -515,7 +519,8 @@ __global__ __aicore__ void LiquidRoute(__gm__ Index* ids, __gm__ int32_t* invers
 #ifdef __DAV_C310_VEC__
     LIQUID_TRACE_SCOPE(TraceStage::Route, get_block_idx());
     if (slots <= shortSlots) {
-        Simt::VF_CALL<RouteSmall<Index>>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots);
+        __ubuf__ int32_t* unused = nullptr;
+        Simt::VF_CALL<RouteSmall<Index>>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots, unused);
     } else {
         auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
         __ubuf__ uint16_t* counts = nullptr;
@@ -651,7 +656,8 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
     InitSocState();
     const int block = get_block_idx();
     // At most 448 tokens fit exactly in 56 vector-aligned stripes.
-    const int stripe = slots <= blocks * 64 ? 64 : routeStripe;
+    const bool shortRoute = slots <= blocks * 8;
+    const int stripe = shortRoute ? 8 : (slots <= blocks * 64 ? 64 : routeStripe);
     const int first = block * stripe;
     static_assert(mapOffset + routeStripe * sizeof(int32_t) <= countsOffset);
     static_assert(routeStripe % 8 == 0);
@@ -683,7 +689,21 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
         asc_store_dev(timer.record + 2, static_cast<int64_t>(tokens));
         asc_store_dev(timer.record + 3, static_cast<int64_t>(stripe));
 #endif
-        if (tokens) {
+        if (shortRoute) {
+            // Eight warps compute one token's packed positions. Other
+            // blocks build the expert ends while this block packs the row.
+            static_assert(threads / 32 == 8);
+            if (tokens) {
+                LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset, width);
+                DataCopy(factors, multipliers, width);
+                DataCopy(row, input[block * width], width);
+                SetFlag<HardEvent::MTE2_V>(1);
+            }
+            Simt::VF_CALL<RouteSmall<int32_t, true>>(Simt::Dim3{threads}, ids, inverse, ends, experts,
+                slots, reinterpret_cast<__ubuf__ int32_t*>(targets.GetPhyAddr()));
+            SetFlag<HardEvent::V_S>(0);
+            WaitFlag<HardEvent::V_S>(0);
+        } else if (tokens) {
             DataCopy(data, source, slots);
             SetFlag<HardEvent::MTE2_V>(0);
             // MTE2 loads the shared coefficients and first two BF16 rows
