@@ -1,0 +1,6 @@
+EE9999[PID: 3282328] 2026-12-19-04:43:43.893.019 (EE9999):  rtStreamSynchronize execution failed, reason=aicore exception[FUNC:FuncErrorReason][FILE:error_message_manage.cc][LINE:76]
+[Error]: The aicore execution is abnormal. 
+EE9999[PID: 3282328] 2026-12-19-04:43:43.893.476 (EE9999):  rtDeviceSynchronizeWithTimeout execution failed, reason=aicore exception[FUNC:FuncErrorReason][FILE:error_message_manage.cc][LINE:76]
+[rank0]: [Error]: The aicore execution is abnormal. 
+[rank0]: EE9999[PID: 3282328] 2026-12-19-04:43:43.893.646 (EE9999):  rtDeviceSynchronizeWithTimeout execution failed, reason=aicore exception[FUNC:FuncErrorReason][FILE:error_message_manage.cc][LINE:76]
+[rank0]: [Error]: The aicore execution is abnormal. 

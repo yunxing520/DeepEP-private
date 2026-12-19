@@ -1,0 +1,6 @@
+RESULT case3 1 balanced 103.462 105.64340000000001
+RESULT case3 1 p90 107.6965 110.40865000000002
+RESULT case3 448 balanced 353.7935 354.70599999999996
+[rank15]:     raise RuntimeError(f'Output or routing mismatch at {key}, per-rank errors {errors}')
+[rank15]: RuntimeError: Output or routing mismatch at ('case3', 448, 'p90'), per-rank errors [0, 0, 0, 0, 0, 0, 11840, 24992, 5888, 0, 0, 0, 0, 0, 0, 0]
+[rank11]:     raise RuntimeError(f'Output or routing mismatch at {key}, per-rank errors {errors}')
