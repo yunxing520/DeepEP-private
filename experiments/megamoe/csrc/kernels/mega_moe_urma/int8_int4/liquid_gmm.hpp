@@ -447,6 +447,6 @@ extern "C" void liquid_gmm(void* stream, int8_t* x, uint8_t* packed, uint8_t* pa
     if (experts == 40) {
         liquid256::gmm::LiquidGmm<4><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
     } else {
-        liquid256::gmm::LiquidGmm<2><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
+        liquid256::gmm::LiquidGmm<3><<<28, nullptr, stream>>>(x, packed, params, ends, dot, experts, n, k LIQUID_TRACE_ARG);
     }
 }
