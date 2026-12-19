@@ -106,6 +106,12 @@ def decode(path, case, bs, rank):
             if not present:
                 continue
         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
+        if stage == "Gather" and not records[:, 0].any():
+            # Short batches gather inside the map kernel, which carries no Gather markers.
+            continue
+        if stage == "Gather" and not records[28:, 0].any():
+            # The map kernel gathers before MIX; only the AIV1 of MIX marks this stage.
+            lanes = 28
         if early_return and stage == "Return quant":
             lanes = 84
         mask = np.arange(len(records)) < lanes

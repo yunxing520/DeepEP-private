@@ -28,6 +28,8 @@ class UrmaKernels(LiquidKernels):
             func.restype = None
         if fused:
             self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 19 + [ctypes.c_int] * 5
+            self.lib.liquid_map_gather.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 5
+            self.lib.liquid_map_gather.restype = None
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
@@ -42,8 +44,8 @@ class UrmaKernels(LiquidKernels):
         if trace:
             for function in (
                 self.lib.liquid_route, self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
-                self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
-                self.lib.liquid_gmm_activation, self.lib.liquid_combine,
+                self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_map_gather, self.lib.liquid_move,
+                self.lib.liquid_return, self.lib.liquid_gmm_activation, self.lib.liquid_combine,
             ):
                 function.argtypes = [*function.argtypes, ctypes.c_void_p]
 
@@ -135,6 +137,14 @@ class UrmaPlan:
             allocate = torch.zeros if phase == 2 else torch.empty
             data = allocate((size, width), device=self.device, dtype=torch.int8)
             scales = allocate(size, device=self.device, dtype=torch.float32)
+            if phase == 0 and kernels.fused:
+                # The map and the gather share one launch.
+                lib.liquid_map_gather(
+                    *context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
+                    None if stats is None else stats.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
+                    data.data_ptr(), scales.data_ptr(), *self.wire, *trace_args,
+                )
+                return data, scales
             lib.liquid_move(
                 *context(), pair[0].data_ptr(), pair[1].data_ptr(), data.data_ptr(), scales.data_ptr(),
                 ends.data_ptr(), groups.data_ptr(), mapping.data_ptr(), *self.wire, phase, *trace_args,
@@ -148,8 +158,10 @@ class UrmaPlan:
         groups = torch.empty(local, device=self.device, dtype=torch.int64)
         index = torch.empty(rows, device=self.device, dtype=torch.int32)
         row_experts = torch.empty_like(index)
-        lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
-                       None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
+        if not kernels.fused:
+            # The non-fused backend builds the map on its own.
+            lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
+                           None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
         rx_q, rx_s = move(packed, index, 0)
         if kernels.fused and not self.small:
             # GMM1 and its epilogue are the last readers of the gathered

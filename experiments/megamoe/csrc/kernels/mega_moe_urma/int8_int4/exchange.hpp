@@ -725,6 +725,50 @@ extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* 
     liquid256::LiquidMap<<<liquid256::blocks, nullptr, stream>>>(base, ends, groups, index, expert, stats, w LIQUID_TRACE_ARG);
 }
 
+// Build the map and gather the dispatch rows in one launch: the gather of
+// every block reads the map of every other block, so a hard barrier stands
+// between the two.
+#ifdef DEEPEP_LIQUID_STATIC
+namespace liquid256 {
+extern "C" __schedmode__(1) __global__ __aicore__ void LiquidMapGather(
+    __gm__ uint8_t* base, __gm__ int32_t* ends, __gm__ int64_t* groups, __gm__ int32_t* index,
+    __gm__ int32_t* expert, __gm__ int32_t* stats, __gm__ uint32_t* srcQ, __gm__ float* srcS,
+    __gm__ uint32_t* dstQ, __gm__ float* dstS, Wire w LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
+    InitSocState();
+    auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
+    Simt::VF_CALL<BuildMap>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank, w.slots, w.local);
+    // Every one of the 56 AIVs of the die takes part in this barrier.
+    AscendC::SyncAll<true>();
+    auto* inbox = base + w.Inbox();
+    auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
+    auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
+    if (w.slots > shortSlots) {
+        // Large batches gather the head rows here; the MIX kernel gathers the rest.
+        GatherRuns(q, s, srcQ, srcS, dstQ, dstS, ends, index, w, 0, groups[gmm::HeadExperts(w.local) - 1],
+                   get_block_idx(), blocks);
+    } else {
+        // Short batches copy one row per block with SIMT threads.
+        Simt::VF_CALL<MoveRows<Gather>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends,
+                                         groups, index, w.rank, w.slots, w.local, w.width / 4);
+    }
+#endif
+}
+}  // namespace liquid256
+#endif
+
+extern "C" void liquid_map_gather(void* stream, uint8_t* base, int32_t* ends, int64_t* groups, int32_t* index,
+    int32_t* expert, int32_t* stats, uint32_t* srcQ, float* srcS, uint32_t* dstQ, float* dstS,
+    int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
+{
+    liquid256::Wire w{rank, slots, width, local, capacitySlots};
+    liquid256::LiquidMapGather<<<liquid256::blocks, nullptr, stream>>>(
+        base, ends, groups, index, expert, stats, srcQ, srcS, dstQ, dstS, w LIQUID_TRACE_ARG);
+}
+
 extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ,
                             float* dstS, int32_t* ends, int64_t* groups, int32_t* index,
                             int rank, int slots, int width, int local, int capacitySlots, int phase LIQUID_TRACE_HOST_PARAM)

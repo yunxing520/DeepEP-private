@@ -1,0 +1,124 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+index 5c29fde..67ac11d 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp
+@@ -725,6 +725,50 @@ extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t*
+     liquid256::LiquidMap<<<liquid256::blocks, nullptr, stream>>>(base, ends, groups, index, expert, stats, w LIQUID_TRACE_ARG);
+ }
+ 
++// Build the map and gather the dispatch rows in one launch: the gather of
++// every block reads the map of every other block, so a hard barrier stands
++// between the two.
++#ifdef DEEPEP_LIQUID_STATIC
++namespace liquid256 {
++extern "C" __schedmode__(1) __global__ __aicore__ void LiquidMapGather(
++    __gm__ uint8_t* base, __gm__ int32_t* ends, __gm__ int64_t* groups, __gm__ int32_t* index,
++    __gm__ int32_t* expert, __gm__ int32_t* stats, __gm__ uint32_t* srcQ, __gm__ float* srcS,
++    __gm__ uint32_t* dstQ, __gm__ float* dstS, Wire w LIQUID_TRACE_PARAM)
++{
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++#ifdef __DAV_C310_VEC__
++    LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
++    InitSocState();
++    auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
++    Simt::VF_CALL<BuildMap>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank, w.slots, w.local);
++    // Every one of the 56 AIVs of the die takes part in this barrier.
++    AscendC::SyncAll<true>();
++    auto* inbox = base + w.Inbox();
++    auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
++    auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
++    if (w.slots > shortSlots) {
++        // Large batches gather the head rows here; the MIX kernel gathers the rest.
++        GatherRuns(q, s, srcQ, srcS, dstQ, dstS, ends, index, w, 0, groups[gmm::HeadExperts(w.local) - 1],
++                   get_block_idx(), blocks);
++    } else {
++        // Short batches copy one row per block with SIMT threads.
++        Simt::VF_CALL<MoveRows<Gather>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends,
++                                         groups, index, w.rank, w.slots, w.local, w.width / 4);
++    }
++#endif
++}
++}  // namespace liquid256
++#endif
++
++extern "C" void liquid_map_gather(void* stream, uint8_t* base, int32_t* ends, int64_t* groups, int32_t* index,
++    int32_t* expert, int32_t* stats, uint32_t* srcQ, float* srcS, uint32_t* dstQ, float* dstS,
++    int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
++{
++    liquid256::Wire w{rank, slots, width, local, capacitySlots};
++    liquid256::LiquidMapGather<<<liquid256::blocks, nullptr, stream>>>(
++        base, ends, groups, index, expert, stats, srcQ, srcS, dstQ, dstS, w LIQUID_TRACE_ARG);
++}
++
+ extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ,
+                             float* dstS, int32_t* ends, int64_t* groups, int32_t* index,
+                             int rank, int slots, int width, int local, int capacitySlots, int phase LIQUID_TRACE_HOST_PARAM)
+diff --git a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+index 974ffc9..1a0b780 100644
+--- a/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
++++ b/experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py
+@@ -28,6 +28,8 @@ class UrmaKernels(LiquidKernels):
+             func.restype = None
+         if fused:
+             self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 19 + [ctypes.c_int] * 5
++            self.lib.liquid_map_gather.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 5
++            self.lib.liquid_map_gather.restype = None
+             self.lib.liquid_gmm_activation.restype = None
+             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
+             self.lib.liquid_route.restype = None
+@@ -42,8 +44,8 @@ class UrmaKernels(LiquidKernels):
+         if trace:
+             for function in (
+                 self.lib.liquid_route, self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
+-                self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
+-                self.lib.liquid_gmm_activation, self.lib.liquid_combine,
++                self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_map_gather, self.lib.liquid_move,
++                self.lib.liquid_return, self.lib.liquid_gmm_activation, self.lib.liquid_combine,
+             ):
+                 function.argtypes = [*function.argtypes, ctypes.c_void_p]
+ 
+@@ -135,6 +137,14 @@ class UrmaPlan:
+             allocate = torch.zeros if phase == 2 else torch.empty
+             data = allocate((size, width), device=self.device, dtype=torch.int8)
+             scales = allocate(size, device=self.device, dtype=torch.float32)
++            if phase == 0 and kernels.fused:
++                # The map and the gather share one launch.
++                lib.liquid_map_gather(
++                    *context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
++                    None if stats is None else stats.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
++                    data.data_ptr(), scales.data_ptr(), *self.wire, *trace_args,
++                )
++                return data, scales
+             lib.liquid_move(
+                 *context(), pair[0].data_ptr(), pair[1].data_ptr(), data.data_ptr(), scales.data_ptr(),
+                 ends.data_ptr(), groups.data_ptr(), mapping.data_ptr(), *self.wire, phase, *trace_args,
+@@ -148,8 +158,10 @@ class UrmaPlan:
+         groups = torch.empty(local, device=self.device, dtype=torch.int64)
+         index = torch.empty(rows, device=self.device, dtype=torch.int32)
+         row_experts = torch.empty_like(index)
+-        lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
+-                       None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
++        if not kernels.fused:
++            # The non-fused backend builds the map on its own.
++            lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
++                           None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
+         rx_q, rx_s = move(packed, index, 0)
+         if kernels.fused and not self.small:
+             # GMM1 and its epilogue are the last readers of the gathered
+diff --git a/experiments/megamoe/scripts/export_liquid_trace.py b/experiments/megamoe/scripts/export_liquid_trace.py
+index a059b09..dabcd58 100644
+--- a/experiments/megamoe/scripts/export_liquid_trace.py
++++ b/experiments/megamoe/scripts/export_liquid_trace.py
+@@ -106,6 +106,12 @@ def decode(path, case, bs, rank):
+             if not present:
+                 continue
+         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
++        if stage == "Gather" and not records[:, 0].any():
++            # Short batches gather inside the map kernel, which carries no Gather markers.
++            continue
++        if stage == "Gather" and not records[28:, 0].any():
++            # The map kernel gathers before MIX; only the AIV1 of MIX marks this stage.
++            lanes = 28
+         if early_return and stage == "Return quant":
+             lanes = 84
+         mask = np.arange(len(records)) < lanes
