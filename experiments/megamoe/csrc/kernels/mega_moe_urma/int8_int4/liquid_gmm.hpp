@@ -19,6 +19,10 @@ struct WeightLayout {
     static constexpr uint32_t paramBytes = single || groupK == 256 ? metaBytes : metaBytes / 2;
     static constexpr uint32_t inputBytes = packedSize + paramBytes;
 };
+// A full K256 tile needs 34 KiB before expansion and 64 KiB after.
+// Three packed inputs and two expanded outputs occupy 230 KiB on AIV0.
+template <uint32_t banks, bool single>
+constexpr uint32_t outputBanks = single ? 2 : banks;
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
 // Four row waves. Shrink a heavy peer's head to the first expert.
@@ -166,16 +170,18 @@ __aicore__ inline void Produce(uint32_t sequence)
 {
     using Layout = WeightLayout<single>;
     const uint32_t producer = single ? 0 : get_subblockid();
-    const uint32_t bank = sequence % banks;
-    static_assert(banks * (Layout::inputBytes + Layout::outputBytes) <= 248 * 1024);
+    constexpr uint32_t outputs = outputBanks<banks, single>;
+    const uint32_t source = sequence % banks;
+    const uint32_t bank = sequence % outputs;
+    static_assert(banks * Layout::inputBytes + outputs * Layout::outputBytes <= 248 * 1024);
     const uint32_t slot = sequence % stages;
-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * Layout::inputBytes);
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * Layout::inputBytes + bank * Layout::outputBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
     ExpandWeight<single>(input, output);
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
     asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
@@ -267,12 +273,14 @@ __aicore__ inline void OpenRing()
 #else
     for (uint32_t bank = 0; bank < banks; ++bank) {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
+    }
+    for (uint32_t bank = 0; bank < outputBanks<banks, single>; ++bank) {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     }
 #endif
 }
 
-template <uint32_t banks>
+template <uint32_t banks, bool single>
 __aicore__ inline void CloseRing()
 {
 #ifdef __DAV_C310_CUBE__
@@ -284,6 +292,8 @@ __aicore__ inline void CloseRing()
 #else
     for (uint32_t bank = 0; bank < banks; ++bank) {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+    }
+    for (uint32_t bank = 0; bank < outputBanks<banks, single>; ++bank) {
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
     }
     for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
@@ -362,11 +372,16 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             const auto policy = experts == 40 && rowTiles > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                               : asc_load_l2_cache_mode::NOTALLOC_KEEP;
             LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
+            constexpr uint32_t ahead = banks == 3 ? 2 : 1;
+            if constexpr (ahead == 2) {
+                if (groups > 1) LoadWeight<banks, single>(packed, params, startTile + 1, sequence + 1, policy);
+            }
 #endif
             // Preload the next K tile on both sides of the MIX group.
             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
 #ifdef __DAV_C310_VEC__
-                if (g + 1 < groups) LoadWeight<banks, single>(packed, params, startTile + g + 1, sequence + 1, policy);
+                if (g + ahead < groups)
+                    LoadWeight<banks, single>(packed, params, startTile + g + ahead, sequence + ahead, policy);
                 Produce<banks, single>(sequence);
 #else
                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
@@ -420,7 +435,7 @@ __global__ __aicore__ void LiquidGmm(
     OpenRing<banks, false>();
     RunGmm<banks, Pass::Standalone>(projection, ends, dot, experts, {0, 0},
         {static_cast<int>(experts), static_cast<int>(ends[experts - 1])}, 0, nullptr, sequence LIQUID_TRACE_ARG);
-    CloseRing<banks>();
+    CloseRing<banks, false>();
 #endif
 }
 

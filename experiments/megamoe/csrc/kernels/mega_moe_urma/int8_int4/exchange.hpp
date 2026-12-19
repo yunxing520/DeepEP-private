@@ -1181,7 +1181,8 @@ extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, floa
 
 #ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256::gmm {
-extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
+template <uint32_t banks>
+__schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
@@ -1290,20 +1291,20 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     uint32_t sequence = 0;
-    OpenRing<2, true>();
+    OpenRing<banks, true>();
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
-            RunGmm<2, Pass::Up>(up, ends, dot, experts, cuts[wave], cuts[wave + 1],
+            RunGmm<banks, Pass::Up>(up, ends, dot, experts, cuts[wave], cuts[wave + 1],
                                 wave, completion, sequence LIQUID_TRACE_ARG);
         }
         if (wave >= lead) {
             const int ready = wave - lead;
-            RunGmm<2, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
+            RunGmm<banks, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
                                   ready, completion, sequence LIQUID_TRACE_ARG);
         }
     }
-    CloseRing<2>();
+    CloseRing<banks, true>();
 #endif
 }
 }  // namespace liquid256::gmm
@@ -1315,9 +1316,16 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, 
     uint8_t* down, uint8_t* downParams, float* downChannels,
     int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
-    liquid256::gmm::LiquidGmmActivation<<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
-        rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, txQ, txS, index,
-        down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+    // The 40-expert projection benefits from an extra packed tile in flight.
+    if (local == 40) {
+        liquid256::gmm::LiquidGmmActivation<3><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+            rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, txQ, txS, index,
+            down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+    } else {
+        liquid256::gmm::LiquidGmmActivation<2><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+            rowScales, expertIds, smooth, codes, scales, completion, base, prefix, localQ, localS, txQ, txS, index,
+            down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+    }
 }
 
 #endif
