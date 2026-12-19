@@ -344,12 +344,19 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--baseline', type=Path, help='Optional compatible DeepEP checkout in the same EP16 job')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
-    parser.add_argument('--full', action='store_true', help='128 performance cases, BS 1..16 and 32..512 step 32, balanced/P99')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--full', action='store_true', help='128 performance cases, BS 1..16 and 32..512 step 32, balanced/P99')
+    selection.add_argument('--bs', type=int, nargs='+', help='Profile selected batch sizes without per-core tracing')
+    parser.add_argument('--skew', choices=TARGETS, help='Skewed load for quick or selected batches (default p90)')
     parser.add_argument('--prepare-only', action='store_true', help='Check routes and compile libraries offline')
     args = parser.parse_args()
-    batches = FULL_BATCHES if args.full else QUICK_BATCHES
-    loads = ('balanced', 'p99' if args.full else 'p90')
-    trace_enabled = not args.no_trace and not args.full
+    if args.full and args.skew:
+        parser.error('--full uses balanced/P99 loads')
+    if args.bs and (len(set(args.bs)) != len(args.bs) or not all(1 <= bs <= 512 for bs in args.bs)):
+        parser.error('--bs requires distinct batch sizes in [1, 512]')
+    batches = FULL_BATCHES if args.full else args.bs or QUICK_BATCHES
+    loads = ('balanced', 'p99' if args.full else args.skew or 'p90')
+    trace_enabled = not (args.no_trace or args.full or args.bs or args.skew == 'p99')
     output = args.output.resolve()
     builds = dict(versions(args.baseline))
     for name, api in builds.items():

@@ -27,6 +27,8 @@ class UrmaKernels(LiquidKernels):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
+            self.lib.liquid_standalone_slots.argtypes = [ctypes.c_int]
+            self.lib.liquid_standalone_slots.restype = ctypes.c_int
             self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 5
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
@@ -59,9 +61,11 @@ class UrmaPlan:
         self.local = buf.num_experts // 16
         # Active strides within the two regions, fixed boundary across graph replays.
         self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
-        self.small = bs in SMALL_BATCHES
-        self.base = require_native("integer URMA").megamoe_workspace_address(buf._runtime.native)
         self.kernels = buf._runtime.kernels
+        self.small = bs in SMALL_BATCHES
+        if self.kernels.fused:
+            self.small = bs * 8 <= self.kernels.lib.liquid_standalone_slots(self.local)
+        self.base = require_native("integer URMA").megamoe_workspace_address(buf._runtime.native)
         self.device = buf._device
         self.workspace_bytes = 0
         if not self.kernels.fused:

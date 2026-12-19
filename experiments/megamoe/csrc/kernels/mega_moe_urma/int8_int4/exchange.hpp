@@ -8,7 +8,19 @@
 #endif
 
 namespace liquid256 {
-constexpr int shortSlots = 10 * 8;
+constexpr int shortSlots = 16 * 8;
+
+// The warp scan and the two-producer GMM have different crossover points.
+// Only the static path switches to the four-wave protocol.
+__host__ __aicore__ constexpr inline int StandaloneSlots(int local)
+{
+    return (local == 24 ? 24 : 80) * 8;
+}
+
+extern "C" int liquid_standalone_slots(int local)
+{
+    return StandaloneSlots(local);
+}
 
 // Metadata is a matrix of exclusive expert ends, indexed [source, global expert].
 // Static senders transmit only the part needed by each destination.
@@ -198,7 +210,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     AscendC::InitSocState();
     const int peer = MegaMoeUrma::PeerForOwner(w.rank, get_block_idx());
 #ifdef DEEPEP_LIQUID_STATIC
-    if (!returning && w.slots > shortSlots) {
+    if (!returning && w.slots > StandaloneSlots(w.local)) {
         PostDispatch(base, ends, codes, scales, w, peer LIQUID_TRACE_ARG);
         return;
     }
@@ -295,7 +307,7 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
-// With at most 80 slots, a warp can scan the entire input in three steps.
+// With at most 128 slots, a warp can scan the entire input in four steps.
 // Produce the packed position of each original slot, including masked slots.
 template <typename Index>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
@@ -612,7 +624,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
 #ifdef DEEPEP_LIQUID_STATIC
         // At src == 0, part spans [0, e) on each source. If any remote
         // sender shortened its stripe, only expert 0 is safe to gather.
-        if (slots > shortSlots && src == 0 && e == local / gmm::headDivisor) {
+        if (slots > StandaloneSlots(local) && src == 0 && e == local / gmm::headDivisor) {
             const bool trimmed = lane != rank && part > slots / gmm::headLoadDivisor;
             const int anyTrimmed = Simt::WarpReduceAddSync(static_cast<int>(trimmed));
             int ready = row;
@@ -768,7 +780,7 @@ extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ ui
     auto* s = reinterpret_cast<__gm__ float*>(data + capacity * w.width);
     if (phase == Gather) {
 #ifdef DEEPEP_LIQUID_STATIC
-        if (w.slots > shortSlots) {
+        if (w.slots > StandaloneSlots(w.local)) {
             const int head = gmm::HeadRows(groups, w.local);
             GatherRuns(q, s, srcQ, srcS, dstQ, dstS, ends, index, w, 0, head, get_block_idx(), blocks);
             return;
