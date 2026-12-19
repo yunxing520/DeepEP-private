@@ -21,12 +21,36 @@ struct WeightLayout {
 };
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
-// Only the first activation part gates the MIX launch. Gather the rest
-// while AIV0 expands FC1 weights and Cube works on the first part.
-constexpr int parts = 8;
-__aicore__ inline int HeadExperts(int experts) { return experts / parts; }
-__aicore__ inline int MiddleExperts(int experts) { return experts / 2; }
-__aicore__ inline int ReturnExperts(int experts) { return experts / 4; }
+// Four row waves. The initial transfer covers one eighth of the experts.
+constexpr int parts = 4;
+__aicore__ inline int HeadExperts(int experts) { return experts / 8; }
+
+struct Boundary {
+    int expert;
+    int row;
+};
+
+// Round up to an existing M tile boundary. Never insert an extra weight
+// expansion or split a row across waves. Empty waves still signal completion.
+__aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
+{
+    const int rows = ends[experts - 1];
+    if (wave == parts - 1) return {experts, rows};
+    const int target = ((wave + 1) * rows + parts - 1) / parts;
+    int e = 0;
+    while (e < experts && ends[e] < target) ++e;
+    const int begin = e ? ends[e - 1] : 0;
+    const int aligned = begin + (target - begin + tile - 1) / tile * tile;
+    if (aligned >= ends[e]) return {e + 1, static_cast<int>(ends[e])};
+    return {e, aligned};
+}
+
+__aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
+{
+    const int rows = ends[HeadExperts(experts) - 1];
+    return rows < 512 ? rows : 512;
+}
+
 static_assert(2 * stages * tileBytes <= 512 * 1024);
 
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
@@ -198,135 +222,118 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 #endif
 
 constexpr int readyStride = 128 / sizeof(int32_t);
-constexpr int firstFixFlag = 8;
-constexpr int gatherCounter = parts;
-constexpr int peerCounter = gatherCounter + 2;
-constexpr int activationCounter = peerCounter + 1;
+constexpr int upFlag = 8;
+constexpr int downFlag = upFlag + parts;
+constexpr int gatherCounter = 0;
+constexpr int fixCounter = gatherCounter + 3;
+constexpr int activationCounter = fixCounter + parts;
 constexpr int downCounter = activationCounter + parts;
-constexpr int returnCounter = downCounter + 1;
-static_assert(returnCounter < 28);
+static_assert(downCounter + parts <= 28);
 
-#ifdef __DAV_C310_VEC__
-// AIV1 consumes complete row ranges. Every Cube publishes one FIX event per
-// part, including empty ranges, before it can wait for any FC2 inputs.
-__aicore__ inline void Activate(__gm__ int32_t* dot, __gm__ int64_t* ends, int experts, int width, int dotStride,
-    __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds, __gm__ float* smooth,
-    __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion LIQUID_TRACE_PARAM)
-{
-    const int worker = get_block_idx();
-    const int workers = get_block_num();
-    int row = 0;
-    LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
-    for (int part = 0; part < parts; ++part) {
-        asc_sync_intra_wait(PIPE_MTE2, firstFixFlag + part);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        LIQUID_TRACE_MARK(20 + part);
-        auto* ready = completion + part * readyStride;
-        AscendC::AtomicAdd(ready, 1);
-        while (AscendC::ReadGmBypassDCache(ready) < workers) {}
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
-        const int end = ends[(part + 1) * experts / parts - 1];
+struct Projection {
+    __gm__ int8_t* input;
+    __gm__ uint8_t* packed;
+    __gm__ uint8_t* params;
+    uint32_t n;
+    uint32_t k;
+    uint32_t stride;
+    uint32_t task;
 #ifdef DEEPEP_LIQUID_TRACE
-        const int rows = end - row;
-        asc_store_dev(timer.record + 28 + part,
-                      static_cast<int64_t>(rows * (worker + 1) / workers - rows * worker / workers));
+    int issued = 0;
 #endif
-        LIQUID_TRACE_MARK(3 + 2 * part);
-        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes, scales,
-                                            nullptr, row, end, width, worker, workers, dotStride);
-        // Every stripe, including an empty one, contributes once. FC2 reads
-        // only the completed part. Its weight producer never waits here.
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
-        AscendC::AtomicAdd(ready + activationCounter * readyStride, 1);
-        LIQUID_TRACE_MARK(4 + 2 * part);
-        row = end;
+};
+
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+// Keep all bank credits and the K-tile sequence live across both projections.
+template <uint32_t banks, bool single>
+__aicore__ inline void OpenRing()
+{
+#ifdef __DAV_C310_CUBE__
+    for (uint32_t slot = 0; slot < stages; ++slot) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+        asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
+        if constexpr (!single) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
     }
-#ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 2, static_cast<int64_t>(parts));
+    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bank);
+    AscendC::SetMMRowMajor();
+    asc_set_l0c_copy_nz_para(1, 0, 0);
+#else
+    for (uint32_t bank = 0; bank < banks; ++bank) {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
+    }
 #endif
 }
+
+template <uint32_t banks>
+__aicore__ inline void CloseRing()
+{
+#ifdef __DAV_C310_CUBE__
+    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+    AscendC::SetMMColumnMajor();
+    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
+    for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+#else
+    for (uint32_t bank = 0; bank < banks; ++bank) {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+    }
+    for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
 #endif
+}
+
+__aicore__ inline void WaitWorkers(__gm__ int32_t* completion, int counter)
+{
+    while (AscendC::ReadGmBypassDCache(completion + counter * readyStride) < get_block_num()) {}
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+}
 
 enum class Pass { Standalone, Up, Down };
 
 template <uint32_t banks, Pass pass>
-__aicore__ inline void RunGmm(
-    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
-    __gm__ int32_t* dot, uint32_t experts, uint32_t n, uint32_t k, __gm__ int32_t* completion,
+__aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
+    int experts, Boundary first, Boundary last, int wave, __gm__ int32_t* completion,
     uint32_t& sequence LIQUID_TRACE_PARAM)
 {
-#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
     constexpr bool single = pass != Pass::Standalone;
+    const uint32_t n = projection.n;
+    const uint32_t k = projection.k;
+    auto* x = projection.input;
+    auto* packed = projection.packed;
+    auto* params = projection.params;
+    auto& task = projection.task;
+    const uint32_t columns = n / tile;
+    const uint32_t groups = k / tile;
 #ifdef DEEPEP_LIQUID_TRACE
-    // AIV1 handles the FC1 epilogue while AIV0 streams both sets of weights.
     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
-    int issued = 0;
 #ifdef __DAV_C310_CUBE__
     LIQUID_TRACE_SCOPE(phase, get_block_idx());
 #else
     LIQUID_TRACE_SCOPE(phase, 28 + get_block_idx() * 2 + get_subblockid());
 #endif
-#endif
-    // The two projections share one continuous ring. Keep the live slot
-    // credits and bank indices across the boundary, including partial rings.
-    if constexpr (pass != Pass::Down) {
-#ifdef __DAV_C310_CUBE__
-        for (uint32_t slot = 0; slot < stages; ++slot) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
-            asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
-            if constexpr (!single) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
+    const int mark = 173 + 4 * wave;
+    if constexpr (single) {
+        timer.mark(mark);
+        if (!wave && pass == Pass::Up) {
+            asc_store_dev(timer.record + 189, static_cast<int64_t>(0));
+            asc_store_dev(timer.record + 190, static_cast<int64_t>(0));
         }
-        for (uint32_t bank = 0; bank < 2; ++bank) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(bank);
-        AscendC::SetMMRowMajor();
-        asc_set_l0c_copy_nz_para(1, 0, 0);
-#else
-        for (uint32_t bank = 0; bank < banks; ++bank) {
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
-        }
-#endif
     }
-    // LiquidMap completes before this launch. The prefixes are immutable
-    // within the kernel, so adjacent ends can share a cache line.
-    const uint32_t columns = n / tile;
-    const uint32_t groups = k / tile;
-#ifdef __DAV_C310_CUBE__
-    uint32_t part = 0;
 #endif
-    uint32_t task = get_block_idx();
-    uint32_t begin = 0;
-    for (uint32_t e = 0; e < experts; ++e) {
 #ifdef __DAV_C310_CUBE__
-        if constexpr (pass == Pass::Up) {
-            if (e == HeadExperts(experts) || e == MiddleExperts(experts)) {
-                // The middle range is available before the last half.
-                const int cut = e == HeadExperts(experts) ? 0 : 1;
-                LIQUID_TRACE_MARK(186 + 2 * cut);
-                auto* ready = completion + (gatherCounter + cut) * readyStride;
-                while (AscendC::ReadGmBypassDCache(ready) < get_block_num()) {}
-                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
-                LIQUID_TRACE_MARK(187 + 2 * cut);
-            }
-        }
-        if constexpr (pass == Pass::Down) {
-            if (e == part * experts / parts) {
-                // FC1 FIX signals have all been issued by this Cube. No
-                // FC2 reader can block the producer of an earlier stripe.
-                LIQUID_TRACE_MARK(174 + 2 * part);
-                auto* ready = completion + (activationCounter + part) * readyStride;
-                while (AscendC::ReadGmBypassDCache(ready) < get_block_num()) {}
-                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
-                LIQUID_TRACE_MARK(175 + 2 * part);
-                ++part;
-            }
-        }
+    if constexpr (pass == Pass::Down) WaitWorkers(completion, activationCounter + wave);
+    if constexpr (pass == Pass::Up) {
+        if (wave == 1 || wave == 2) WaitWorkers(completion, gatherCounter + wave);
+    }
+    const int head = pass == Pass::Up && !wave ? HeadRows(ends, experts) : 0;
+    bool gathering = pass == Pass::Up && !wave;
 #endif
-        const uint32_t end = ends[e];
+    if constexpr (single) LIQUID_TRACE_MARK(mark + 1);
+    uint32_t begin = first.row;
+    for (int e = first.expert; e < experts && begin < last.row; ++e) {
+        const uint32_t end = ends[e] < last.row ? ends[e] : last.row;
         const uint32_t rowTiles = (end - begin + tile - 1) / tile;
         const uint32_t tasks = rowTiles * columns;
         for (; task < tasks; task += get_block_num()) {
@@ -334,6 +341,12 @@ __aicore__ inline void RunGmm(
             const uint32_t col = task % columns;
 #ifdef __DAV_C310_CUBE__
             const uint32_t m = end - row < tile ? end - row : tile;
+            if (gathering && row + m > head) {
+                LIQUID_TRACE_MARK(189);
+                WaitWorkers(completion, gatherCounter);
+                LIQUID_TRACE_MARK(190);
+                gathering = false;
+            }
             LoadActivation(x + row * k, k, m, sequence);
 #else
             const uint32_t startTile = (e * columns + col) * groups;
@@ -356,55 +369,36 @@ __aicore__ inline void RunGmm(
 #ifdef __DAV_C310_CUBE__
             // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
             // consumed the entire part, FC2 can overwrite exactly those rows.
-            const uint32_t stride = pass == Pass::Up ? k : n;
+            const uint32_t stride = projection.stride;
             asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
                 tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                 asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
             // At most ceil((256 + 40) * 16 / 28) = 170 tasks per lane.
-            if (issued < 170) timer.mark(3 + issued);
-            ++issued;
+            timer.mark(3 + projection.issued++);
 #endif
         }
-#ifdef __DAV_C310_CUBE__
-        if constexpr (pass == Pass::Up) {
-            if (e + 1 == (part + 1) * experts / parts) {
-                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag + part));
-                ++part;
-            }
-        }
-        if constexpr (pass == Pass::Down) {
-            // FC2 input readiness implies AIV1 already consumed the first
-            // FC1 flag. Reuse it after FIX commits the first quarter.
-            if (e + 1 == ReturnExperts(experts))
-                asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, firstFixFlag));
-        }
-#endif
         task -= tasks;
         begin = end;
     }
-#ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 2, static_cast<int64_t>(issued));
-    asc_store_dev(timer.record + 191, static_cast<int64_t>(1));
-    if constexpr (pass == Pass::Down) asc_store_dev(timer.record + 190, static_cast<int64_t>(parts));
-#endif
-    if constexpr (pass == Pass::Up) return;
 #ifdef __DAV_C310_CUBE__
-    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-    AscendC::SetMMColumnMajor();
-    for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
-    for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
-#else
-    for (uint32_t bank = 0; bank < banks; ++bank) {
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+    if constexpr (pass == Pass::Up)
+        asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, upFlag + wave));
+    if constexpr (pass == Pass::Down) {
+        if (wave + 1 < parts) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, downFlag + wave));
     }
-    for (uint32_t slot = 0; slot < stages; ++slot) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
 #endif
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(timer.record + 2, static_cast<int64_t>(projection.issued));
+    asc_store_dev(timer.record + 191, static_cast<int64_t>(single ? parts : 1));
+    if constexpr (single) {
+        timer.mark(mark + 2);
+        asc_store_dev(timer.record + mark + 3, static_cast<int64_t>(projection.issued));
+    }
 #endif
 }
+#endif
 
 template <uint32_t banks>
 __global__ __aicore__ void LiquidGmm(
@@ -414,9 +408,13 @@ __global__ __aicore__ void LiquidGmm(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
     asc_init();
-#endif
     uint32_t sequence = 0;
-    RunGmm<banks, Pass::Standalone>(x, packed, params, ends, dot, experts, n, k, nullptr, sequence LIQUID_TRACE_ARG);
+    Projection projection{x, packed, params, n, k, n, static_cast<uint32_t>(get_block_idx())};
+    OpenRing<banks, false>();
+    RunGmm<banks, Pass::Standalone>(projection, ends, dot, experts, {0, 0},
+        {static_cast<int>(experts), static_cast<int>(ends[experts - 1])}, 0, nullptr, sequence LIQUID_TRACE_ARG);
+    CloseRing<banks>();
+#endif
 }
 
 }  // namespace liquid256::gmm

@@ -2,6 +2,37 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-19 · EP16 四批专家流水与 SHMEM 读式分发
+
+基线 `32fec3e`。BS=1 取消重复的起始握手，P50 降低 1.63%～5.07%。BS=448 采用 PDF 方案一的读式分发和逐行直写回传，P50 增加 24.49%～79.39%。大批量继续选基线。实验代码在 `feat/megamoe-ep16-wave` 保留。[分位数与实际路由](ep16-dec19-wave.csv) · [逐卡样本](ep16-dec19-wave-ranks.csv)
+
+| 用例 | BS | 路由 | 基线 P50 / P95（µs） | 候选 P50 / P95（µs） | P50 变化 | P95 变化 |
+|---|---:|---|---:|---:|---:|---:|
+| case3 | 1 | 均衡 | 105.05 / 106.17 | 101.25 / 102.71 | -3.62% | -3.25% |
+| case3 | 1 | P90 | 109.76 / 112.66 | 104.19 / 106.73 | -5.07% | -5.27% |
+| case3 | 448 | 均衡 | 375.29 / 377.74 | 673.21 / 688.53 | +79.39% | +82.28% |
+| case3 | 448 | P90 | 500.18 / 517.11 | 790.36 / 806.33 | +58.01% | +55.93% |
+| case4 | 1 | 均衡 | 117.88 / 120.18 | 114.88 / 115.69 | -2.55% | -3.74% |
+| case4 | 1 | P90 | 117.53 / 120.11 | 115.61 / 117.62 | -1.63% | -2.07% |
+| case4 | 448 | 均衡 | 549.60 / 553.72 | 723.40 / 732.63 | +31.62% | +32.31% |
+| case4 | 448 | P90 | 708.33 / 717.16 | 881.76 / 910.46 | +24.49% | +26.95% |
+
+`liquid_gmm.hpp` 按每卡实际行数切四批，向上对齐专家内已有 M256 分片。AIC 和 AIV0 共用跨层连续的四槽 L1 流水，按 G1₀、G1₁、G2₀、G1₂、G2₁、G1₃、G2₂、G2₃ 推进。每批 FIX 写完后由 AIV1 处理激活和前一批回传，最后一批用 56 个向量核。两层保留 INT32 落 GM 和 BF16 舍入，全量 TopK 就绪后按槽位顺序归并。片上 Gate/Up 交接、元数据与输入量化并发及提前归并仍是理论假设。
+
+`exchange.hpp`、`liquid.hpp` 和 `int4_urma.py` 在大批量时把打包结果放进 SHMEM，发送前缀，按源卡绝对位置拉取数据。首批 Gather 至多 512 行，后续按收拢进度放行。向量核把 INT8 和 FP32 比例直接写回来源卡。每次发布回传前所有读取都已结束，下一轮 Dispatch 复用输入区。回传区单独按容量定位，下一轮回传要先收到所有对端的新 Dispatch 序号。小包沿用 MTE，超过 8 行的短路径对端沿用 UDMA。
+
+case3 均衡 BS=448 每次选最慢卡再分内核取中位数，Dispatch 从 44.69 降到 11.65 µs，首批 Gather 从 4.21 增至 22.25 µs，融合内核从 207.06 增至 487.00 µs，末段回传从 72.60 增至 102.23 µs。独立打点中 rank 0 前三批量化及直写各占约 77、73、74 µs，挤占后两批激活时间。该组打点只用于诊断。
+
+Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。case3 和 case4 的 H/I/E 为 3840/1280/384 和 4096/1536/640，TopK 8，阶段一两层 Liquid W4A8 K64，FP32 Smooth 与比例，BF16 输入输出。权重种子 100、200。合成均衡种子 20261014，合成 P90 种子 20261207+BS，目标峰均比 1.475、热点 31.8%、前 20% 占 79.4%。范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。复用其建图、校时和 profiler，按范式在 NOP 前回载激活，以 Route 至 Combine 为边界。两版同一组进程先后执行，预热 5 次，ACLGraph 开 StaticKernel、关 SuperKernel。每调用清 128 MiB L2、回载输入、64 KiB NOP、A5 校时。每图取第 4～23 次调用的 16 卡最大跨度。复核 64 份 profiler 共 5888 条跨度，256 份末次前向与 CPU 逐元素相同。CPU 179 项通过。另测两种形状，BS 1、10、11、448、512、1 共 96 组边界重放通过，覆盖空卡、热点、掩码和跨批量复用。
+
+原始目录为 `improve/DeepEP-gpt6.3/performance/dec19-wave`，另采 case3 四组打点。复测时去掉 `--no-trace` 可同场采图。
+
+```bash
+bash experiments/megamoe/scripts/run_mega_ep16.sh --baseline /data03/rrh/code/DeepEP-gpt6.3 --no-trace
+bash ../improve/DeepEP-gpt6.3/tmp/wave-edge.sh --bs 1 10 11 448 512 1
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -m pytest -q experiments/megamoe/tests/w4a8 experiments/megamoe/tests/test_megamoe_runtime.py experiments/megamoe/tests/test_public_api.py
+```
+
 ## 2026-12-19 · EP16 小包 MTE 与首批专家提前启动
 
 对照 `a3b912c`。两轮均固定阶段一 K64，先测基线，再用同一组 16 个进程测候选。第二轮 8 组 P50 降低 0.13%～5.73%，P95 降低 0.56%～6.23%。case3 BS448 均衡只快 0.48 µs，接近波动范围。第一轮观察到其他任务共卡，第二轮抽查时只有本任务，未连续监控独占。两轮均保留原始样本。[分位数、路由与二进制哈希](ep16-overlap-20261219.csv) · [第二轮逐卡数据](ep16-overlap-20261219-ranks.csv)

@@ -27,7 +27,7 @@ class UrmaKernels(LiquidKernels):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 21 + [ctypes.c_int] * 5
+            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 18 + [ctypes.c_int] * 5
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
@@ -35,7 +35,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_pack_dispatch.restype = None
             self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
             self.lib.liquid_smooth_dispatch.restype = None
-            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
+            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
             self.lib.liquid_return.restype = None
             self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
             self.lib.liquid_combine.restype = None
@@ -110,20 +110,27 @@ class UrmaPlan:
         else:
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
-            packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
+            if self.small:
+                packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
+                packed_ptrs = packed[0].data_ptr(), packed[1].data_ptr()
+            else:
+                # Match Wire::Inbox. Peer readers use absolute packed slots.
+                inbox = self.base + 4096 + 16 * experts * 4
+                packed_ptrs = inbox, inbox + slots * width
             pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
             pack(
                 torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
-                inverse.data_ptr(), ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                inverse.data_ptr(), ends.data_ptr(), *packed_ptrs,
                 experts, slots, width,
                 *trace_args,
             )
         else:
             tokens = (permutation // 8).long()
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
+            packed_ptrs = packed[0].data_ptr(), packed[1].data_ptr()
 
         def send(pair, returning):
-            lib.liquid_send(*context(), ends.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
+            lib.liquid_send(*context(), ends.data_ptr(), *pair,
                             *self.wire, returning, *trace_args)
             if not kernels.fused:
                 lib.liquid_barrier(*context(), rank)
@@ -136,7 +143,7 @@ class UrmaPlan:
             data = allocate((size, width), device=self.device, dtype=torch.int8)
             scales = allocate(size, device=self.device, dtype=torch.float32)
             lib.liquid_move(
-                *context(), pair[0].data_ptr(), pair[1].data_ptr(), data.data_ptr(), scales.data_ptr(),
+                *context(), *pair, data.data_ptr(), scales.data_ptr(),
                 ends.data_ptr(), groups.data_ptr(), mapping.data_ptr(), *self.wire, phase, *trace_args,
             )
             return data, scales
@@ -144,37 +151,34 @@ class UrmaPlan:
         # Retain the packed tensors through the last peer Quiet in the fused kernel.
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
-        send(packed, False)
+        send(packed_ptrs, False)
         groups = torch.empty(local, device=self.device, dtype=torch.int64)
         index = torch.empty(rows, device=self.device, dtype=torch.int32)
         row_experts = torch.empty_like(index)
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
                        None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
-        rx_q, rx_s = move(packed, index, 0)
+        rx_q, rx_s = move(packed_ptrs, index, 0)
         if kernels.fused and not self.small:
-            # GMM1 and its epilogue are the last readers of the gathered
-            # rows. Reuse both buffers for the disjoint return cuts.
             intermediate = buf.intermediate_hidden
             qa = rx_q.new_empty((rows, intermediate))
             sa = torch.empty_like(rx_s)
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
-            # Eight FIX counters, two gathers, peer arrivals and eight FC2 input fences.
-            # Two more counters protect FC2 head reads and outbound PUTs.
-            completion = index.new_empty((21, 32))
+            # Three gather fences and four each for FC1, activation and FC2.
+            completion = index.new_empty((15, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
-                completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                completion.data_ptr(), self.base,
                 index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(),
                 weights.w2.scales.data_ptr(), *self.wire, *trace_args,
             )
             del completion
-            tx = rx_q, rx_s
+            tx_ptrs = None, None
             lib.liquid_return(
                 *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, *trace_args,
+                groups.data_ptr(), index.data_ptr(), *self.wire, *trace_args,
             )
         else:
             # The short static path uses vector epilogues and one send.
@@ -183,15 +187,16 @@ class UrmaPlan:
                 rx_q, rx_s, groups, row_experts, weights, small=self.small and not kernels.fused,
                 destinations=index if kernels.fused else None, trace_args=trace_args,
             )
-            tx = output if kernels.fused else move(output, index, 1)
-            send(tx, True)
+            tx = output if kernels.fused else move((output[0].data_ptr(), output[1].data_ptr()), index, 1)
+            tx_ptrs = tx[0].data_ptr(), tx[1].data_ptr()
+            send(tx_ptrs, True)
         if kernels.fused:
             lib.liquid_combine(
-                *context(), tx[0].data_ptr(), tx[1].data_ptr(), inverse.data_ptr(), ends.data_ptr(),
+                *context(), *tx_ptrs, inverse.data_ptr(), ends.data_ptr(),
                 buf.topk_weights.data_ptr(), y.data_ptr(), *self.wire, *trace_args,
             )
         else:
-            ordered = move(tx, permutation, 2)
+            ordered = move(tx_ptrs, permutation, 2)
             kernels.reduce(*ordered, buf.topk_weights[:self.bs], y)
 
 
