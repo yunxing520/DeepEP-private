@@ -292,6 +292,18 @@ def decode(path, case, bs, rank):
         drain = max(end, int(raw[STAGES.index("Return"), :15, 3].max()))
         bounds["Return quant"] = (begin, drain)
         bounds["Return"] = (drain, max(drain, bounds["Return"][1]))
+    if bounds["Dispatch"][0] < bounds["Pack"][1]:
+        # One launch routes, quantizes and dispatches a batch of one token per
+        # rank. The three windows tile the launch: routing ends at the first
+        # quantization, the quantization at the median handshake start, and
+        # the rest is the wait for the peers. Lanes keep their actual scopes.
+        pack = raw[STAGES.index("Pack"), :16]
+        dispatch = raw[STAGES.index("Dispatch"), :15]
+        routing = int(pack[pack[:, 1] > pack[:, 0], 0].min())
+        sending = max(routing, int(np.median(dispatch[:, 0])))
+        bounds["Route"] = (bounds["Route"][0], routing)
+        bounds["Pack"] = (routing, sending)
+        bounds["Dispatch"] = (sending, max(sending, bounds["Dispatch"][1]))
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):

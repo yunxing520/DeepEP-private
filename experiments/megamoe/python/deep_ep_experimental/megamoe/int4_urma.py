@@ -43,9 +43,12 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_combine.restype = None
             self.lib.liquid_send_rest.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
             self.lib.liquid_send_rest.restype = None
+            self.lib.liquid_short_dispatch.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
+            self.lib.liquid_short_dispatch.restype = None
         if trace:
             for function in (
                 self.lib.liquid_route, self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
+                self.lib.liquid_short_dispatch,
                 self.lib.liquid_send, self.lib.liquid_send_rest, self.lib.liquid_map, self.lib.liquid_map_gather,
                 self.lib.liquid_move, self.lib.liquid_return, self.lib.liquid_gmm_activation, self.lib.liquid_combine,
             ):
@@ -89,14 +92,17 @@ class UrmaPlan:
 
         ids = buf.topk_idx[:self.bs].flatten()
         experts = local * 16
+        # One token per rank: routing, quantization and dispatch share one launch.
+        short_dispatch = kernels.fused and x is not None and slots == 8 and ids.element_size() == 4
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
-            lib.liquid_route(
-                torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(),
-                ends.data_ptr(), experts, slots, ids.element_size(),
-                *trace_args,
-            )
+            if not short_dispatch:
+                lib.liquid_route(
+                    torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(),
+                    ends.data_ptr(), experts, slots, ids.element_size(),
+                    *trace_args,
+                )
         else:
             dest = torch.where((ids >= 0) & (ids < experts), ids, experts).int()
             # Unique FP32-exact keys order equal experts by token and original slot.
@@ -115,13 +121,24 @@ class UrmaPlan:
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
             packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
-            pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
-            pack(
-                torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
-                inverse.data_ptr(), ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                experts, slots, width,
-                *trace_args,
-            )
+            if short_dispatch:
+                # One quantized row and eight scales per block, then the route
+                # counts of the destination's experts for each of the 16 blocks.
+                scratch = torch.empty(16 * slots * (width + 4) + 16 * (local + 8) * 4,
+                                      dtype=torch.uint8, device=self.device)
+                kernels.lib.liquid_short_dispatch(
+                    torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
+                    scratch.data_ptr(), ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
+                    packed[0].data_ptr(), packed[1].data_ptr(), self.base, *self.wire, *trace_args,
+                )
+            else:
+                pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
+                pack(
+                    torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
+                    inverse.data_ptr(), ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                    experts, slots, width,
+                    *trace_args,
+                )
         else:
             tokens = (permutation // 8).long()
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
@@ -156,7 +173,8 @@ class UrmaPlan:
         # Retain the packed tensors through the last peer Quiet in the fused kernel.
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
-        send(packed, False)
+        if not short_dispatch:
+            send(packed, False)
         if kernels.fused and not self.small:
             # The middle and tail cuts leave in a launch of their own, so the
             # dispatch launch ends as soon as the heads have arrived.

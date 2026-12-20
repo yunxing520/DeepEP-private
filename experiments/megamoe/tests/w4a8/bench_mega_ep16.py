@@ -101,7 +101,9 @@ def forward_spans(folder, count):
             if step >= len(prefix) or name != prefix[step]:
                 raise ValueError(f'Unexpected refresh sequence in {table} at {name}')
             step += 1
-        elif 'LiquidRoute' in name and step:
+        elif ('LiquidRoute' in name or 'LiquidShortDispatch' in name) and step:
+            # The forward starts with the route kernel, or with the fused
+            # routing, quantization and dispatch kernel of short batches.
             assert step == len(prefix) and start is None, table
             start = Decimal(row['Start Time(us)'].strip())
         elif 'LiquidCombine' in name and step:

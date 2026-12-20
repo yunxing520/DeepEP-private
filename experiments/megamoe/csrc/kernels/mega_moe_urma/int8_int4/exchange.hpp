@@ -581,7 +581,197 @@ extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smoot
     row_quant::LiquidSmoothDispatch<<<blocks, nullptr, stream>>>(
         x, smooth, inverse, ends, packed, packedScale, experts, slots, width LIQUID_TRACE_ARG);
 }
+
+// The route counts of this rank for the experts of one destination, written
+// into a private buffer and sent to the peer's prefix inbox.
+__aicore__ inline void SendRouteCounts(__gm__ uint8_t* base, const int (&keys)[8], __gm__ int32_t* buffer,
+                                       Wire w, int dest)
+{
+    const int experts = 16 * w.local;
+    const int begin = dest * w.local;
+    const int start = begin ? (begin - 1) / 8 * 8 : 0;
+    const int n = begin + w.local - start;
+    for (int i = 0; i < n; ++i) {
+        int total = 0;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) total += keys[s] <= start + i;
+        buffer[i] = total;
+    }
+    // The stores above stay in the data cache of this core. Write their lines
+    // back before the PUT reads them.
+    const uint64_t firstLine = reinterpret_cast<uint64_t>(buffer) & ~63ULL;
+    const uint32_t lineBytes = (reinterpret_cast<uint64_t>(buffer) + n * 4 - firstLine + 63) / 64 * 64;
+    GlobalTensor<uint8_t> lines;
+    lines.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(firstLine), lineBytes);
+    for (uint32_t i = 0; i < lineBytes; i += 64) {
+        AscendC::DataCacheCleanAndInvalid<uint8_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                         AscendC::DcciDst::CACHELINE_OUT>(lines[i]);
+    }
+    asc_sync_data_barrier(DSB_DDR);
+    MegaMoeUrma::Put(base, 4096 + (w.rank * experts + start) * 4, reinterpret_cast<__gm__ uint8_t*>(buffer), n * 4,
+                     dest);
+}
+
+// A batch of one token per rank routes, quantizes and dispatches in one
+// launch. Blocks 0 to 14 own the peer edges of LiquidSend and block 15 the
+// rows of this rank. Each reads the eight ids, quantizes the token when a
+// route reaches its destination into a private scratch row and sends that
+// row by address, so no packed copy and no barrier stand between routing,
+// quantization and sending. Blocks 16 to 55 write the routing tables the
+// later kernels read. The inbox layout is the one LiquidSend produces.
+extern "C" __global__ __aicore__ void LiquidShortDispatch(
+    __gm__ bfloat16_t* x, __gm__ float* smooth, __gm__ uint8_t* scratch, __gm__ const int32_t* ids,
+    __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ int8_t* packed, __gm__ float* packedScale,
+    __gm__ uint8_t* base, Wire w LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C310_VEC__
+    const int block = GetBlockIdx();
+    InitSocState();
+    const int experts = 16 * w.local;
+    constexpr int slots = 8;
+    int keys[slots];
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+        const int id = ids[s];
+        keys[s] = id >= 0 && id < experts ? id : experts;
+    }
+    if (block >= 16) {
+        LIQUID_TRACE_SCOPE(TraceStage::Route, block);
+        // Later kernels read the ends of every expert and the rank of every
+        // slot. These blocks stay off the sending path.
+        const int helper = block - 16;
+        constexpr int helpers = blocks - 16;
+        for (int e = helper; e < experts; e += helpers) {
+            int total = 0;
+#pragma unroll
+            for (int s = 0; s < slots; ++s) total += keys[s] <= e;
+            AscendC::WriteGmBypassDCache(ends + e, total);
+        }
+        if (helper < slots) {
+            int rank = 0;
+#pragma unroll
+            for (int j = 0; j < slots; ++j) rank += keys[j] < keys[helper] || (keys[j] == keys[helper] && j < helper);
+            AscendC::WriteGmBypassDCache(inverse + helper, rank);
+        }
+        { LIQUID_TRACE_SCOPE(TraceStage::Pack, block); }
+        return;
+    }
+    const bool local = block == 15;
+    const int dest = local ? w.rank : MegaMoeUrma::PeerForOwner(w.rank, block);
+    // Scratch holds, per block, one quantized row, one scale per slot and the
+    // route counts for the destination's experts.
+    auto* codesScratch = scratch + block * slots * w.width;
+    auto* scaleScratch = reinterpret_cast<__gm__ float*>(scratch + 16 * slots * w.width) + block * slots;
+    auto* prefixScratch = reinterpret_cast<__gm__ int32_t*>(scratch + 16 * slots * (w.width + 4))
+                         + block * (w.local + 8);
+    int first = 0;
+    int count = 0;
+    int rows[slots];
+    {
+        LIQUID_TRACE_SCOPE(TraceStage::Route, block);
+        const int firstExpert = dest * w.local;
+    #pragma unroll
+        for (int s = 0; s < slots; ++s) first += keys[s] < firstExpert;
+    #pragma unroll
+        for (int s = 0; s < slots; ++s) {
+            int rank = 0;
+    #pragma unroll
+            for (int j = 0; j < slots; ++j) rank += keys[j] < keys[s] || (keys[j] == keys[s] && j < s);
+            const bool mine = keys[s] >= firstExpert && keys[s] < firstExpert + w.local;
+            rows[s] = mine ? rank - first : -1;
+            count += mine;
+        }
+    }
+    if (count == 0 && !local) {
+        // An empty edge still sends its route counts and advances both epochs.
+        { LIQUID_TRACE_SCOPE(TraceStage::Pack, block); }
+        LIQUID_TRACE_SCOPE(TraceStage::Dispatch, block);
+        LIQUID_TRACE_MARK(2);
+        SendRouteCounts(base, keys, prefixScratch, w, dest);
+        LIQUID_TRACE_MARK(3);
+        LIQUID_TRACE_MARK(4);
+        PeerHandshakeQp(base, w.rank, dest);
+        return;
+    }
+    {
+        LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
+        TPipe pipe;
+        TQue<QuePosition::VECIN, 1> inputs;
+        TQue<QuePosition::VECOUT, 1> outputs;
+        TBuf<TPosition::VECCALC> scratchRow;
+        pipe.InitBuffer(inputs, 1, w.width * sizeof(bfloat16_t));
+        pipe.InitBuffer(outputs, 1, w.width + 32);
+        pipe.InitBuffer(scratchRow, 2 * w.width * sizeof(float));
+        GlobalTensor<bfloat16_t> gX;
+        GlobalTensor<float> gSmooth, gScales, gRowScale;
+        GlobalTensor<int8_t> gCodes, gScratchCodes;
+        gX.SetGlobalBuffer(x);
+        gSmooth.SetGlobalBuffer(smooth);
+        if (local) {
+            gCodes.SetGlobalBuffer(packed);
+            gScales.SetGlobalBuffer(packedScale);
+        } else {
+            gScratchCodes.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(codesScratch));
+            gRowScale.SetGlobalBuffer(scaleScratch);
+        }
+        auto* values = reinterpret_cast<__ubuf__ float*>(scratchRow.Get<float>().GetPhyAddr());
+        DataCopy(scratchRow.Get<float>()[w.width], gSmooth, w.width);
+        auto in = inputs.AllocTensor<bfloat16_t>();
+        DataCopy(in, gX, w.width);
+        inputs.EnQue(in);
+        // The counts go out while the token row is on its way to UB.
+        if (!local) SendRouteCounts(base, keys, prefixScratch, w, dest);
+        auto data = inputs.DeQue<bfloat16_t>();
+        auto out = outputs.AllocTensor<int8_t>();
+        row_quant::SmoothRow(reinterpret_cast<__ubuf__ bfloat16_t*>(data.GetPhyAddr()), values + w.width, values,
+                             reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()), w.width / 64);
+        inputs.FreeTensor(data);
+        outputs.EnQue(out);
+        auto ready = outputs.DeQue<int8_t>();
+        // Rows go to their positions in the destination's segment, which
+        // makes them contiguous in the scratch and on the wire.
+#pragma unroll
+        for (int s = 0; s < slots; ++s) {
+            if (rows[s] < 0) continue;
+            if (local) {
+                DataCopy(gCodes[(first + rows[s]) * w.width], ready, w.width);
+                DataCopyPad(gScales[first + rows[s]], ready[w.width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+            } else {
+                DataCopy(gScratchCodes[rows[s] * w.width], ready, w.width);
+                DataCopyPad(gRowScale[rows[s]], ready[w.width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+            }
+        }
+        outputs.FreeTensor(ready);
+    }
+    if (local) return;
+    {
+        LIQUID_TRACE_SCOPE(TraceStage::Dispatch, block);
+        // The scratch row and scales were stored by MTE3 and must be in GM
+        // before the PUTs read them.
+        LIQUID_TRACE_MARK(2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        MegaMoeUrma::Put(base, w.Inbox() + w.rank * w.slots * w.width, codesScratch, count * w.width, dest);
+        MegaMoeUrma::Put(base, w.Inbox() + 16 * w.slots * w.width + w.rank * w.slots * 4,
+                         reinterpret_cast<__gm__ uint8_t*>(scaleScratch), count * 4, dest);
+        LIQUID_TRACE_MARK(3);
+        LIQUID_TRACE_MARK(4);
+        PeerHandshakeQp(base, w.rank, dest);
+    }
 #endif
+}
+
+extern "C" void liquid_short_dispatch(void* stream, bfloat16_t* x, float* smooth, uint8_t* scratch,
+    int32_t* ids, int32_t* inverse, int32_t* ends, int8_t* packed, float* packedScale, uint8_t* base,
+    int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
+{
+    LiquidShortDispatch<<<blocks, nullptr, stream>>>(
+        x, smooth, scratch, ids, inverse, ends, packed, packedScale, base,
+        Wire{rank, slots, width, local, capacitySlots} LIQUID_TRACE_ARG);
+}
+#endif
+
 
 // For each (expert, source), assign the intersection of its source-major
 // wire interval and its expert-major GMM interval. Only valid rows get a map.
