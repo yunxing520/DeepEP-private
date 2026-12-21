@@ -375,10 +375,13 @@ __aicore__ inline void RunGmm(
             LoadActivation(x + row * k, k, m, sequence);
 #else
             const uint32_t startTile = (e * columns + col) * groups;
-            // On case4 retain weights reused across M tiles. For case3,
-            // streaming B leaves more L2 space for the shared activations.
-            const auto policy = experts == 40 && rowTiles > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                                              : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            // Keep the weights of an expert with more than one M tile in L2:
+            // they are reused by its later tiles and, in the MIX kernel, by
+            // later waves. Experts with a single tile stream through.
+            const uint32_t expertBegin = e ? static_cast<uint32_t>(ends[e - 1]) : 0;
+            const auto policy = static_cast<uint32_t>(ends[e]) - expertBegin > tile
+                                   ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                   : asc_load_l2_cache_mode::NOTALLOC_KEEP;
             LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
 #endif
             // Preload the next K tile on both sides of the MIX group.
