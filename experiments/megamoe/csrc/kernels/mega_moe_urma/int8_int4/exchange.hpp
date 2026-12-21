@@ -9,6 +9,7 @@
 
 namespace liquid256 {
 constexpr int shortSlots = 16 * 8;
+constexpr int firstRowsPerSource = 112;
 
 // The warp scan and the two-producer GMM have different crossover points.
 // Only the static path switches to the four-wave protocol.
@@ -108,7 +109,11 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     const int start = begin ? (begin - 1) / 8 * 8 : 0;
     const int first = begin ? ReadGmBypassDCache(ends + begin - 1) : 0;
     const int stripe = ReadGmBypassDCache(ends + begin + w.local / gmm::headDivisor - 1) - first;
-    const int head = stripe > w.slots / gmm::headLoadDivisor ? ReadGmBypassDCache(ends + begin) - first : stripe;
+    int head = stripe;
+    if (stripe > w.slots / gmm::headLoadDivisor) {
+        const int count = ReadGmBypassDCache(ends + begin) - first;
+        head = count < firstRowsPerSource ? count : firstRowsPerSource;
+    }
     const int rows = ReadGmBypassDCache(ends + begin + w.local - 1) - first;
     const int target = w.Inbox() + w.rank * w.slots * w.width;
     LIQUID_TRACE_MARK(9);
@@ -873,7 +878,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
                 int firstExpert = 0;
                 if (lane < 16) {
                     auto* source = lane == rank ? selfEnds : summaries + lane * experts;
-                    firstExpert = source[base] - (base ? source[base - 1] : 0);
+                    const int n = source[base] - (base ? source[base - 1] : 0);
+                    firstExpert = n < firstRowsPerSource ? n : firstRowsPerSource;
                 }
                 ready = Simt::WarpReduceAddSync(firstExpert);
             }
@@ -897,9 +903,27 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
                 if (lane == 0) stats[e] = static_cast<uint32_t>(stats[e]) + total;
             }
         }
+        int headRow = row;
+        int tailRow = row;
+#ifdef DEEPEP_LIQUID_STATIC
+        if (e == 0 && slots > StandaloneSlots(local)) {
+            // Keep each source in wire order but group the initial rows of
+            // every source together, so Cube can start before the hot tail.
+            int n = 0;
+            if (lane < 16) {
+                auto* source = lane == rank ? selfEnds : summaries + lane * experts;
+                n = source[base] - (base ? source[base - 1] : 0);
+            }
+            const int head = n < firstRowsPerSource ? n : firstRowsPerSource;
+            headRow = Simt::WarpReduceAddSync(lane < src ? head : 0);
+            const int ownHead = count < firstRowsPerSource ? count : firstRowsPerSource;
+            tailRow = row + Simt::WarpReduceAddSync(head) - headRow - ownHead;
+        }
+#endif
         for (int i = lane; i < count; i += 32) {
-            index[row + i] = src * slots + first - sendBase + i;
-            expertId[row + i] = e;
+            const int target = (i < firstRowsPerSource ? headRow : tailRow) + i;
+            index[target] = src * slots + first - sendBase + i;
+            expertId[target] = e;
         }
         if constexpr (gather) {
             // The warp already knows both offsets. Read directly from the
@@ -1107,7 +1131,14 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     const int last = destinations[end - 1];
     const int source = last / slots;
     if (peer == source) return last % slots + 1;
-    const int cut = begin + expertIds[end - 1] + (peer < source);
+    const int expert = expertIds[end - 1];
+    if (expert == 0) {
+        const int count = ReadGmBypassDCache(prefix + begin) - first;
+        const int head = count < firstRowsPerSource ? count : firstRowsPerSource;
+        if (last % slots < firstRowsPerSource) return peer < source ? head : 0;
+        return peer < source ? count : head;
+    }
+    const int cut = begin + expert + (peer < source);
     return cut ? ReadGmBypassDCache(prefix + cut - 1) - first : 0;
 }
 
@@ -1392,7 +1423,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         // The wire splits by expert, the compute waves by actual row count.
         // Only release wave 0 early if every row it needs is in the middle cut.
         const bool early = cuts[1].row <= ends[MiddleExperts(experts) - 1];
-        if (early) WaitDispatchCut(base, w, worker, middleSignal, received LIQUID_TRACE_ARG);
+        if (early && cuts[1].row > ends[experts])
+            WaitDispatchCut(base, w, worker, middleSignal, received LIQUID_TRACE_ARG);
         auto* inbox = base + w.Inbox();
         auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
         auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
