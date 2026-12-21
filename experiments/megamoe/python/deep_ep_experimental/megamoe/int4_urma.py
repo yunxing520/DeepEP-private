@@ -181,7 +181,7 @@ class UrmaPlan:
                        *outputs, *self.wire, *trace_args)
         if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
-        if gather_in_mix:
+        if gather_in_mix or gather_in_map:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.
             tx = torch.empty_like(rx_q), torch.empty_like(rx_s)
@@ -202,10 +202,13 @@ class UrmaPlan:
                 weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, *trace_args,
             )
             del completion
-            lib.liquid_return(
-                *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, *trace_args,
-            )
+            if gather_in_map:
+                send(tx, True)
+            else:
+                lib.liquid_return(
+                    *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
+                    groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, *trace_args,
+                )
         else:
             # The short static path uses vector epilogues and one send.
             # Only the grouped backend needs sparse decoding for small BS.

@@ -61,7 +61,7 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
         raise ValueError(f"Missing {stage} tiles on {track} {number}")
 
 
-def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False):
+def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=False):
     """Split a scalar issue interval at the measured Cube wait, including empty experts."""
     start, stop, count = map(int, rec[:3])
     cube = lane < 28
@@ -84,6 +84,11 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False):
             for part in range(8):
                 wait, ready = map(int, rec[174 + 2 * part:176 + 2 * part])
                 waits.append((wait, ready, f"Wait SwiGLU {part}"))
+    elif short_mix and cube and stage == "GMM2":
+        waiting = int(rec[189])
+        if not 0 < waiting <= start:
+            raise ValueError(f"Invalid activation wait on Cube {number}")
+        events.append((stage, track, number, "Wait SwiGLU", waiting, start))
     elif rec[188] or rec[189]:
         if not cube or stage != "GMM1":
             raise ValueError(f"Unexpected gather wait in {stage} on {track} {number}")
@@ -129,7 +134,12 @@ def decode(path, case, bs, rank):
     events = []
     bounds = {}
     activation = raw[STAGES.index("SwiGLU quant")]
-    parts = int(activation[0, 2])
+    # One short MIX uses both lanes for weights. Only AIV1 runs SwiGLU,
+    # concurrently with AIV0 priming the next projection.
+    short_mix = activation[0, 2] == 1
+    parts = 0 if short_mix else int(activation[0, 2])
+    if short_mix and not np.all(activation[:28, 2] == 1):
+        raise ValueError(f"{path}: inconsistent short MIX markers")
     waves = parts == 4
     if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
@@ -171,7 +181,7 @@ def decode(path, case, bs, rank):
         mask = np.arange(len(records)) < lanes
         if (parts and stage == "GMM1") or (fused_down and stage == "GMM2"):
             mask[29::2] = False  # AIV1 is the epilogue consumer.
-        if parts and stage == "SwiGLU quant":
+        if (parts or short_mix) and stage == "SwiGLU quant":
             mask[28:] = False
         active = records[mask]
         if (active[:, 0] <= 0).any() or (active[:, 1] < active[:, 0]).any() or records[~mask].any():
@@ -263,8 +273,10 @@ def decode(path, case, bs, rank):
                     # Its coarse peer envelope would double-count those intervals.
                     if label not in ("First cut", "Remaining cuts"):
                         events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
+            elif short_mix and stage == "SwiGLU quant":
+                events.append((stage, "Vector", 2 * lane + 1, "Part 0", start, stop))
             elif stage in GMM:
-                decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather)
+                decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather, short_mix)
             elif waves and (stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
                 returning = stage == "Return quant"
                 vector = 2 * (lane - 56 if returning else lane) + 1
@@ -375,7 +387,14 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, "Middle", begin, middle))
                         begin = middle
                     events.append((stage, "Vector", vector, "Tail", begin, end))
-    if waves:
+    if short_mix:
+        # AIV0 can expand FC2 before the first SwiGLU lane starts.
+        begin = bounds["GMM1"][0]
+        end = bounds["GMM2"][1]
+        del bounds["SwiGLU quant"], bounds["GMM2"]
+        bounds["GMM1"] = (begin, end)
+        bounds = {"GMM waves" if k == "GMM1" else k: v for k, v in bounds.items()}
+    elif waves:
         # Show the interleaved MIX as one window. Individual engine lanes
         # identify each projection and all concurrent epilogues.
         start = int(raw[STAGES.index("GMM1"), :28, 173].min())

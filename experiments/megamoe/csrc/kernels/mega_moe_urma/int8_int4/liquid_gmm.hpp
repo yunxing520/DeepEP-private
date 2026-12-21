@@ -320,7 +320,7 @@ enum class Pass { Standalone, Up, Down };
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave, __gm__ int32_t* completion,
-    uint32_t& sequence LIQUID_TRACE_PARAM)
+    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -359,6 +359,8 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     if constexpr (single) LIQUID_TRACE_MARK(mark + 1);
     uint32_t begin = first.row;
     for (int e = first.expert; e < experts && begin < last.row; ++e) {
+        // Short projections can jump directly to the next nonempty expert.
+        if (activeExperts) e = activeExperts[begin];
         const uint32_t end = ends[e] < last.row ? ends[e] : last.row;
         const uint32_t rowTiles = (end - begin + tile - 1) / tile;
         const uint32_t tasks = rowTiles * columns;

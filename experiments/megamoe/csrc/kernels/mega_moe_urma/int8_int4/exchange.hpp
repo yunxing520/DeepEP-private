@@ -1381,6 +1381,69 @@ extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, floa
 
 #ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256::gmm {
+// Short batches already have expert-ordered activations from BuildMap.
+// Both vector lanes expand each weight tile. Between projections AIV1
+// quantizes the activation while AIV0 primes its half of the FC2 ring.
+template <uint32_t width, uint32_t hidden, uint32_t banks>
+__schedmode__(1) __global__ __aicore__ void LiquidShortMix(
+    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
+    __gm__ uint8_t* down, __gm__ uint8_t* downParams, __gm__ float* downChannels,
+    __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int experts LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+    asc_init();
+    const uint32_t worker = get_block_idx();
+    const int rows = ends[experts - 1];
+    const Boundary last{experts, rows};
+    Projection up{x, packed, params, 2 * hidden, width, width, worker};
+    Projection reduce{codes, down, downParams, width, hidden, width, worker};
+    uint32_t sequence = 0;
+#ifdef __DAV_C310_VEC__
+    if (worker == 0 && get_subblockid() == 1) AscendC::WriteGmBypassDCache(completion, 0);
+#endif
+    OpenRing<banks, false>();
+    RunGmm<banks, Pass::Standalone>(up, ends, dot, experts, {0, 0}, last, 0,
+                                     nullptr, sequence LIQUID_TRACE_ARG, expertIds);
+    CloseRing<banks, false>();
+    AscendC::SyncAll<false>();
+#ifdef __DAV_C310_VEC__
+    if (get_subblockid() == 1) {
+        LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(timer.record + 2, static_cast<int64_t>(1));
+#endif
+        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes,
+            scales, nullptr, 0, rows, hidden, worker, get_block_num(), width);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::AtomicAdd(completion, 1);
+    }
+#endif
+    sequence = 0;
+    OpenRing<banks, false>();
+#ifdef __DAV_C310_CUBE__
+#ifdef DEEPEP_LIQUID_TRACE
+    auto* wait = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
+    asc_store_dev(wait + 189, asc_get_system_cycle());
+#endif
+    WaitWorkers(completion, 0);
+#endif
+    RunGmm<banks, Pass::Standalone>(reduce, ends, dot, experts, {0, 0}, last, 0,
+                                     nullptr, sequence LIQUID_TRACE_ARG, expertIds);
+    CloseRing<banks, false>();
+    AscendC::SyncAll<false>();
+#ifdef __DAV_C310_VEC__
+    const int lane = 2 * worker + get_subblockid();
+    LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, lane);
+    row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS,
+        index, 0, rows, width, lane, 2 * get_block_num());
+#endif
+#endif
+}
+
 template <uint32_t banks>
 __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
@@ -1563,6 +1626,18 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, 
     uint8_t* down, uint8_t* downParams, float* downChannels,
     int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
+    if (slots <= liquid256::StandaloneSlots(local)) {
+        if (local == 24) {
+            liquid256::gmm::LiquidShortMix<3840, 1280, 3><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+                rowScales, expertIds, smooth, codes, scales, completion, down, downParams, downChannels,
+                txQ, txS, index, local LIQUID_TRACE_ARG);
+        } else {
+            liquid256::gmm::LiquidShortMix<4096, 1536, 4><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
+                rowScales, expertIds, smooth, codes, scales, completion, down, downParams, downChannels,
+                txQ, txS, index, local LIQUID_TRACE_ARG);
+        }
+        return;
+    }
     // A third input bank keeps two K tiles prefetched during head gather.
     if (local == 40 || slots >= 256 * 8) {
         liquid256::gmm::LiquidGmmActivation<3><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
