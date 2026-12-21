@@ -205,6 +205,15 @@ def decode(path, case, bs, rank):
                 worker = lane - 56
                 vector = worker * 2 + 1
                 ready, done, send, rows = map(int, rec[2:6])
+                if rows == 0 and done == 0:
+                    # The epilogue stopped at its first decision because the
+                    # Cube was already idle; the launch after MIX returns all
+                    # rows. Only the wait for the FC2 FIX flags is marked.
+                    if not start <= ready <= stop:
+                        raise ValueError(f"{path}: invalid FC2 head on AIV1 {worker}")
+                    events.append((stage, "Vector", vector, "Wait FC2 FIX + sync", start, ready))
+                    events.append((stage, "Vector", vector, "Empty epilogue", ready, stop))
+                    continue
                 if not start <= ready <= done <= stop or rows < 0:
                     raise ValueError(f"{path}: invalid FC2 head on AIV1 {worker}")
                 events.append((stage, "Vector", vector, "Wait FC2 FIX + sync", start, ready))
@@ -351,8 +360,13 @@ def engine_lanes(windows, events):
         cursor = windows["Route"][0]
         last = windows["Combine"][1]
         for start, stop, stage, label, state in sorted(intervals):
-            if not cursor <= start <= stop <= last:
+            if not windows["Route"][0] <= stop <= last:
                 raise ValueError(f"Out-of-order interval on engine {engine} at {stage} / {label}")
+            if stop <= cursor:
+                # The helper blocks of the one-token dispatch close their empty
+                # Pack scope inside the Route scope; it adds nothing to the lane.
+                continue
+            start = max(start, cursor)
             if start > cursor:
                 yield engine, cursor, start, "Gap", "Idle / unmarked", "gap"
             if stop > start:
