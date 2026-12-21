@@ -883,17 +883,23 @@ extern "C" void liquid_short_dispatch(void* stream, bfloat16_t* x, float* smooth
 
 // For each (expert, source), assign the intersection of its source-major
 // wire interval and its expert-major GMM interval. Only valid rows get a map.
+// With `gather`, the warp copies the rows it just mapped as well: it knows
+// both offsets, so no barrier and no second pass are needed.
+template <bool gather>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     __gm__ int32_t* summaries, __gm__ int32_t* selfEnds, __gm__ int64_t* groupEnds,
-    __gm__ int32_t* index, __gm__ int32_t* expertId, __gm__ int32_t* stats, int rank, int slots, int local)
+    __gm__ int32_t* index, __gm__ int32_t* expertId, __gm__ int32_t* stats, int rank, int slots, int local,
+    __gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* localQ, __gm__ float* localS,
+    __gm__ uint32_t* dstQ, __gm__ float* dstS, int width)
 {
     const int lane = Simt::GetThreadIdx<0>() % 32;
     const int experts = local * 16;
     const int base = rank * local;
     for (int pair = Simt::GetBlockIdx() * 8 + Simt::GetThreadIdx<0>() / 32;
          pair < local * 16; pair += blocks * 8) {
-        const int e = pair / 16;
-        const int src = pair % 16;
+        // Spreading the sources of one expert over warps balances a hot expert.
+        const int e = gather ? pair % local : pair / 16;
+        const int src = gather ? pair / local : pair % 16;
         int part = 0;
         if (lane < 16) {
             auto* ends = lane == rank ? selfEnds : summaries + lane * experts;
@@ -923,6 +929,29 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             index[row + i] = src * slots + first - sendBase + i;
             expertId[row + i] = e;
         }
+        if constexpr (gather) {
+            // Rows of this rank sit in the packed buffer at their route
+            // position; rows of a peer sit in its inbox segment.
+            const int from = src == rank ? first : src * slots + first - sendBase;
+            auto* scale = src == rank ? localS : wireS;
+            for (int i = lane; i < count; i += 32) dstS[row + i] = scale[from + i];
+            const int vectors = width / 16;
+            auto* input = reinterpret_cast<__gm__ uint4*>(src == rank ? localQ : wireQ) + from * vectors;
+            auto* output = reinterpret_cast<__gm__ uint4*>(dstQ) + row * vectors;
+            for (int i = 0; i < count; ++i) {
+                uint4 values[8];
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int col = v * 32 + lane;
+                    if (col < vectors) values[v] = input[i * vectors + col];
+                }
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int col = v * 32 + lane;
+                    if (col < vectors) output[i * vectors + col] = values[v];
+                }
+            }
+        }
     }
 }
 
@@ -934,7 +963,8 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
 #ifdef __DAV_C310_VEC__
     LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
     auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
-    Simt::VF_CALL<BuildMap>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank, w.slots, w.local);
+    Simt::VF_CALL<BuildMap<false>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank,
+                                   w.slots, w.local, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
 #endif
 }
 
@@ -1085,12 +1115,21 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidMapGather(
     LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
     InitSocState();
     auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
-    Simt::VF_CALL<BuildMap>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank, w.slots, w.local);
-    // Every one of the 56 AIVs of the die takes part in this barrier.
-    AscendC::SyncAll<true>();
     auto* inbox = base + w.Inbox();
     auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
     auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
+    if (w.slots == 8) {
+        // A batch of one token per rank: the warp that maps an (expert,
+        // source) pair copies its rows at once, so the launch needs neither
+        // the barrier nor the second SIMT pass.
+        Simt::VF_CALL<BuildMap<true>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank,
+                                      w.slots, w.local, q, s, srcQ, srcS, dstQ, dstS, w.width);
+        return;
+    }
+    Simt::VF_CALL<BuildMap<false>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank,
+                                   w.slots, w.local, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+    // Every one of the 56 AIVs of the die takes part in this barrier.
+    AscendC::SyncAll<true>();
     if (w.slots > shortSlots) {
         // Large batches gather the head rows here; the MIX kernel gathers the rest.
         GatherRuns(q, s, srcQ, srcS, dstQ, dstS, ends, index, w, 0, groups[gmm::HeadExperts(w.local) - 1],
