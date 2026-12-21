@@ -141,7 +141,16 @@ def decode(path, case, bs, rank):
         raise ValueError(f"{path}: invalid FC2 return pipeline")
     if pipelined and (return_parts[0] < 2 or not np.all(return_parts == return_parts[0])):
         raise ValueError(f"{path}: inconsistent return partition count")
+    map_flags = raw[STAGES.index("Map"), :56, 2]
+    fused_gather = bool(map_flags.any())
+    if fused_gather and (not np.all(map_flags == 1) or waves or raw[STAGES.index("Gather")].any()):
+        raise ValueError(f"{path}: inconsistent fused map and gather markers")
     for stage, records in zip(STAGES, raw, strict=True):
+        if fused_gather:
+            if stage == "Gather":
+                continue
+            if stage == "Map":
+                stage = "Map + Gather"
         if stage == "Input quant":
             present = records.any()
             # Older short-batch graphs quantized before packing. Current

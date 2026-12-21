@@ -21,7 +21,7 @@ class UrmaKernels(LiquidKernels):
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
-            (self.lib.liquid_map, 7, 5),
+            (self.lib.liquid_map, 11, 5),
             (self.lib.liquid_move, 9, 6),
         ):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
@@ -166,9 +166,19 @@ class UrmaPlan:
         groups = torch.empty(group_count, device=self.device, dtype=torch.int64)
         index = torch.empty(rows, device=self.device, dtype=torch.int32)
         row_experts = torch.empty_like(index)
+        # Each map warp copies a single source/expert run. Longer hot runs
+        # benefit from the row-parallel gather even on the standalone path.
+        gather_in_map = kernels.fused and self.bs <= 8
+        outputs = (None, None)
+        if gather_in_map:
+            rx_q = packed[0].new_empty((rows, width))
+            rx_s = packed[1].new_empty(rows)
+            outputs = rx_q.data_ptr(), rx_s.data_ptr()
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
-                       None if stats is None else stats.data_ptr(), *self.wire, *trace_args)
-        rx_q, rx_s = move(packed, index, 0)
+                       None if stats is None else stats.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                       *outputs, *self.wire, *trace_args)
+        if not gather_in_map:
+            rx_q, rx_s = move(packed, index, 0)
         if kernels.fused and not self.small:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.

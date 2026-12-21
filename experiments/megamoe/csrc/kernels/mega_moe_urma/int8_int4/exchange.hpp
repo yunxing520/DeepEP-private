@@ -839,17 +839,21 @@ extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smoot
 
 // For each (expert, source), assign the intersection of its source-major
 // wire interval and its expert-major GMM interval. Only valid rows get a map.
+template <bool gather>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     __gm__ int32_t* summaries, __gm__ int32_t* selfEnds, __gm__ int64_t* groupEnds,
-    __gm__ int32_t* index, __gm__ int32_t* expertId, __gm__ int32_t* stats, int rank, int slots, int local)
+    __gm__ int32_t* index, __gm__ int32_t* expertId, __gm__ int32_t* stats, int rank, int slots, int local,
+    __gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* localQ, __gm__ float* localS,
+    __gm__ uint32_t* dstQ, __gm__ float* dstS, int width)
 {
     const int lane = Simt::GetThreadIdx<0>() % 32;
     const int experts = local * 16;
     const int base = rank * local;
     for (int pair = Simt::GetBlockIdx() * 8 + Simt::GetThreadIdx<0>() / 32;
          pair < local * 16; pair += blocks * 8) {
-        const int e = pair / 16;
-        const int src = pair % 16;
+        // Distribute the sixteen sources of a hot expert across blocks.
+        const int e = gather ? pair % local : pair / 16;
+        const int src = gather ? pair / local : pair % 16;
         int part = 0;
         if (lane < 16) {
             auto* ends = lane == rank ? selfEnds : summaries + lane * experts;
@@ -897,18 +901,53 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             index[row + i] = src * slots + first - sendBase + i;
             expertId[row + i] = e;
         }
+        if constexpr (gather) {
+            // The warp already knows both offsets. Read directly from the
+            // source stripe without waiting for the other map writers.
+            const int from = src == rank ? first : src * slots + first - sendBase;
+            auto* scale = src == rank ? localS : wireS;
+            for (int i = lane; i < count; i += 32) dstS[row + i] = scale[from + i];
+            const int vectors = width / 16;
+            auto* input = reinterpret_cast<__gm__ uint4*>(src == rank ? localQ : wireQ) + from * vectors;
+            auto* output = reinterpret_cast<__gm__ uint4*>(dstQ) + row * vectors;
+            for (int i = 0; i < count; ++i) {
+                uint4 values[8];
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int col = v * 32 + lane;
+                    if (col < vectors) values[v] = input[i * vectors + col];
+                }
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int col = v * 32 + lane;
+                    if (col < vectors) output[i * vectors + col] = values[v];
+                }
+            }
+        }
     }
 }
 
 extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int32_t* ends,
     __gm__ int64_t* groups, __gm__ int32_t* index, __gm__ int32_t* expert, __gm__ int32_t* stats,
+    __gm__ uint32_t* localQ, __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS,
     Wire w LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
     LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
     auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
-    Simt::VF_CALL<BuildMap>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats, w.rank, w.slots, w.local);
+    auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
+    auto* scale = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
+    if (dstQ) {
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(timer.record + 2, static_cast<int64_t>(1));
+#endif
+        Simt::VF_CALL<BuildMap<true>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats,
+            w.rank, w.slots, w.local, q, scale, localQ, localS, dstQ, dstS, w.width);
+    } else {
+        Simt::VF_CALL<BuildMap<false>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats,
+            w.rank, w.slots, w.local, q, scale, localQ, localS, dstQ, dstS, w.width);
+    }
 #endif
 }
 
@@ -1038,10 +1077,12 @@ extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ ui
 
 extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* groups,
                            int32_t* index, int32_t* expert, int32_t* stats,
+                           uint32_t* localQ, float* localS, uint32_t* dstQ, float* dstS,
                            int rank, int slots, int width, int local, int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
     liquid256::Wire w{rank, slots, width, local, capacitySlots};
-    liquid256::LiquidMap<<<liquid256::blocks, nullptr, stream>>>(base, ends, groups, index, expert, stats, w LIQUID_TRACE_ARG);
+    liquid256::LiquidMap<<<liquid256::blocks, nullptr, stream>>>(
+        base, ends, groups, index, expert, stats, localQ, localS, dstQ, dstS, w LIQUID_TRACE_ARG);
 }
 
 extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ,
