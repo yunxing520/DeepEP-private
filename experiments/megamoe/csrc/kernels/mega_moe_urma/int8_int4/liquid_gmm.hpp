@@ -367,10 +367,10 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             LoadActivation(x + row * k, k, m, sequence);
 #else
             const uint32_t startTile = (e * columns + col) * groups;
-            // On case4 retain weights reused across M tiles. For case3,
-            // streaming B leaves more L2 space for the shared activations.
-            const auto policy = experts == 40 && rowTiles > 1 ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                                              : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            // Keep a hot expert's shared weights across M tiles and waves.
+            const uint32_t expertBegin = e ? ends[e - 1] : 0;
+            const auto policy = ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                                             : asc_load_l2_cache_mode::NOTALLOC_KEEP;
             LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
             constexpr uint32_t ahead = banks == 3 ? 2 : 1;
             if constexpr (ahead == 2) {
