@@ -243,13 +243,13 @@ constexpr int readyStride = 128 / sizeof(int32_t);
 constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
 constexpr int gatherCounter = 0;
-constexpr int peerCounter = gatherCounter + 3;
-constexpr int headCounter = peerCounter + 3;
+constexpr int headCounter = gatherCounter + 3;
 constexpr int fixCounter = headCounter + 1;
 constexpr int activationCounter = fixCounter + parts;
 constexpr int downCounter = activationCounter + parts;
 constexpr int sendCounter = downCounter + parts - 1;
-static_assert(sendCounter + parts - 1 <= 28);
+constexpr int completionCount = sendCounter + parts - 1;
+static_assert(completionCount == 18 && readyStride == 32);  // UrmaPlan completion layout
 
 struct Projection {
     __gm__ int8_t* input;

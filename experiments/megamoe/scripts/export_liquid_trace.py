@@ -144,7 +144,8 @@ def decode(path, case, bs, rank):
     if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
-    mix_gather = waves and bool(raw[STAGES.index("Dispatch"), 0, 26])
+    source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
+    mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
     direct = waves and not split_dispatch
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
@@ -237,7 +238,7 @@ def decode(path, case, bs, rank):
                             if not stop <= entered <= ready <= resume:
                                 raise ValueError(f"{path}: invalid middle arrival on peer {peer}")
                             tail = (("Wait middle", entered, ready), *tail)
-                        if mix_gather:
+                        if mix_gather and not source_waits:
                             entered, ready = int(rec[26]), int(rec[28])
                             if not stop <= entered <= ready <= tail[0][1]:
                                 raise ValueError(f"{path}: invalid head arrival on peer {peer}")
@@ -360,6 +361,25 @@ def decode(path, case, bs, rank):
                             events.append(("Return", "Vector", lane, "Exit", scale_end, sent))
                             sent = scale_start
                         events.append(("Return", "Vector", lane, f"Submit cut {cut} · peer {peer}", ready, sent))
+            elif stage == "Gather" and source_waits:
+                # A worker may acquire multiple sources while the DMA queue
+                # handles earlier runs. Show the scalar wait on that worker.
+                vector = 2 * lane + 1
+                for segment, label in enumerate(("head", "0", "1", "2")):
+                    cursor, end = map(int, rec[2 * segment:2 * segment + 2])
+                    offset = 8 + segment * 46
+                    count = int(rec[offset])
+                    if not 0 <= count <= 15 or not 0 < cursor <= end:
+                        raise ValueError(f"{path}: invalid gather segment {label} on AIV {vector}")
+                    for i in range(count):
+                        pos = offset + 1 + 3 * i
+                        peer, entered, ready = map(int, rec[pos:pos + 3])
+                        if not cursor <= entered <= ready <= end or not 0 <= peer < 16 or peer == rank:
+                            raise ValueError(f"{path}: invalid source wait on AIV {vector}")
+                        events.append((stage, "Vector", vector, f"Gather {label}", cursor, entered))
+                        events.append((stage, "Vector", vector, f"Wait source {peer} · {label}", entered, ready))
+                        cursor = ready
+                    events.append((stage, "Vector", vector, f"Gather {label}", cursor, end))
             else:
                 if stage == "Gather" and mix_gather:
                     events.append((stage, "Vector", 2 * lane + 1, "Gather head", start, stop))
@@ -399,9 +419,10 @@ def decode(path, case, bs, rank):
         # identify each projection and all concurrent epilogues.
         start = int(raw[STAGES.index("GMM1"), :28, 173].min())
         if mix_gather:
-            del bounds["Gather"]
-            start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()),
-                        int(raw[STAGES.index("Dispatch"), :15, 26].min()))
+            gather_start = bounds.pop("Gather")[0]
+            if not source_waits:
+                gather_start = int(raw[STAGES.index("Dispatch"), :15, 26].min())
+            start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()), gather_start)
         end = int(return_quant[:56, 0].min())
         for stage in (*GMM, "SwiGLU quant"):
             del bounds[stage]

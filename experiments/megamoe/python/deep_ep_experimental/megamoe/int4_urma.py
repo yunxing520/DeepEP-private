@@ -21,7 +21,7 @@ class UrmaKernels(LiquidKernels):
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
-            (self.lib.liquid_map, 11, 5),
+            (self.lib.liquid_map, 12, 5),
             (self.lib.liquid_move, 9, 6),
         ):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
@@ -172,13 +172,16 @@ class UrmaPlan:
         outputs = (None, None)
         gather_in_mix = kernels.fused and not self.small
         if gather_in_map or gather_in_mix:
+            # Four gathers, four FC1 and activation fences, three early FC2
+            # and send fences. The short MIX initializes a single counter.
+            completion = index.new_empty((18 if gather_in_mix else 1, 32))
             rx_q = packed[0].new_empty((rows, width))
             rx_s = packed[1].new_empty(rows)
         if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
                        None if stats is None else stats.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                       *outputs, *self.wire, *trace_args)
+                       *outputs, completion.data_ptr() if gather_in_mix else None, *self.wire, *trace_args)
         if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
         if gather_in_mix or gather_in_map:
@@ -190,9 +193,6 @@ class UrmaPlan:
             sa = torch.empty_like(rx_s)
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
-            # Four gathers, three peer arrivals, four FC1 and activation fences,
-            # three early FC2 and send fences.
-            completion = index.new_empty((21, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
