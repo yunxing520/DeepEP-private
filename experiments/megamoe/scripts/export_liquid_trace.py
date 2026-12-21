@@ -18,7 +18,7 @@ GMM = ("GMM1", "GMM2")
 CYCLES_PER_US = 1000
 
 
-def decode_wave_gmm(events, stage, track, number, rec):
+def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
     # Words 3..172 hold issue ticks. Each of four waves adds start, ready,
     # end and cumulative count. FC1 can pause inside wave 0 for the gather.
     block = number if track == "Cube" else number // 2
@@ -29,7 +29,10 @@ def decode_wave_gmm(events, stage, track, number, rec):
         start, ready, end, count = map(int, rec[offset:offset + 4])
         if not previous <= start <= ready <= end or not issued <= count <= rec[2]:
             raise ValueError(f"Invalid {stage} wave {wave} on {track} {number}")
-        if track == "Cube" and (stage == "GMM2" or wave in (1, 2)):
+        if track == "Cube" and wave == 0 and stage == "GMM1" and mix_gather:
+            events.append((stage, track, number, "Wait head gather", start, ready))
+            start = ready
+        elif track == "Cube" and (stage == "GMM2" or wave in (1, 2)):
             reason = "SwiGLU" if stage == "GMM2" else "gather"
             events.append((stage, track, number, f"Wait {reason} {wave}", start, ready))
             start = ready
@@ -58,7 +61,7 @@ def decode_wave_gmm(events, stage, track, number, rec):
         raise ValueError(f"Missing {stage} tiles on {track} {number}")
 
 
-def decode_gmm(events, stage, lane, rec, tasks):
+def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False):
     """Split a scalar issue interval at the measured Cube wait, including empty experts."""
     start, stop, count = map(int, rec[:3])
     cube = lane < 28
@@ -71,7 +74,7 @@ def decode_gmm(events, stage, lane, rec, tasks):
     if count != len(range(block, tasks, 28)) or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
     if rec[191] == 4:
-        decode_wave_gmm(events, stage, track, number, rec)
+        decode_wave_gmm(events, stage, track, number, rec, mix_gather)
         return
     waits = []
     if rec[190]:
@@ -131,6 +134,7 @@ def decode(path, case, bs, rank):
     if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
+    mix_gather = waves and bool(raw[STAGES.index("Dispatch"), 0, 26])
     direct = waves and not split_dispatch
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
@@ -160,6 +164,8 @@ def decode(path, case, bs, rank):
             if not present:
                 continue
         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
+        if stage == "Gather" and mix_gather:
+            lanes = 28
         if early_return and stage == "Return quant":
             lanes = 84
         mask = np.arange(len(records)) < lanes
@@ -200,7 +206,9 @@ def decode(path, case, bs, rank):
                         if rec[20]:
                             ticks.insert(7, int(rec[20]))
                             names = (*names[:6], "Submit middle + signal", "Submit tail", *names[7:])
-                            if rec[25]:
+                            if mix_gather:
+                                names = (*names[:-2], "Wait prefix", "Exit")
+                            elif rec[25]:
                                 ticks.insert(7, int(rec[24]))
                                 ticks.pop(-2)
                                 names = (*names[:6], "Wait head", *names[6:-2], "Exit")
@@ -219,6 +227,11 @@ def decode(path, case, bs, rank):
                             if not stop <= entered <= ready <= resume:
                                 raise ValueError(f"{path}: invalid middle arrival on peer {peer}")
                             tail = (("Wait middle", entered, ready), *tail)
+                        if mix_gather:
+                            entered, ready = int(rec[26]), int(rec[28])
+                            if not stop <= entered <= ready <= tail[0][1]:
+                                raise ValueError(f"{path}: invalid head arrival on peer {peer}")
+                            tail = (("Wait head", entered, ready), *tail)
                     else:
                         if not stop <= resume <= quiet <= done:
                             raise ValueError(f"{path}: invalid tail completion on peer {peer}")
@@ -251,7 +264,7 @@ def decode(path, case, bs, rank):
                     if label not in ("First cut", "Remaining cuts"):
                         events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
             elif stage in GMM:
-                decode_gmm(events, stage, lane, rec, tasks[stage])
+                decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather)
             elif waves and (stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
                 returning = stage == "Return quant"
                 vector = 2 * (lane - 56 if returning else lane) + 1
@@ -336,7 +349,10 @@ def decode(path, case, bs, rank):
                             sent = scale_start
                         events.append(("Return", "Vector", lane, f"Submit cut {cut} · peer {peer}", ready, sent))
             else:
-                events.append((stage, "Vector", lane, "Scope", start, stop))
+                if stage == "Gather" and mix_gather:
+                    events.append((stage, "Vector", 2 * lane + 1, "Gather head", start, stop))
+                else:
+                    events.append((stage, "Vector", lane, "Scope", start, stop))
                 if stage == "Gather" and waves and lane < 28:
                     for cut in range(3):
                         begin, end = map(int, rec[2 + 2 * cut:4 + 2 * cut])
@@ -363,6 +379,10 @@ def decode(path, case, bs, rank):
         # Show the interleaved MIX as one window. Individual engine lanes
         # identify each projection and all concurrent epilogues.
         start = int(raw[STAGES.index("GMM1"), :28, 173].min())
+        if mix_gather:
+            del bounds["Gather"]
+            start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()),
+                        int(raw[STAGES.index("Dispatch"), :15, 26].min()))
         end = int(return_quant[:56, 0].min())
         for stage in (*GMM, "SwiGLU quant"):
             del bounds[stage]
@@ -399,7 +419,7 @@ def decode(path, case, bs, rank):
         drain = max(end, int(raw[STAGES.index("Return"), :15, 3].max()))
         bounds["Return quant"] = (begin, drain)
         bounds["Return"] = (drain, max(drain, bounds["Return"][1]))
-    if raw[STAGES.index("Route"), 0, 3] in (8, 64, 80):
+    if raw[STAGES.index("Route"), 0, 3] in (8, 32, 64, 80):
         # Each AIV starts packing as soon as its own stripe is ready. Keep
         # individual intervals in the lanes and count the overlap only once.
         route = raw[STAGES.index("Route"), :56]

@@ -93,7 +93,7 @@ class UrmaPlan:
         ids = buf.topk_idx[:self.bs].flatten()
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
-        route_pack = fuse_smooth and ids.element_size() == 4 and (self.bs <= 56 or self.bs >= 256)
+        route_pack = fuse_smooth and ids.element_size() == 4
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
@@ -170,16 +170,18 @@ class UrmaPlan:
         # benefit from the row-parallel gather even on the standalone path.
         gather_in_map = kernels.fused and self.bs <= 8
         outputs = (None, None)
-        if gather_in_map:
+        gather_in_mix = kernels.fused and not self.small
+        if gather_in_map or gather_in_mix:
             rx_q = packed[0].new_empty((rows, width))
             rx_s = packed[1].new_empty(rows)
+        if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
                        None if stats is None else stats.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
                        *outputs, *self.wire, *trace_args)
-        if not gather_in_map:
+        if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
-        if kernels.fused and not self.small:
+        if gather_in_mix:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.
             tx = torch.empty_like(rx_q), torch.empty_like(rx_s)
@@ -188,9 +190,9 @@ class UrmaPlan:
             sa = torch.empty_like(rx_s)
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
-            # Three gathers, two peer arrivals, four FC1 and activation fences,
+            # Four gathers, three peer arrivals, four FC1 and activation fences,
             # three early FC2 and send fences.
-            completion = index.new_empty((19, 32))
+            completion = index.new_empty((21, 32))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),

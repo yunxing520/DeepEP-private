@@ -305,9 +305,75 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
     inputs.EnQue(data);
 }
 
-// Split the expert-major rows into contiguous stripes. Keep the channel
-// multipliers live across a run while prefetching individual INT32 rows.
 #ifdef __DAV_C310_VEC__
+// Each bank keeps its own channel vector. Input DMA can reuse the dot
+// storage once the vector pipe finishes, even if the output DMA is busy.
+__aicore__ inline void ReturnRowsPipelined(
+    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+    __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
+    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum())
+{
+    const int first = begin + (end - begin) * worker / workers;
+    const int limit = begin + (end - begin) * (worker + 1) / workers;
+    if (first == limit) return;
+    constexpr int banks = 4;
+    constexpr int vectorBytes = 4096 * sizeof(int32_t);
+    constexpr int bankBytes = 2 * vectorBytes + 4096 + 32;
+    static_assert(banks * bankBytes + vectorBytes <= 248 * 1024);
+    auto* scratch = reinterpret_cast<__ubuf__ float*>(banks * bankBytes);
+    GlobalTensor<int32_t> gDot;
+    GlobalTensor<float> gChannels, gScales;
+    GlobalTensor<int8_t> gCodes;
+    gDot.SetGlobalBuffer(dot);
+    gChannels.SetGlobalBuffer(channels);
+    gCodes.SetGlobalBuffer(codes);
+    gScales.SetGlobalBuffer(scales);
+    int cached[banks] = {-1, -1, -1, -1};
+    const int active = limit - first < banks ? limit - first : banks;
+    for (int bank = 0; bank < active; ++bank) {
+        SetFlag<HardEvent::MTE3_V>(bank);
+        SetFlag<HardEvent::V_MTE2>(bank);
+    }
+    // Prime the ring, then consume each row before refilling the same bank.
+    for (int row = first; row < limit + banks; ++row) {
+        const int bank = (row - first) % banks;
+        LocalTensor<int32_t> dots(TPosition::VECCALC, bank * bankBytes, width);
+        LocalTensor<float> factors(TPosition::VECCALC, bank * bankBytes + vectorBytes, width);
+        if (row >= first + banks) {
+            const int source = row - banks;
+            const int target = destinations[source];
+            LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
+            auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
+            WaitFlag<HardEvent::MTE2_V>(bank);
+            WaitFlag<HardEvent::MTE3_V>(bank);
+            ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
+                reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
+            SetFlag<HardEvent::V_MTE2>(bank);
+            SetFlag<HardEvent::V_MTE3>(bank);
+            WaitFlag<HardEvent::V_MTE3>(bank);
+            DataCopy(gCodes[target * width], out, width);
+            DataCopyPad(gScales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+            SetFlag<HardEvent::MTE3_V>(bank);
+        }
+        if (row < limit) {
+            const int expert = expertIds[row];
+            WaitFlag<HardEvent::V_MTE2>(bank);
+            DataCopy(dots, gDot[row * width], width);
+            if (cached[bank] != expert) {
+                DataCopy(factors, gChannels[expert * width], width);
+                cached[bank] = expert;
+            }
+            SetFlag<HardEvent::MTE2_V>(bank);
+        }
+    }
+    for (int bank = 0; bank < active; ++bank) {
+        WaitFlag<HardEvent::V_MTE2>(bank);
+        WaitFlag<HardEvent::MTE3_V>(bank);
+    }
+}
+
+// Split expert-major rows into contiguous stripes to reuse channel multipliers.
 template <int stage>
 __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,

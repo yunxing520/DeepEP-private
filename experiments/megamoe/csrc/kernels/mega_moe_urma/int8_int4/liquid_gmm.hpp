@@ -30,8 +30,8 @@ constexpr int parts = 4;
 constexpr int headDivisor = 8;
 // Switch to one expert above twice the balanced stripe size over 16 peers.
 constexpr int headLoadDivisor = 16 * headDivisor / 2;
-// Include the next expert in case the first quarter rounds down by a few rows.
-__aicore__ inline int MiddleExperts(int experts) { return experts / 4 + 1; }
+// Deliver eight case3 experts for the first 80 column tiles on balanced routes.
+__aicore__ inline int MiddleExperts(int experts) { return experts == 24 ? 8 : experts / 4 + 1; }
 
 struct Boundary {
     int expert;
@@ -44,6 +44,13 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 {
     const int rows = ends[experts - 1];
     if (wave == parts - 1) return {experts, rows};
+    // When the first eight experts carry 1/3 to 3/8 of the rows, use
+    // 8/6/5/5 experts. The second gather then overlaps a longer FC1 wave.
+    if (experts == 24 && rows >= 3072 && ends[7] * 3 >= rows && ends[7] * 8 <= rows * 3) {
+        constexpr int boundaries[] = {8, 14, 19};
+        const int count = boundaries[wave];
+        return {count, static_cast<int>(ends[count - 1])};
+    }
     const int target = ((wave + 1) * rows + parts - 1) / parts;
     int e = 0;
     while (e + 1 < experts && ends[e] < target) ++e;
@@ -237,7 +244,8 @@ constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
 constexpr int gatherCounter = 0;
 constexpr int peerCounter = gatherCounter + 3;
-constexpr int fixCounter = peerCounter + 2;
+constexpr int headCounter = peerCounter + 3;
+constexpr int fixCounter = headCounter + 1;
 constexpr int activationCounter = fixCounter + parts;
 constexpr int downCounter = activationCounter + parts;
 constexpr int sendCounter = downCounter + parts - 1;
@@ -342,6 +350,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #ifdef __DAV_C310_CUBE__
     if constexpr (pass == Pass::Down) WaitWorkers(completion, activationCounter + wave);
     if constexpr (pass == Pass::Up) {
+        if (wave == 0) WaitWorkers(completion, headCounter);
         if (wave == 1 || wave == 2) WaitWorkers(completion, gatherCounter + wave);
     }
     const int head = pass == Pass::Up && !wave ? HeadRows(ends, experts) : 0;
