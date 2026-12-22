@@ -2,6 +2,29 @@
 
 后续 DC/Mega 性能验收按[仓库验收规则](../AGENTS.md#dcmega-性能验收)执行。下方 2026-12-17 的 26 点数据采用热缓存、均衡路由和后半段采样，仅供历史诊断。正式对比需按新范式重测基线与候选版本。
 
+## 2026-12-22 · EP16 小算子 Golden 和非均衡回放
+
+在 `ebbeba0` 上更新验收脚本。`MEGA_G64_GOLDEN` 指向 `w4a8_g64_op_golden.py`，默认在工作区 `improve/` 查找。此次 SHA-256 为 `27a857aa68e08a7116c6b63d48447a61b8703a6a714067dbbc59e178b07acbde`。脚本存在时默认 `--golden both`，按现有逐专家结果验收，并在 Markdown 和 CSV 单列新参考的差异数及最大绝对差。`--golden g64` 要求逐元素匹配按卡预归并的参考，`--golden legacy` 使用旧参考。两个参考都在计时之外执行。
+
+两层均按 K64 解码，原始权重为八个重复通道。G64 使用输入峰值的倒数做乘法，整数累加先乘通道尺度再乘行尺度。两层之间沿用 BF16 SwiGLU。回传在专家卡按专家编号做 FP32 加权求和，本卡和远端都经 INT8 量化与 FP32 反量化，按卡号升序累加，最终转 BF16。case4 取 640 个专家。
+
+下表复用 `dec22-sw20` 的普通库 `7717c4de4427` 在 950PR × 16 的同轮测量。DC/Mega 采样、K64 形状、权重种子和路由见下一节，P90 峰均比为 1.475，P99 为 1.7。时间按 20 次全卡最大前向跨度取 P50，单位 µs。该版按旧参考验收。字节节省是沿用原始路由哈希，按当前每行 H+4 字节与两端均按卡去重且每包 H+64 字节计算的 CPU 估计。设备端去重后的耗时和新 Golden 精度待测。
+
+| 用例 | 均衡 | P90 | P99 | P90 双向字节节省 | P99 双向字节节省 |
+|---|---:|---:|---:|---:|---:|
+| case3 BS=384 | 278.19 | 369.51 | 427.50 | 16.17% | 15.53% |
+| case3 BS=448 | 301.71 | 409.18 | 486.20 | 16.33% | 15.96% |
+| case4 BS=384 | 440.17 | 569.36 | 615.20 | 16.95% | 16.59% |
+| case4 BS=448 | 457.99 | 590.14 | 675.70 | 17.11% | 16.83% |
+
+`ref-balanced` 对每个 token 选择 8 张卡，去重节省零行。case3 BS=448 P99 远端 53,803 行可合为 44,522 包，最忙卡 5,726 行可合为 4,311 包。新旧 CPU 参考有 58.83% 的 BF16 元素不同，最大绝对差 0.03125。CPU 回放覆盖两模型 34 种配置，逐来源实现的 Fold 与小算子相等，仓库 CPU 测试 179 项通过。测试工程使用 `moe-comm-bench` 的 `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`，在 `experiments/megamoe` 下复现。
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3.11 tests/w4a8/weighted_return_check.py --summary ../../../improve/DeepEP-gpt6.3/performance/dec22-sw20/summary.csv
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3.11 tests/w4a8/weighted_return_check.py --bs 1 4 32 --load balanced p90 p99
+bash scripts/run_mega_ep16.sh --prepare-only --bs 384 448 --skew p99 --golden both
+```
+
 ## 2026-12-22 · 大批量 Dispatch 按来源接收，建表时初始化 MIX
 
 私仓基线 `4380208`，普通库 `b0deac34854a`，候选普通库 `c68d1413442d`。case3 均衡 BS=448 两轮 P50 分别缩短 4.28 和 6.01 µs，BS=384 缩短 4.81 µs。大批量对照的两个模型、均衡和非均衡均降时。BS=1 case3 P90 的 P50 增加 0.17 µs，P95 增加 2.13 µs。该路径使用短 MIX。

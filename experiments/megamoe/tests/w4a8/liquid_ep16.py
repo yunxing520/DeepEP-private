@@ -1,7 +1,6 @@
 """Run with torchrun --standalone --nproc-per-node=16 tests/w4a8/liquid_ep16.py."""
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -19,48 +18,21 @@ from deep_ep_experimental.megamoe import (
 )
 from deep_ep_experimental.megamoe.int4_runtime import Exchange, Routes, SHAPES
 
-
-def digest(tensor):
-    return hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+from ep16_reference import cpu_projection, digest, g64_projection, quant, reference
 
 
-def projection(n, k, local, rank, seed, *, group_k=64):
-    # Repeat eight distinct rows to keep the independent CPU integer products small.
-    rng = torch.Generator().manual_seed(seed)
-    packed = torch.randint(0, 256, (8, k // 2), generator=rng, dtype=torch.uint8)
-    step = torch.randint(2, 14, (8, k // group_k), generator=rng, dtype=torch.uint8)
-    offset = (128 - 7 * step).byte()
-    codes = torch.stack([packed % 16, packed // 16], dim=-1).int().view(8, -1, group_k)
-    restored = codes * step.int().unsqueeze(2) + offset.int().unsqueeze(2) - 128
-    scales = torch.randint(64, 129, (16 * local, 8), generator=rng).float() / 262144
+def projection(n, k, local, rank, seed, *, group_k=64, golden=None):
+    (packed, step, offset), cpu_weights = cpu_projection(k, local, seed, group_k=group_k)
+    _, scales = cpu_weights
+    if golden is not None:
+        decoded, _ = g64_projection(golden, (packed, step, offset), scales)
+        if not torch.equal(decoded, cpu_weights[0]):
+            raise ValueError("W4A8-G64 weight decode disagrees with benchmark weights")
     raw = []
     for value in (packed, step, offset):
         raw.append(value.npu().repeat(local, n // 8, 1))
     channel = scales.chunk(16)[rank].npu().repeat(1, n // 8)
-    return (raw[0], channel, raw[1], raw[2]), (restored.flatten(1), scales)
-
-
-def quant(v):
-    scale = v.abs().amax(1, keepdim=True).clamp_min(1e-12) / 127.0
-    return torch.round(v / scale).clamp(-127, 127).int(), scale
-
-
-def reference(x, ids, probs, m1, m2, w1, w2):
-    first, scale1 = w1
-    second, scale2 = w2
-    q, sx = quant(x.float() * m1)
-    dot = (q @ first.T).float() * sx
-    expert = ids.flatten().clamp_min(0)
-    gate = (dot.repeat_interleave(8, dim=0) * scale1[expert]).bfloat16().float()
-    act = (gate * torch.sigmoid(gate) * gate).bfloat16().float()
-    qa, sa = quant(act.repeat(1, m2.numel() // 8) * m2)
-    y2 = ((qa @ second.T).float() * sa * scale2[expert]).bfloat16()
-    qr, sr = quant(y2.float())
-    received = (qr.float() * sr).bfloat16().float().view(x.size(0), 8, 8)
-    total = torch.zeros(x.size(0), 8)
-    for slot in range(8):
-        total += received[:, slot] * probs[:, slot, None]
-    return total.bfloat16().repeat(1, x.size(1) // 8)
+    return (raw[0], channel, raw[1], raw[2]), cpu_weights
 
 
 def check_tags(ids, rank, local, group):

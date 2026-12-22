@@ -20,69 +20,17 @@ from moe_comm_bench.cache.icache import ICacheFlusher
 from moe_comm_bench.cache.l2 import L2CacheFlusher, L2InputPrefetcher
 from moe_comm_bench.clock_align import ClockAlign
 from moe_comm_bench.paths import DEFAULT_CACHE_FLUSH_LIB
-from moe_comm_bench.routing import RouteConfig, allocate_weighted_routes, make_ref_balanced_expert_ids
 from moe_comm_bench.runner import build_runner, profile_runner
 
 import deep_ep_experimental.megamoe as current
-from liquid_ep16 import SHAPES, digest, projection, reference
+from ep16_reference import G64_PATH, TARGETS, TOPK, WORLD, g64_reference, load_g64, reference, routes
+from liquid_ep16 import SHAPES, projection
 
-WORLD = 16
-TOPK = 8
 CALLS = 23
 DISCARD = 3
 QUICK_BATCHES = (1, 448)
 FULL_BATCHES = (*range(1, 17), *range(32, 513, 32))
-TARGETS = {'p90': (1.475, 0.318, 0.794), 'p99': (1.7, 0.514, 0.875)}
-
-
-def spread(rows, slots):
-    count, extra = divmod(rows, slots)
-    return [count + (i < extra) for i in range(slots)]
-
-
-def quotas_for_load(bs, local, load):
-    peak_ratio, hot_share, top_share = TARGETS[load]
-    total = WORLD * bs * TOPK
-    peak = round(peak_ratio * bs * TOPK)
-    hottest = round(hot_share * peak)
-    quotas = [hottest, *spread(peak - hottest, local - 1)]
-    other_ranks = spread(total - peak, WORLD - 1)
-    top = round(0.2 * WORLD * local)
-    target = round(top_share * total)
-    if bs == 1:
-        # Each additional pair moves one row into the top fifth. With 640
-        # experts the top 128 slots already cover all 128 rows.
-        pairs = max(0, target - top - (hottest - 1))
-        for rows, count in zip(other_ranks, spread(pairs, WORLD - 1), strict=True):
-            quotas.extend([2] * count + spread(rows - 2 * count, local - count))
-    else:
-        slots = spread(top - 1, WORLD - 1)
-        for rows, count, hot in zip(other_ranks, slots, spread(target - hottest, WORLD - 1), strict=True):
-            quotas.extend(spread(hot, count) + spread(rows - hot, local - count))
-    return quotas
-
-
-def routes(bs, local, load):
-    experts = WORLD * local
-    if load == 'balanced':
-        ids = make_ref_balanced_expert_ids(bs, WORLD, experts, TOPK, seed=20261014)
-    else:
-        quotas = quotas_for_load(bs, local, load)
-        config = RouteConfig(world_size=WORLD, num_logical_experts=experts, slots_per_rank=local,
-                             topk=TOPK, placement=torch.arange(experts).view(WORLD, local).tolist(),
-                             expert_weights=quotas, source_token_counts=[bs] * WORLD, seed=20261207 + bs)
-        ids = allocate_weighted_routes(config)
-        assert torch.bincount(ids.flatten(), minlength=experts).tolist() == quotas
-    assert ids.shape == (WORLD, bs, TOPK) and (ids.sort().values.diff() > 0).all()
-    counts = torch.bincount(ids.flatten(), minlength=experts).view(WORLD, local)
-    rows = counts.sum(1)
-    if load == 'balanced':
-        assert rows.tolist() == [bs * TOPK] * WORLD
-    profile = dict(rows=rows.tolist(), peak_mean=rows.max().item() / (bs * TOPK),
-                   hot_share=(counts.amax(1).double() / rows).max().item(),
-                   top_fifth_share=counts.flatten().topk(round(experts * 0.2)).values.sum().item() / ids.numel(),
-                   route_sha256=digest(ids))
-    return ids, profile
+GOLDEN_MODE = 'both' if G64_PATH.is_file() else 'legacy'
 
 
 def forward_spans(folder, count):
@@ -142,7 +90,9 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
     for load in loads:
         ids, profile = routes(bs, local, load)
         buf.topk_idx[:bs].copy_(ids[rank])
-        golden = reference(x, ids[rank], probs, *smooth, *cpu_weights)
+        inputs = (x, ids[rank], probs, *smooth, *cpu_weights)
+        expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
+        g64 = g64_reference(load_g64(), *inputs) if GOLDEN_MODE != 'legacy' else None
         if load == 'balanced':
             # Follow DC/Mega's prefetch-before-NOP order, using the benchmark's graph and clock kernels.
             replay, state = build_runner(forward, icache, refresh_l2, True, device_x.device,
@@ -157,7 +107,13 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         profile_runner(replay, '', rank, enabled=False, clock_align=align, graph_aligned=True)
         windows = align.history[before:]
         assert len(windows) == count
-        mismatches = int((y.cpu() != golden).sum())
+        actual = y.cpu()
+        mismatches = int((actual != (g64 if expected is None else expected)).sum())
+        check = {}
+        if g64 is not None:
+            check = dict(g64_mismatches=int((actual != g64).sum()),
+                         g64_max_abs=float((actual.float() - g64.float()).abs().max()),
+                         golden_sha256=load_g64().sha256)
         if trace_output:
             errors = [None] * WORLD
             dist.all_gather_object(errors, mismatches)
@@ -168,7 +124,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             timer.cpu().numpy().tofile(directory / f'rank{rank:02d}.bin')
             continue
         records.append(dict(case=case, bs=bs, load=load, group_k=weights.w1.spec.group_k, route=profile,
-                            mismatches=mismatches,
+                            mismatches=mismatches, golden_mode=GOLDEN_MODE, **check,
                             clock=windows, prefetch=prefetch.metadata(), backend=buf.last_launched_backend))
         if rank == 0:
             print('REPLAY', case, bs, load, flush=True)
@@ -177,15 +133,18 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
 
 def collect_results(folder, records, output, library_hash, l2, icache):
     spans = forward_spans(folder, len(records))
-    local = [(r['mismatches'], t, r['route']['route_sha256']) for r, t in zip(records, spans, strict=True)]
+    local = [(r['mismatches'], t, r['route']['route_sha256'], r.get('g64_mismatches'),
+              r.get('g64_max_abs'), r.get('golden_sha256')) for r, t in zip(records, spans, strict=True)]
     reports = [None] * WORLD
     dist.all_gather_object(reports, local)
     for record, peers in zip(records, zip(*reports, strict=True), strict=True):
         key = record['case'], record['bs'], record['load']
         errors = [r[0] for r in peers]
-        if any(errors) or any(r[2] != record['route']['route_sha256'] for r in peers):
+        if any(errors) or len({(r[2], r[5]) for r in peers}) != 1:
             raise RuntimeError(f'Output or routing mismatch at {key}, per-rank errors {errors}')
         if dist.get_rank() == 0:
+            if 'g64_mismatches' in record:
+                record.update(g64_mismatches=[r[3] for r in peers], g64_max_abs=max(r[4] for r in peers))
             per_rank = [r[1] for r in peers]
             samples = [max(call) for call in zip(*per_rank, strict=True)][DISCARD:]
             percentiles = statistics.quantiles(samples, n=100, method='inclusive')
@@ -200,8 +159,9 @@ def collect_results(folder, records, output, library_hash, l2, icache):
 def run_case(api, case, align, l2, icache, output, batches, loads, trace):
     rank = dist.get_rank()
     h, i, local = SHAPES[case]
-    w1, ref1 = projection(2 * i, h, local, rank, 100)
-    w2, ref2 = projection(h, i, local, rank, 200)
+    golden = load_g64() if GOLDEN_MODE != 'legacy' else None
+    w1, ref1 = projection(2 * i, h, local, rank, 100, golden=golden)
+    w2, ref2 = projection(h, i, local, rank, 200, golden=golden)
     m1 = 0.5 + torch.arange(h).remainder(13).float() / 16
     m2 = 0.5 + torch.arange(i).remainder(17).float() / 16
     weights = api.prepare_int8_int4_weights(
@@ -294,12 +254,14 @@ def publish(output, builds, trace, batches, loads):
         f"范式 SHA-256 `{os.getenv('MEGA_PROTOCOL_SHA')}`，moe-comm-bench `{os.getenv('MEGA_BENCH_REV')}`。", '',
         f'PyTorch `{torch.__version__}`，torch_npu `{torch_npu.__version__}`。', '',
     ]
-    detail = ['## 逐场景明细', '', '| 版本 | 用例 | BS | 路由 | P50 | P90 | P95 | P99 | 末轮错误数 |',
-              '|---|---|---:|---|---:|---:|---:|---:|---:|']
+    detail = ['## 逐场景明细', '', '| 版本 | 用例 | BS | 路由 | P50 | P90 | P95 | P99 | 校验错误数 | G64 差异元素 | G64 最大绝对差 |',
+              '|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|']
     routes_seen = {}
     files = []
     summary = [['version', 'case', 'bs', 'load', 'p50_us', 'p90_us', 'p95_us', 'p99_us',
-                'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k']]
+                'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k',
+                'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256']]
+    contracts = set()
     for name in builds:
         path = output / name / 'results.jsonl'
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -314,12 +276,27 @@ def publish(output, builds, trace, batches, loads):
             if routes_seen.setdefault(key, row['route']) != row['route']:
                 raise ValueError(f'Inconsistent routes for {key}')
             values = ' | '.join(f'{row[k]:.3f}' for k in ('p50', 'p90', 'p95', 'p99'))
-            detail.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {values} | {sum(row["mismatches"])} |')
+            mode = row.get('golden_mode', 'legacy')
+            contracts.add((mode, row.get('golden_sha256')))
+            g64_errors = row.get('g64_mismatches')
+            if mode != 'legacy' and (not isinstance(g64_errors, list) or len(g64_errors) != WORLD):
+                raise ValueError(f'Missing per-rank G64 comparisons for {key}')
+            differences = sum(g64_errors) if g64_errors is not None else ''
+            maximum = row.get('g64_max_abs', '')
+            detail.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {values} | {sum(row["mismatches"])} | {differences} | {maximum} |')
             route = row['route']
             summary.append([name, *key, *(f'{row[k]:.6f}' for k in ('p50', 'p90', 'p95', 'p99')),
                             route['peak_mean'], route['hot_share'], route['top_fifth_share'],
-                            sum(row['mismatches']), route['route_sha256'], row['binary_sha256'], row['group_k']])
+                            sum(row['mismatches']), route['route_sha256'], row['binary_sha256'], row['group_k'],
+                            mode, differences, maximum, row.get('golden_sha256', '')])
         files.append(path)
+    if len(contracts) != 1:
+        raise ValueError('Mixed Golden contracts in the same report')
+    (mode, golden_hash), = contracts
+    if mode != 'legacy':
+        rule = '按 G64 逐元素验收' if mode == 'g64' else '按原逐专家路径验收，另列 G64 差异，差异为零才符合 G64'
+        lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、INT8 量化和升序 FP32 归并。'
+                      f'小算子脚本 SHA-256 `{golden_hash}`。'])
     table = output / 'summary.csv'
     with table.open('w', newline='') as stream:
         csv.writer(stream).writerows(summary)
@@ -340,6 +317,7 @@ def publish(output, builds, trace, batches, loads):
 
 
 def main():
+    global GOLDEN_MODE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--baseline', type=Path, help='Optional compatible DeepEP checkout in the same EP16 job')
@@ -349,7 +327,12 @@ def main():
     selection.add_argument('--bs', type=int, nargs='+', help='Profile selected batch sizes without per-core tracing')
     parser.add_argument('--skew', choices=TARGETS, help='Skewed load for quick or selected batches (default p90)')
     parser.add_argument('--prepare-only', action='store_true', help='Check routes and compile libraries offline')
+    parser.add_argument('--golden', choices=('legacy', 'both', 'g64'), default=GOLDEN_MODE,
+                        help='both verifies legacy and reports G64 differences. g64 requires exact G64 output')
     args = parser.parse_args()
+    GOLDEN_MODE = args.golden
+    if GOLDEN_MODE != 'legacy':
+        load_g64()
     if args.full and args.skew:
         parser.error('--full uses balanced/P99 loads')
     if args.bs and (len(set(args.bs)) != len(args.bs) or not all(1 <= bs <= 512 for bs in args.bs)):
@@ -403,7 +386,7 @@ def main():
                 run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
         dist.barrier()
         if rank == 0:
-            print('EP16 PASS', flush=True)
+            print('EP16 PASS', 'G64' if GOLDEN_MODE == 'g64' else 'legacy', flush=True)
     finally:
         dist.destroy_process_group()
     if rank == 0:
