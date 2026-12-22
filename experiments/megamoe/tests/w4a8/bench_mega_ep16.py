@@ -32,6 +32,7 @@ QUICK_BATCHES = (1, 448)
 TRACE_BS = 448
 FULL_BATCHES = (*range(1, 17), *range(32, 513, 32))
 GOLDEN_MODE = 'both' if G64_PATH.is_file() else 'legacy'
+INPUT_MODE = 'int8'
 
 
 def forward_spans(folder, count):
@@ -74,7 +75,16 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
     device_x = x.npu()
     y = torch.empty_like(device_x)
     buf.topk_weights[:bs].copy_(probs)
-    prefetch = L2InputPrefetcher([('x', device_x)])
+    if INPUT_MODE == 'int8':
+        # Prepare the caller-owned input once, outside warm-up, capture and replay.
+        codes, scales = buf._runtime.kernels.quantize(device_x, weights.w1.smooth)
+        buf.x[:bs].copy_(codes)
+        buf.x_sf[:bs].copy_(scales)
+        prefetch = L2InputPrefetcher([('x', buf.x[:bs]), ('x_sf', buf.x_sf[:bs])])
+        activation = None
+    else:
+        prefetch = L2InputPrefetcher([('x', device_x)])
+        activation = device_x
 
     def refresh_l2():
         l2()
@@ -84,7 +94,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
     count = DISCARD + 1 if trace_output else CALLS
 
     def forward():
-        api.int8_int4_mega_moe(y, weights, buf, x=device_x, timer=timer)
+        api.int8_int4_mega_moe(y, weights, buf, x=activation, timer=timer)
         return y
 
     records = []
@@ -124,7 +134,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             directory.mkdir(parents=True, exist_ok=True)
             timer.cpu().numpy().tofile(directory / f'rank{rank:02d}.bin')
             continue
-        records.append(dict(case=case, bs=bs, load=load, group_k=weights.w1.spec.group_k, route=profile,
+        records.append(dict(case=case, bs=bs, load=load, input_mode=INPUT_MODE, group_k=weights.w1.spec.group_k, route=profile,
                             mismatches=mismatches, golden_mode=GOLDEN_MODE, **check,
                             clock=windows, prefetch=prefetch.metadata(), backend=buf.last_launched_backend))
         if rank == 0:
@@ -241,7 +251,9 @@ def publish(output, builds, trace, batches, loads):
         '每个形状预热 5 次前向，固定输入地址，均衡和非均衡路由复用同一张 ACLGraph。'
         '每次 replay 前重新校准 A5 时钟，每张图执行 23 次调用，逐次刷新 128 MiB L2、回载激活、执行 64 KiB NOP 并对齐。'
         '舍弃前 3 次，对其余 20 次的 16 卡最大 Route 至 Combine 跨度计算分位数。单位为 µs。', '',
-        'case3 的 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。输入为 BF16，采用合成 Liquid W4A8 权重，FC1 和 FC2 均为 GroupSize=64，TopK 为 8。'
+        ('输入为 INT8 和逐 token FP32 scale，BF16 平滑量化在图外完成。' if INPUT_MODE == 'int8'
+         else '输入为 BF16，计时含平滑量化。'),
+        'case3 的 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。采用合成 Liquid W4A8 权重，FC1 和 FC2 均为 GroupSize=64，TopK 为 8。'
         '输入种子 20261207 + rank + BS，两层权重种子 100 和 200。逐卡比对末次输出与 CPU 参考值。'
         'StaticKernel 开启，SuperKernel 关闭。'
         f'均衡路由使用参考工程的 ref-balanced，种子 20261014。非均衡路由为合成 {skew.upper()}，种子 20261207 + BS。'
@@ -257,7 +269,7 @@ def publish(output, builds, trace, batches, loads):
     files = []
     summary = [['version', 'case', 'bs', 'load', 'p50_us', 'p90_us', 'p95_us', 'p99_us',
                 'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k',
-                'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256']]
+                'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256', 'input_mode']]
     contracts = set()
     for name in builds:
         path = output / name / 'results.jsonl'
@@ -285,7 +297,7 @@ def publish(output, builds, trace, batches, loads):
             summary.append([name, *key, *(f'{row[k]:.6f}' for k in ('p50', 'p90', 'p95', 'p99')),
                             route['peak_mean'], route['hot_share'], route['top_fifth_share'],
                             sum(row['mismatches']), route['route_sha256'], row['binary_sha256'], row['group_k'],
-                            mode, differences, maximum, row.get('golden_sha256', '')])
+                            mode, differences, maximum, row.get('golden_sha256', ''), row['input_mode']])
         files.append(path)
     if len(contracts) != 1:
         raise ValueError('Mixed Golden contracts in the same report')
@@ -314,10 +326,12 @@ def publish(output, builds, trace, batches, loads):
 
 
 def main():
-    global GOLDEN_MODE
+    global GOLDEN_MODE, INPUT_MODE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--baseline', type=Path, help='Optional compatible DeepEP checkout in the same EP16 job')
+    parser.add_argument('--input-mode', choices=('int8', 'bf16'), default='int8',
+                        help='Use prequantized INT8 + FP32 row scales or include BF16 quantization')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--trace-only', action='store_true', help='Only trace case3 BS=448 balanced')
@@ -328,6 +342,7 @@ def main():
     parser.add_argument('--golden', choices=('legacy', 'both', 'g64'), default=GOLDEN_MODE,
                         help='both verifies legacy and reports G64 differences. g64 requires exact G64 output')
     args = parser.parse_args()
+    INPUT_MODE = args.input_mode
     GOLDEN_MODE = args.golden
     if GOLDEN_MODE != 'legacy':
         load_g64()

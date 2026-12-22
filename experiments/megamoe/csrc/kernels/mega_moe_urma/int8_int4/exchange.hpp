@@ -666,8 +666,9 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
 
 // Each AIV computes the inverse for a whole number of tokens and retains
 // the destinations in its own UB. The packer only reads this local stripe.
-extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
-    __gm__ int32_t* ends, __gm__ bfloat16_t* x, __gm__ float* smooth, __gm__ int8_t* packed,
+template <typename Input>
+__global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
+    __gm__ int32_t* ends, __gm__ Input* x, __gm__ float* smooth, __gm__ int8_t* packed,
     __gm__ float* packedScale, int experts, int slots, int width LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -693,7 +694,7 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
     LocalTensor<uint32_t> data(TPosition::VECCALC, routeIdsOffset, maxSlots);
     LocalTensor<float> factors(TPosition::VECCALC, smoothOffset, width);
     GlobalTensor<uint32_t> source;
-    GlobalTensor<bfloat16_t> input;
+    GlobalTensor<Input> input;
     GlobalTensor<float> multipliers, scales;
     GlobalTensor<int8_t> codes;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ids));
@@ -703,6 +704,20 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
     scales.SetGlobalBuffer(packedScale);
     const int stop = first + stripe < slots ? first + stripe : slots;
     const int tokens = first < stop ? (stop - first) / 8 : 0;
+    constexpr bool prequantized = sizeof(Input) == 1;
+    constexpr int scaleOffset = inputOffset + routeStripe / 8 * maxWidth;
+    static_assert(scaleOffset + routeStripe * sizeof(float) <= 248 * 1024);
+    if constexpr (prequantized) {
+        // All rows in this stripe fit in UB. Load each token once while routing.
+        if (tokens) {
+            LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
+            LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
+            DataCopy(rows, input[first / 8 * width], tokens * width);
+            DataCopyPad(rowScales, multipliers[first / 8], {static_cast<uint16_t>(tokens), 4U, 0U, 0U, 0U},
+                        {false, 0U, 0U, 0.0f});
+            SetFlag<HardEvent::MTE2_MTE3>(0);
+        }
+    }
     {
         LIQUID_TRACE_SCOPE(TraceStage::Route, block);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -713,11 +728,13 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
             // Eight warps compute one token's packed positions. Other
             // blocks build the expert ends while this block packs the row.
             static_assert(threads / 32 == 8);
-            if (tokens) {
-                LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset, width);
-                DataCopy(factors, multipliers, width);
-                DataCopy(row, input[block * width], width);
-                SetFlag<HardEvent::MTE2_V>(1);
+            if constexpr (!prequantized) {
+                if (tokens) {
+                    LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset, width);
+                    DataCopy(factors, multipliers, width);
+                    DataCopy(row, input[block * width], width);
+                    SetFlag<HardEvent::MTE2_V>(1);
+                }
             }
             Simt::VF_CALL<RouteSmall<int32_t, true>>(Simt::Dim3{threads}, ids, inverse, ends, experts,
                 slots, reinterpret_cast<__ubuf__ int32_t*>(targets.GetPhyAddr()));
@@ -728,11 +745,13 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
             SetFlag<HardEvent::MTE2_V>(0);
             // MTE2 loads the shared coefficients and first two BF16 rows
             // while the vector pipe counts routes and assigns destinations.
-            DataCopy(factors, multipliers, width);
-            for (int i = 0; i < 2 && i < tokens; ++i) {
-                LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset + i * inputBytes, width);
-                DataCopy(row, input[(first / 8 + i) * width], width);
-                SetFlag<HardEvent::MTE2_V>(i + 1);
+            if constexpr (!prequantized) {
+                DataCopy(factors, multipliers, width);
+                for (int i = 0; i < 2 && i < tokens; ++i) {
+                    LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset + i * inputBytes, width);
+                    DataCopy(row, input[(first / 8 + i) * width], width);
+                    SetFlag<HardEvent::MTE2_V>(i + 1);
+                }
             }
             WaitFlag<HardEvent::MTE2_V>(0);
             auto* counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
@@ -756,41 +775,62 @@ extern "C" __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm_
     }
     LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
     if (!tokens) return;
-    for (int bank = 0; bank < 2; ++bank) SetFlag<HardEvent::MTE3_V>(bank);
-    for (int i = 0; i < tokens; ++i) {
-        const int bank = i % 2;
-        LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset + bank * inputBytes, width);
-        LocalTensor<int8_t> out(TPosition::VECCALC, outputOffset + bank * outputBytes, width + 32);
-        WaitFlag<HardEvent::MTE2_V>(bank + 1);
-        WaitFlag<HardEvent::MTE3_V>(bank);
-        SmoothRow(reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr()),
-                  reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), reinterpret_cast<__ubuf__ float*>(valueOffset),
-                  reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()), width / 64);
-        if (i + 2 < tokens) {
-            SetFlag<HardEvent::V_MTE2>(bank);
-            WaitFlag<HardEvent::V_MTE2>(bank);
-            DataCopy(row, input[(first / 8 + i + 2) * width], width);
-            SetFlag<HardEvent::MTE2_V>(bank + 1);
+    if constexpr (prequantized) {
+        LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
+        LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
+        WaitFlag<HardEvent::MTE2_MTE3>(0);
+        for (int i = 0; i < tokens; ++i) {
+            for (int slot = 0; slot < 8; ++slot) {
+                const int target = targets.GetValue(i * 8 + slot);
+                if (target >= slots) continue;
+                DataCopy(codes[target * width], rows[i * width], width);
+                DataCopyPad(scales[target], rowScales[i * 8], {1U, 4U, 0U, 0U, 0U});
+            }
         }
-        SetFlag<HardEvent::V_MTE3>(bank);
-        WaitFlag<HardEvent::V_MTE3>(bank);
-        for (int slot = 0; slot < 8; ++slot) {
-            const int target = targets.GetValue(i * 8 + slot);
-            if (target >= slots) continue;
-            DataCopy(codes[target * width], out, width);
-            DataCopyPad(scales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+    } else {
+        for (int bank = 0; bank < 2; ++bank) SetFlag<HardEvent::MTE3_V>(bank);
+        for (int i = 0; i < tokens; ++i) {
+            const int bank = i % 2;
+            LocalTensor<bfloat16_t> row(TPosition::VECCALC, inputOffset + bank * inputBytes, width);
+            LocalTensor<int8_t> out(TPosition::VECCALC, outputOffset + bank * outputBytes, width + 32);
+            WaitFlag<HardEvent::MTE2_V>(bank + 1);
+            WaitFlag<HardEvent::MTE3_V>(bank);
+            SmoothRow(reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr()),
+                      reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), reinterpret_cast<__ubuf__ float*>(valueOffset),
+                      reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()), width / 64);
+            if (i + 2 < tokens) {
+                SetFlag<HardEvent::V_MTE2>(bank);
+                WaitFlag<HardEvent::V_MTE2>(bank);
+                DataCopy(row, input[(first / 8 + i + 2) * width], width);
+                SetFlag<HardEvent::MTE2_V>(bank + 1);
+            }
+            SetFlag<HardEvent::V_MTE3>(bank);
+            WaitFlag<HardEvent::V_MTE3>(bank);
+            for (int slot = 0; slot < 8; ++slot) {
+                const int target = targets.GetValue(i * 8 + slot);
+                if (target >= slots) continue;
+                DataCopy(codes[target * width], out, width);
+                DataCopyPad(scales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+            }
+            SetFlag<HardEvent::MTE3_V>(bank);
         }
-        SetFlag<HardEvent::MTE3_V>(bank);
+        for (int bank = 0; bank < 2; ++bank) WaitFlag<HardEvent::MTE3_V>(bank);
     }
-    for (int bank = 0; bank < 2; ++bank) WaitFlag<HardEvent::MTE3_V>(bank);
 #endif
 }
 
 extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
     bfloat16_t* x, float* smooth, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
 {
-    LiquidRoutePack<<<blocks, nullptr, stream>>>(
+    LiquidRoutePack<bfloat16_t><<<blocks, nullptr, stream>>>(
         ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width LIQUID_TRACE_ARG);
+}
+
+extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
+    int8_t* x, float* scales, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
+{
+    LiquidRoutePack<int8_t><<<blocks, nullptr, stream>>>(
+        ids, inverse, ends, x, scales, packed, packedScale, experts, slots, width LIQUID_TRACE_ARG);
 }
 
 // The layer shares one Smooth vector. Quantize once per token and fan out
