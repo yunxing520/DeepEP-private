@@ -33,6 +33,9 @@ constexpr int headLoadDivisor = 16 * headDivisor / 2;
 // Deliver eight case3 experts for the first 80 column tiles on balanced routes.
 __aicore__ inline int MiddleExperts(int experts) { return experts == 24 ? 8 : experts / 4 + 1; }
 
+// The second wire boundary follows the first two case3 waves.
+__aicore__ inline int SecondExperts(int experts) { return experts == 24 ? 14 : 21; }
+
 struct Boundary {
     int expert;
     int row;
@@ -167,8 +170,8 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
                          1, Layout::packedSize, 0, 0, false, policy, 0, 0);
     const uint32_t paramOffset = weightTile * metaBytes + (groupK == 64 ? producer * Layout::paramBytes : 0);
-    copy_gm_to_ubuf_align_v2(input + Layout::packedSize, params + paramOffset,
-                             0, 1, Layout::paramBytes, 0, 0, false, 0, 0, 0);
+    asc_copy_gm2ub_align(input + Layout::packedSize, params + paramOffset,
+                         1, Layout::paramBytes, 0, 0, false, policy, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 
@@ -194,7 +197,7 @@ __aicore__ inline void Produce(uint32_t sequence)
     asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
     copy_ubuf_to_cbuf(l1, output, 0, 1, Layout::outputBytes / 32, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
-    asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
+    asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, producer ? slot + 8 : slot));
 }
 #endif
 
@@ -224,7 +227,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
-        if (!single || part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
+        if (!single || part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, part ? slot + 8 : slot));
         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
         if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
@@ -239,17 +242,36 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 }
 #endif
 
-constexpr int readyStride = 128 / sizeof(int32_t);
+// The AIV1-to-Cube inputs use 0..7. The reverse FIX signals use
+// 8..15. AIV1 uses 8..11 in the other direction for paired weights.
+// Inter-core event IDs are local to the issuing engine type.
+constexpr int headFlag = 0;
+constexpr int gatherFlag = headFlag + 1;
+constexpr int activationFlag = gatherFlag + 3;
+constexpr int sendFlag = activationFlag + parts;
 constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
-constexpr int gatherCounter = 0;
-constexpr int headCounter = gatherCounter + 3;
-constexpr int fixCounter = headCounter + 1;
-constexpr int activationCounter = fixCounter + parts;
-constexpr int downCounter = activationCounter + parts;
-constexpr int sendCounter = downCounter + parts - 1;
-constexpr int completionCount = sendCounter + parts - 1;
-static_assert(completionCount == 18 && readyStride == 32);  // UrmaPlan completion layout
+constexpr int sharedWave = parts - 2;
+// Keep all 28 Cubes. Eight of their AIV1 partners own the 15 peer queues.
+constexpr int auxLanes = 8;
+constexpr int dispatchLanes = 8;
+constexpr bool reserveAux = true;
+constexpr bool dedicatedGather = true;
+constexpr bool splitWeights = true;
+constexpr int earlyExperts = 1;
+static_assert(earlyExperts >= 0 && earlyExperts <= 24);
+static_assert(dedicatedGather || !splitWeights);
+constexpr int earlyFix = downFlag + parts - 1;
+constexpr int earlySend = sendFlag + parts - 1;
+
+__aicore__ inline bool EarlyReturn(__gm__ int64_t* ends, Boundary last)
+{
+    if constexpr (earlyExperts > 0) {
+        return last.expert >= earlyExperts && ends[earlyExperts - 1] > 0 && ends[earlyExperts - 1] < last.row;
+    }
+    return false;
+}
+static_assert(activationFlag + parts <= upFlag && downFlag + parts <= 16);
 
 struct Projection {
     __gm__ int8_t* input;
@@ -308,18 +330,33 @@ __aicore__ inline void CloseRing()
 #endif
 }
 
-__aicore__ inline void WaitWorkers(__gm__ int32_t* completion, int counter, int expected = get_block_num())
+#ifdef __DAV_C310_CUBE__
+__aicore__ inline void WaitInput(int flag)
 {
-    while (AscendC::ReadGmBypassDCache(completion + counter * readyStride) < expected) {}
-    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+    asc_sync_intra_wait(PIPE_MTE2, PeerFlag(1, flag));
+#ifdef DEEPEP_LIQUID_TRACE
+    // In diagnostic builds record the release of MTE2, not just issue
+    // of its asynchronous wait instruction.
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+#endif
 }
+
+// A single epilogue row spans columns written by multiple Cubes. Join
+// their FIX queues on hardware before notifying either vector lane.
+__aicore__ inline void PublishProjection(int flag)
+{
+    asc_sync_inter_arrive(PIPE_FIX, flag);
+    asc_sync_inter_wait(PIPE_FIX, flag);
+    asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, flag));
+}
+#endif
 
 enum class Pass { Standalone, Up, Down };
 
-template <uint32_t banks, Pass pass>
+template <uint32_t banks, Pass pass, bool paired = false>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
-    int experts, Boundary first, Boundary last, int wave, __gm__ int32_t* completion,
+    int experts, Boundary first, Boundary last, int wave,
     uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr)
 {
     constexpr bool single = pass != Pass::Standalone;
@@ -348,10 +385,10 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     }
 #endif
 #ifdef __DAV_C310_CUBE__
-    if constexpr (pass == Pass::Down) WaitWorkers(completion, activationCounter + wave);
+    if constexpr (pass == Pass::Down) WaitInput(activationFlag + wave);
     if constexpr (pass == Pass::Up) {
-        if (wave == 0) WaitWorkers(completion, headCounter);
-        if (wave == 1 || wave == 2) WaitWorkers(completion, gatherCounter + wave);
+        if (wave == 0) WaitInput(headFlag);
+        if (wave == 1 || wave == 2) WaitInput(gatherFlag + wave);
     }
     const int head = pass == Pass::Up && !wave ? HeadRows(ends, experts) : 0;
     bool gathering = pass == Pass::Up && !wave;
@@ -359,6 +396,16 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     if constexpr (single) LIQUID_TRACE_MARK(mark + 1);
     uint32_t begin = first.row;
     for (int e = first.expert; e < experts && begin < last.row; ++e) {
+#ifdef __DAV_C310_CUBE__
+        // Finish whole experts across all column owners before AUX reads any row.
+        if constexpr (pass == Pass::Down && earlyExperts > 0) {
+            if (wave == 0 && e == earlyExperts && EarlyReturn(ends, last)) {
+                asc_sync_inter_arrive(PIPE_FIX, earlyFix);
+                asc_sync_inter_wait(PIPE_FIX, earlyFix);
+                if (get_block_idx() < auxLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, earlyFix));
+            }
+        }
+#endif
         // Short projections can jump directly to the next nonempty expert.
         if (activeExperts) e = activeExperts[begin];
         const uint32_t end = ends[e] < last.row ? ends[e] : last.row;
@@ -371,7 +418,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             const uint32_t m = end - row < tile ? end - row : tile;
             if (gathering && row + m > head) {
                 LIQUID_TRACE_MARK(189);
-                WaitWorkers(completion, gatherCounter);
+                WaitInput(gatherFlag);
                 LIQUID_TRACE_MARK(190);
                 gathering = false;
             }
@@ -382,21 +429,21 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             const uint32_t expertBegin = e ? ends[e - 1] : 0;
             const auto policy = ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                              : asc_load_l2_cache_mode::NOTALLOC_KEEP;
-            LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
+            LoadWeight<banks, single && !paired>(packed, params, startTile, sequence, policy);
             constexpr uint32_t ahead = banks == 3 ? 2 : 1;
             if constexpr (ahead == 2) {
-                if (groups > 1) LoadWeight<banks, single>(packed, params, startTile + 1, sequence + 1, policy);
+                if (groups > 1) LoadWeight<banks, single && !paired>(packed, params, startTile + 1, sequence + 1, policy);
             }
 #endif
             // Preload the next K tile on both sides of the MIX group.
             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
 #ifdef __DAV_C310_VEC__
                 if (g + ahead < groups)
-                    LoadWeight<banks, single>(packed, params, startTile + g + ahead, sequence + ahead, policy);
-                Produce<banks, single>(sequence);
+                    LoadWeight<banks, single && !paired>(packed, params, startTile + g + ahead, sequence + ahead, policy);
+                Produce<banks, single && !paired>(sequence);
 #else
                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
-                Consume<single>(k, m, sequence, g);
+                Consume<single && !paired>(k, m, sequence, g);
 #endif
             }
 #ifdef __DAV_C310_CUBE__
@@ -416,15 +463,25 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         begin = end;
     }
 #ifdef __DAV_C310_CUBE__
-    if constexpr (pass == Pass::Up)
-        asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, upFlag + wave));
+    if constexpr (pass == Pass::Up) {
+        // A core assigned only head rows still consumes the second event.
+        if (gathering) WaitInput(gatherFlag);
+        PublishProjection(upFlag + wave);
+    }
     if constexpr (pass == Pass::Down) {
-        if (wave + 1 < parts) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, downFlag + wave));
+        if (wave + 1 < parts) PublishProjection(downFlag + wave);
+        if (wave == sharedWave) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, downFlag + wave));
     }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(timer.record + 2, static_cast<int64_t>(projection.issued));
-    asc_store_dev(timer.record + 191, static_cast<int64_t>(single ? parts : 1));
+    // An AIV1 weight helper participates only in the first FC1 wave.
+#ifdef __DAV_C310_VEC__
+    const bool helper = paired && get_subblockid() == 1;
+#else
+    constexpr bool helper = false;
+#endif
+    asc_store_dev(timer.record + 191, static_cast<int64_t>(helper ? 1 : (single ? parts : 1)));
     if constexpr (single) {
         timer.mark(mark + 2);
         asc_store_dev(timer.record + mark + 3, static_cast<int64_t>(projection.issued));
@@ -445,7 +502,7 @@ __global__ __aicore__ void LiquidGmm(
     Projection projection{x, packed, params, n, k, n, static_cast<uint32_t>(get_block_idx())};
     OpenRing<banks, false>();
     RunGmm<banks, Pass::Standalone>(projection, ends, dot, experts, {0, 0},
-        {static_cast<int>(experts), static_cast<int>(ends[experts - 1])}, 0, nullptr, sequence LIQUID_TRACE_ARG);
+        {static_cast<int>(experts), static_cast<int>(ends[experts - 1])}, 0, sequence LIQUID_TRACE_ARG);
     CloseRing<banks, false>();
 #endif
 }

@@ -24,7 +24,7 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
     block = number if track == "Cube" else number // 2
     issued = 0
     previous = 0
-    for wave in range(4):
+    for wave in range(int(rec[191])):
         offset = 173 + 4 * wave
         start, ready, end, count = map(int, rec[offset:offset + 4])
         if not previous <= start <= ready <= end or not issued <= count <= rec[2]:
@@ -61,7 +61,7 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
         raise ValueError(f"Missing {stage} tiles on {track} {number}")
 
 
-def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=False):
+def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=False, helper=False):
     """Split a scalar issue interval at the measured Cube wait, including empty experts."""
     start, stop, count = map(int, rec[:3])
     cube = lane < 28
@@ -70,6 +70,11 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
     block = lane if cube else number // 2
     if not cube and not rec[191]:
         events.append((stage, track, number, "Weight producer", start, stop))
+        return
+    if helper:
+        if rec[191] != 1 or count != tasks:
+            raise ValueError(f"Invalid paired weight count on AIV {number}")
+        decode_wave_gmm(events, stage, track, number, rec)
         return
     if count != len(range(block, tasks, 28)) or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
@@ -120,6 +125,42 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
         raise ValueError(f"Wait outside {stage} on Cube {number}")
 
 
+def decode_aux_peer(events, stage, peer, lane, rec, dispatch, quant):
+    """QP records are indexed by edge. Two edges may share the same vector lane."""
+    aux = int(dispatch[31])
+    owner = lane % aux
+    vector = 2 * owner + 1
+
+    def interval(label, start, stop, worker):
+        if not 0 < start <= stop:
+            raise ValueError(f"Invalid {stage} interval {label} on peer {peer}")
+        events.append((stage, "Peer", peer, label, int(start), int(stop)))
+        events.append((stage, "Vector", worker, f"{label} · peer {peer}", int(start), int(stop)))
+
+    if stage == "Dispatch":
+        sender = lane % int(dispatch[35])
+        indices = (0, 2, 9, 10, 11, 12, 13, 20, 30, 14, 3, 1)
+        labels = ("Epoch", "Read prefix", "Submit prefix", "Submit scales", "Submit head",
+                  "Submit head signal", "Submit middle + signal", "Submit second + signal",
+                  "Submit tail", "Submit tail signal", "Exit")
+        for label, left, right in zip(labels, indices[:-1], indices[1:], strict=True):
+            interval(label, rec[left], rec[right], sender)
+        interval("Wait prefix", rec[34], rec[4], sender)
+        interval("Wait tail", rec[6], rec[8], vector)
+        interval("Quiet", rec[17], rec[18], vector)
+        return
+    for cut, label in enumerate(("early", "0", "1", "2")):
+        if cut == 0 and not quant[56 + owner, 21]:
+            continue
+        offset = 16 + 3 * cut
+        start, stop, rows = rec[offset:offset + 3]
+        action = "Submit" if rows else "Empty"
+        interval(f"{action} cut {label} ({rows} rows)", start, stop, vector)
+    interval("Submit cut 3", rec[0], rec[1], owner)
+    interval("Quiet", rec[2], rec[3], owner)
+    interval("Wait return", rec[3], rec[4], owner)
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     if path.stat().st_size != len(STAGES) * 84 * 192 * 8:
@@ -145,6 +186,8 @@ def decode(path, case, bs, rank):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
+    dispatch = raw[STAGES.index("Dispatch"), 0]
+    aux = int(dispatch[31]) if source_waits else 0
     mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
     direct = waves and not split_dispatch
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
@@ -176,22 +219,29 @@ def decode(path, case, bs, rank):
                 continue
         lanes = 15 if stage in TRANSFERS else 84 if stage in GMM else 56
         if stage == "Gather" and mix_gather:
-            lanes = 28
+            lanes = aux if aux and dispatch[32] else 28
         if early_return and stage == "Return quant":
             lanes = 84
         mask = np.arange(len(records)) < lanes
         if (parts and stage == "GMM1") or (fused_down and stage == "GMM2"):
             mask[29::2] = False  # AIV1 is the epilogue consumer.
+            if aux and dispatch[33] and stage == "GMM1":
+                mask[29 + 2 * aux::2] = True
         if (parts or short_mix) and stage == "SwiGLU quant":
             mask[28:] = False
         active = records[mask]
         if (active[:, 0] <= 0).any() or (active[:, 1] < active[:, 0]).any() or records[~mask].any():
             raise ValueError(f"{path}: missing or invalid lanes in {stage}")
         bounds[stage] = (int(active[:, 0].min()), int(active[:, 1].max()))
+        if aux and stage in TRANSFERS:
+            bounds[stage] = (bounds[stage][0], int(active[:, 4].max()))
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if waves and stage == "Return":
+            if aux and stage in TRANSFERS:
+                peer = lane + int(lane >= rank)
+                decode_aux_peer(events, stage, peer, lane, rec, dispatch, return_quant)
+            elif waves and stage == "Return":
                 peer = lane + int(lane >= rank)
                 ticks = [start, int(rec[2]), stop] if direct else [start, int(rec[2]), int(rec[3]), stop]
                 names = ("Setup", "Handshake") if direct else ("Submit cut 3", "Quiet", "Wait return")
@@ -219,6 +269,9 @@ def decode(path, case, bs, rank):
                             names = (*names[:6], "Submit middle + signal", "Submit tail", *names[7:])
                             if mix_gather:
                                 names = (*names[:-2], "Wait prefix", "Exit")
+                                if rec[30]:
+                                    ticks.insert(8, int(rec[30]))
+                                    names = (*names[:7], "Submit second + signal", *names[7:])
                             elif rec[25]:
                                 ticks.insert(7, int(rec[24]))
                                 ticks.pop(-2)
@@ -277,10 +330,17 @@ def decode(path, case, bs, rank):
             elif short_mix and stage == "SwiGLU quant":
                 events.append((stage, "Vector", 2 * lane + 1, "Part 0", start, stop))
             elif stage in GMM:
-                decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather, short_mix)
+                helper = bool(aux and lane >= 29 and lane % 2)
+                count = int(records[(lane - 28) // 2, 176]) if helper else tasks[stage]
+                decode_gmm(events, stage, lane, rec, count, mix_gather, short_mix, helper)
             elif waves and (stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
                 returning = stage == "Return quant"
                 vector = 2 * (lane - 56 if returning else lane) + 1
+                if aux and returning and rec[21]:
+                    wait, ready, done = map(int, rec[21:24])
+                    events.append((stage, "Vector", vector, "Wait early FIX", wait, ready))
+                    events.append((stage, "Vector", vector, "Part early AUX", ready, done))
+                    events.append((stage, "Vector", vector, "Wait AUX quant", done, int(rec[25])))
                 if returning and rec[18]:
                     wait, ready, done = map(int, rec[18:21])
                     if not 0 < wait <= ready <= done <= return_quant[:56, 0].min():
@@ -294,8 +354,12 @@ def decode(path, case, bs, rank):
                         raise ValueError(f"{path}: invalid {stage} wave {wave} on AIV {vector}")
                     events.append((stage, "Vector", vector, "Wait FIX + sync", wait, ready))
                     label = "Part + MTE return" if returning and direct else "Part"
+                    if aux and return_quant[56 + vector // 2, 24] and (wave == 0 if returning else wave >= 2):
+                        label = "Wait writers"
                     events.append((stage, "Vector", vector, f"{label} {wave}", ready, end))
-                    if returning and not direct and lane - 56 < 15:
+                    if returning and aux:
+                        events.append((stage, "Vector", vector, "Wait quant", end, int(rec[26 + wave])))
+                    elif returning and not direct and lane - 56 < 15:
                         owner = lane - 56
                         peer = owner + int(owner >= rank)
                         submitted, sent = map(int, rec[12 + 2 * wave:14 + 2 * wave])
@@ -305,7 +369,8 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Return quant":
                 label = "Part + MTE return 3" if direct else "Part 3"
                 events.append((stage, "Vector", lane, label, start, int(rec[2])))
-                events.append((stage, "Vector", lane, "Wait SyncAll", int(rec[2]), stop))
+                barrier = "Wait return writers" if raw[STAGES.index("Dispatch"), 0, 30] else "Wait SyncAll"
+                events.append((stage, "Vector", lane, barrier, int(rec[2]), stop))
             elif stage == "SwiGLU quant" and parts:
                 vector = 2 * lane + 1
                 for part in range(parts):
