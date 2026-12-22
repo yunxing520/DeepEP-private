@@ -21,7 +21,7 @@ class UrmaKernels(LiquidKernels):
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
-            (self.lib.liquid_map, 12, 5),
+            (self.lib.liquid_map, 11, 5),
             (self.lib.liquid_move, 9, 6),
         ):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
@@ -172,16 +172,15 @@ class UrmaPlan:
         outputs = (None, None)
         gather_in_mix = kernels.fused and not self.small
         if gather_in_map or gather_in_mix:
-            # Four gathers, four FC1 and activation fences, three early FC2
-            # and send fences. The short MIX initializes a single counter.
-            completion = index.new_empty((18 if gather_in_mix else 1, 32))
+            # Only the short MIX needs a GM counter for activation readiness.
+            completion = index.new_empty((1, 32)) if gather_in_map else None
             rx_q = packed[0].new_empty((rows, width))
             rx_s = packed[1].new_empty(rows)
         if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
                        None if stats is None else stats.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                       *outputs, completion.data_ptr() if gather_in_mix else None, *self.wire, *trace_args)
+                       *outputs, *self.wire, *trace_args)
         if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
         if gather_in_mix or gather_in_map:
@@ -197,7 +196,8 @@ class UrmaPlan:
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
-                completion.data_ptr(), self.base, ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                completion.data_ptr() if gather_in_map else None, self.base, ends.data_ptr(),
+                packed[0].data_ptr(), packed[1].data_ptr(),
                 tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(),
                 weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, *trace_args,
             )

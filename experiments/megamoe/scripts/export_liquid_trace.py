@@ -219,6 +219,9 @@ def decode(path, case, bs, rank):
                             names = (*names[:6], "Submit middle + signal", "Submit tail", *names[7:])
                             if mix_gather:
                                 names = (*names[:-2], "Wait prefix", "Exit")
+                                if rec[30]:
+                                    ticks.insert(8, int(rec[30]))
+                                    names = (*names[:7], "Submit second + signal", *names[7:])
                             elif rec[25]:
                                 ticks.insert(7, int(rec[24]))
                                 ticks.pop(-2)
@@ -305,7 +308,8 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Return quant":
                 label = "Part + MTE return 3" if direct else "Part 3"
                 events.append((stage, "Vector", lane, label, start, int(rec[2])))
-                events.append((stage, "Vector", lane, "Wait SyncAll", int(rec[2]), stop))
+                barrier = "Wait return writers" if raw[STAGES.index("Dispatch"), 0, 30] else "Wait SyncAll"
+                events.append((stage, "Vector", lane, barrier, int(rec[2]), stop))
             elif stage == "SwiGLU quant" and parts:
                 vector = 2 * lane + 1
                 for part in range(parts):

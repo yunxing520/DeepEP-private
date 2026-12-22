@@ -238,15 +238,15 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     MulAddDst(maximum, negative, divisor, mask);
     MulAddDst(scale, maximum, inverse127, mask);
     Div(reciprocal, one, scale, mask);
+    Muls(negative, scale, -1.0f, mask);
     StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     for (uint16_t i = 0; i < vectors; ++i) {
-        RegTensor<float> v, ratio, negRatio;
+        RegTensor<float> v, ratio;
         RegTensor<int32_t> code;
         LoadAlign(v, values + i * 64);
         Mul(ratio, v, reciprocal, mask);
-        Muls(negRatio, ratio, -1.0f, mask);
-        MulAddDst(v, negRatio, scale, mask);
+        MulAddDst(v, ratio, negative, mask);
         MulAddDst(ratio, v, reciprocal, mask);
         Maxs(ratio, ratio, -127.0f, mask);
         Mins(ratio, ratio, 127.0f, mask);

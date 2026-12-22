@@ -33,6 +33,9 @@ constexpr int headLoadDivisor = 16 * headDivisor / 2;
 // Deliver eight case3 experts for the first 80 column tiles on balanced routes.
 __aicore__ inline int MiddleExperts(int experts) { return experts == 24 ? 8 : experts / 4 + 1; }
 
+// The second wire boundary follows the first two case3 waves.
+__aicore__ inline int SecondExperts(int experts) { return experts == 24 ? 14 : 21; }
+
 struct Boundary {
     int expert;
     int row;
@@ -167,8 +170,8 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
                          1, Layout::packedSize, 0, 0, false, policy, 0, 0);
     const uint32_t paramOffset = weightTile * metaBytes + (groupK == 64 ? producer * Layout::paramBytes : 0);
-    copy_gm_to_ubuf_align_v2(input + Layout::packedSize, params + paramOffset,
-                             0, 1, Layout::paramBytes, 0, 0, false, 0, 0, 0);
+    asc_copy_gm2ub_align(input + Layout::packedSize, params + paramOffset,
+                         1, Layout::paramBytes, 0, 0, false, policy, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 
@@ -239,17 +242,16 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 }
 #endif
 
-constexpr int readyStride = 128 / sizeof(int32_t);
+// The AIV1-to-Cube inputs use 0..7. The reverse FIX signals use
+// 8..14. Inter-core event IDs are local to the issuing engine type.
+constexpr int headFlag = 0;
+constexpr int gatherFlag = headFlag + 1;
+constexpr int activationFlag = gatherFlag + 3;
+constexpr int sendFlag = activationFlag + parts;
 constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
-constexpr int gatherCounter = 0;
-constexpr int headCounter = gatherCounter + 3;
-constexpr int fixCounter = headCounter + 1;
-constexpr int activationCounter = fixCounter + parts;
-constexpr int downCounter = activationCounter + parts;
-constexpr int sendCounter = downCounter + parts - 1;
-constexpr int completionCount = sendCounter + parts - 1;
-static_assert(completionCount == 18 && readyStride == 32);  // UrmaPlan completion layout
+constexpr int sharedWave = parts - 2;
+static_assert(activationFlag + parts <= upFlag && downFlag + parts <= 16);
 
 struct Projection {
     __gm__ int8_t* input;
@@ -308,18 +310,33 @@ __aicore__ inline void CloseRing()
 #endif
 }
 
-__aicore__ inline void WaitWorkers(__gm__ int32_t* completion, int counter, int expected = get_block_num())
+#ifdef __DAV_C310_CUBE__
+__aicore__ inline void WaitInput(int flag)
 {
-    while (AscendC::ReadGmBypassDCache(completion + counter * readyStride) < expected) {}
-    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+    asc_sync_intra_wait(PIPE_MTE2, PeerFlag(1, flag));
+#ifdef DEEPEP_LIQUID_TRACE
+    // In diagnostic builds record the release of MTE2, not just issue
+    // of its asynchronous wait instruction.
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+#endif
 }
+
+// A single epilogue row spans columns written by multiple Cubes. Join
+// their FIX queues on hardware before notifying either vector lane.
+__aicore__ inline void PublishProjection(int flag)
+{
+    asc_sync_inter_arrive(PIPE_FIX, flag);
+    asc_sync_inter_wait(PIPE_FIX, flag);
+    asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, flag));
+}
+#endif
 
 enum class Pass { Standalone, Up, Down };
 
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
-    int experts, Boundary first, Boundary last, int wave, __gm__ int32_t* completion,
+    int experts, Boundary first, Boundary last, int wave,
     uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr)
 {
     constexpr bool single = pass != Pass::Standalone;
@@ -348,10 +365,10 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     }
 #endif
 #ifdef __DAV_C310_CUBE__
-    if constexpr (pass == Pass::Down) WaitWorkers(completion, activationCounter + wave);
+    if constexpr (pass == Pass::Down) WaitInput(activationFlag + wave);
     if constexpr (pass == Pass::Up) {
-        if (wave == 0) WaitWorkers(completion, headCounter);
-        if (wave == 1 || wave == 2) WaitWorkers(completion, gatherCounter + wave);
+        if (wave == 0) WaitInput(headFlag);
+        if (wave == 1 || wave == 2) WaitInput(gatherFlag + wave);
     }
     const int head = pass == Pass::Up && !wave ? HeadRows(ends, experts) : 0;
     bool gathering = pass == Pass::Up && !wave;
@@ -371,7 +388,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             const uint32_t m = end - row < tile ? end - row : tile;
             if (gathering && row + m > head) {
                 LIQUID_TRACE_MARK(189);
-                WaitWorkers(completion, gatherCounter);
+                WaitInput(gatherFlag);
                 LIQUID_TRACE_MARK(190);
                 gathering = false;
             }
@@ -416,10 +433,14 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         begin = end;
     }
 #ifdef __DAV_C310_CUBE__
-    if constexpr (pass == Pass::Up)
-        asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, upFlag + wave));
+    if constexpr (pass == Pass::Up) {
+        // A core assigned only head rows still consumes the second event.
+        if (gathering) WaitInput(gatherFlag);
+        PublishProjection(upFlag + wave);
+    }
     if constexpr (pass == Pass::Down) {
-        if (wave + 1 < parts) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, downFlag + wave));
+        if (wave + 1 < parts) PublishProjection(downFlag + wave);
+        if (wave == sharedWave) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, downFlag + wave));
     }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
@@ -445,7 +466,7 @@ __global__ __aicore__ void LiquidGmm(
     Projection projection{x, packed, params, n, k, n, static_cast<uint32_t>(get_block_idx())};
     OpenRing<banks, false>();
     RunGmm<banks, Pass::Standalone>(projection, ends, dot, experts, {0, 0},
-        {static_cast<int>(experts), static_cast<int>(ends[experts - 1])}, 0, nullptr, sequence LIQUID_TRACE_ARG);
+        {static_cast<int>(experts), static_cast<int>(ends[experts - 1])}, 0, sequence LIQUID_TRACE_ARG);
     CloseRing<banks, false>();
 #endif
 }
