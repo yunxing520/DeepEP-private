@@ -232,8 +232,9 @@ __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* 
     RoundBF16(result, mask);
 }
 
-// Use a whole row's maximum. Preserve both compensated divisions in RowCode
-// and RowScale so that values at half-integer boundaries round identically.
+// Preserve compensated scale calculation for every row. Only the return
+// projection guarantees BF16-rounded inputs to the encoding step.
+template <bool bf16 = false>
 __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                   RegTensor<float>& maximum, MaskReg& mask, uint16_t vectors)
 {
@@ -243,6 +244,8 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     Duplicate(one, 1.0f);
     ReduceMax(maximum, maximum, mask);
     Duplicate(maximum, maximum, mask);
+    RegTensor<float> middle;
+    if constexpr (bf16) Muls(middle, maximum, 0.5f, mask);
     Div(scale, maximum, divisor, mask);
     Muls(negative, scale, -1.0f, mask);
     MulAddDst(maximum, negative, divisor, mask);
@@ -250,14 +253,43 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     Div(reciprocal, one, scale, mask);
     Muls(negative, scale, -1.0f, mask);
     StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
+    if constexpr (bf16) {
+        // With 8-bit significands m and f, a tie requires 254*f = odd*m*2^k.
+        // Unless m == 254, the odd factor has to be 127, i.e. |x| = max/2.
+        // Resolve that case with the same two FMAs as the scalar reference.
+        // The 1e-12 floor has no BF16 input that close to a rounding boundary.
+        RegTensor<float> tie, high, low, adjusted;
+        Mul(tie, middle, reciprocal, mask);
+        MulAddDst(middle, tie, negative, mask);
+        MulAddDst(tie, middle, reciprocal, mask);
+        MaskReg down, exactScale;
+        Compares<float, CMPMODE::LT>(down, tie, 63.5f, mask);
+        RegTensor<uint32_t> mantissa, fraction;
+        Duplicate(mantissa, 0x7fffffU);
+        And(fraction, reinterpret_cast<RegTensor<uint32_t>&>(scale), mantissa, mask);
+        Compares<uint32_t, CMPMODE::EQ>(exactScale, fraction, 0U, mask);
+        // Recover exact reciprocals for powers of two (multiple ties).
+        // A nonfinite maximum already produces a NaN compensated scale,
+        // for which the original bounds below still apply.
+        RegTensor<float> error = one;
+        MulAddDst(error, reciprocal, negative, mask);
+        MulAddDst(reciprocal, error, reciprocal, mask);
+        Muls(high, reciprocal, 1.0f + 0x1p-21f, mask);
+        Muls(low, reciprocal, 1.0f - 0x1p-21f, mask);
+        Select(adjusted, low, high, down);
+        Select(reciprocal, reciprocal, adjusted, exactScale);
+    }
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+#pragma unroll 2
     for (uint16_t i = 0; i < vectors; ++i) {
         RegTensor<float> v, ratio;
         RegTensor<int32_t> code;
         LoadAlign(v, values + i * 64);
         Mul(ratio, v, reciprocal, mask);
-        MulAddDst(v, ratio, negative, mask);
-        MulAddDst(ratio, v, reciprocal, mask);
+        if constexpr (!bf16) {
+            MulAddDst(v, ratio, negative, mask);
+            MulAddDst(ratio, v, reciprocal, mask);
+        }
         Maxs(ratio, ratio, -127.0f, mask);
         Mins(ratio, ratio, 127.0f, mask);
         Cast<int32_t, float, toInteger>(code, ratio, mask);
@@ -303,7 +335,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
         Abs(magnitude, v, mask);
         Max(maximum, maximum, magnitude, mask);
     }
-    Encode(values, codes, scales, maximum, mask, vectors);
+    Encode<stage == Return>(values, codes, scales, maximum, mask, vectors);
 }
 #endif
 

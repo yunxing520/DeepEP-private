@@ -370,7 +370,7 @@ enum class Pass { Standalone, Up, Down };
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
-    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr)
+    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -408,17 +408,39 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #endif
     if constexpr (single) LIQUID_TRACE_MARK(mark + 1);
     uint32_t begin = first.row;
-    for (int e = first.expert; e < experts && begin < last.row; ++e) {
+    uint32_t taskStride = get_block_num();
+    uint32_t stopTask = (last.expert - first.expert) * columns;
+    if constexpr (pass == Pass::Down) {
+        if (linear) {
+            // One FC1 column consumes fifteen weight tiles, one FC2 column five.
+            // Give more FC2 work to the lanes with just eight FC1 columns.
+            // Prefixes over 28 physical cores partition 120/90/75/75 FC2
+            // columns. Total cost over both layers is 190 or 195 K tiles.
+            constexpr uint8_t boundaries[parts][29] = {
+                {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 69, 74, 79, 84, 89, 94, 99, 104, 108, 112, 116, 120},
+                {0, 3, 6, 9, 12, 15, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 42, 46, 50, 54, 58, 62, 66, 70, 75, 80, 85, 90},
+                {0, 2, 4, 6, 8, 10, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 71, 73, 75},
+                {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 69, 72, 75}
+            };
+            const int lane = get_block_idx();
+            task = boundaries[wave][lane];
+            stopTask = boundaries[wave][lane + 1];
+            taskStride = 1;
+        }
+    }
+    for (int outer = first.expert; outer < experts && begin < last.row; ++outer) {
         // Short projections can jump directly to the next nonempty expert.
-        if (activeExperts) e = activeExperts[begin];
-        const uint32_t end = ends[e] < last.row ? ends[e] : last.row;
+        if (activeExperts) outer = activeExperts[begin];
+        const uint32_t end = linear || ends[outer] >= last.row ? last.row : ends[outer];
         const uint32_t rowTiles = (end - begin + tile - 1) / tile;
-        const uint32_t tasks = rowTiles * columns;
-        for (; task < tasks; task += get_block_num()) {
-            const uint32_t row = begin + task / columns * tile;
+        const uint32_t tasks = linear ? stopTask : rowTiles * columns;
+        for (; task < tasks; task += taskStride) {
             const uint32_t col = task % columns;
+            const int e = linear ? first.expert + task / columns : outer;
 #ifdef __DAV_C310_CUBE__
-            const uint32_t m = end - row < tile ? end - row : tile;
+            const uint32_t row = linear ? (e ? ends[e - 1] : 0) : begin + task / columns * tile;
+            const uint32_t rowEnd = linear ? ends[e] : end;
+            const uint32_t m = rowEnd - row < tile ? rowEnd - row : tile;
             if (gathering && row + m > head) {
                 LIQUID_TRACE_MARK(189);
                 WaitInput(gatherFlag);
@@ -430,7 +452,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             const uint32_t startTile = (e * columns + col) * groups;
             // Keep a hot expert's shared weights across M tiles and waves.
             const uint32_t expertBegin = e ? ends[e - 1] : 0;
-            const auto policy = ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+            const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                              : asc_load_l2_cache_mode::NOTALLOC_KEEP;
             LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
             constexpr uint32_t ahead = banks == 3 ? 2 : 1;

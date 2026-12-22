@@ -413,6 +413,47 @@ __simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::Reg
         counts, reinterpret_cast<RegTensor<uint8_t>&>(keys), selected);
 }
 
+// All 56 blocks see the same 3584 IDs. Snapshot the three banks at
+// the boundary of this block's 64 IDs, then finish the global histogram.
+__simd_vf__ inline void RouteCounts448(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
+                                    uint32_t first)
+{
+    using namespace AscendC::Reg;
+    auto bins = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<uint16_t> bank0, bank1, bank2;
+    Duplicate(bank0, uint16_t(0), bins);
+    Duplicate(bank1, uint16_t(0), bins);
+    Duplicate(bank2, uint16_t(0), bins);
+    RegTensor<uint32_t> low;
+    Duplicate(low, 127U);
+    for (uint32_t start = 0; start < first; start += 64) {
+        auto words = CreateMask<uint32_t, MaskPattern::ALL>();
+        RegTensor<uint32_t> values, bank, keys;
+        LoadAlign(values, ids + start);
+        ShiftRights(bank, values, static_cast<int16_t>(7), words);
+        And(keys, values, low, words);
+        CountBank(bank0, bank, keys, 0, words);
+        CountBank(bank1, bank, keys, 1, words);
+        CountBank(bank2, bank, keys, 2, words);
+    }
+    StoreAlign(counts + maxExperts, bank0, bins);
+    StoreAlign(counts + maxExperts + 128, bank1, bins);
+    StoreAlign(counts + maxExperts + 256, bank2, bins);
+    for (uint32_t start = first; start < 3584; start += 64) {
+        auto words = CreateMask<uint32_t, MaskPattern::ALL>();
+        RegTensor<uint32_t> values, bank, keys;
+        LoadAlign(values, ids + start);
+        ShiftRights(bank, values, static_cast<int16_t>(7), words);
+        And(keys, values, low, words);
+        CountBank(bank0, bank, keys, 0, words);
+        CountBank(bank1, bank, keys, 1, words);
+        CountBank(bank2, bank, keys, 2, words);
+    }
+    StoreAlign(counts, bank0, bins);
+    StoreAlign(counts + 128, bank1, bins);
+    StoreAlign(counts + 256, bank2, bins);
+}
+
 __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
                                     uint32_t experts, uint32_t slots, uint32_t first)
 {
@@ -456,6 +497,75 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
     StoreAlign(counts + 512, bank4, bins);
 }
 #endif
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
+    __gm__ const int32_t* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends,
+    __ubuf__ int32_t* starts, __ubuf__ uint16_t* counts, __gm__ int32_t* scales, __ubuf__ const int32_t* rowScales)
+{
+    const int tid = Simt::GetThreadIdx<0>();
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int block = Simt::GetBlockIdx();
+    const int first = block * 64;
+    // The starts table, twelve totals, twelve valid counts and 64 keys
+    // must fit before the per-block destinations in the first 8 KiB of UB.
+    static_assert((384 + 12 + 12 + 64) * sizeof(int32_t) <= mapOffset);
+    auto* bins = starts + 384;
+    auto* valid = bins + 12;
+    auto* keys = valid + 12;
+    if (tid < 64) {
+        const int id = ids[first + tid];
+        keys[tid] = static_cast<unsigned>(id) < 384 ? id : 384;
+    }
+    const int n = counts[tid];
+    const int prior = block ? counts[maxExperts + tid] : 0;
+    const int validCount = Simt::WarpReduceAddSync(prior);
+    int prefix = n;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+        const int prev = Simt::WarpShflUpSync(prefix, delta);
+        if (lane >= delta) prefix += prev;
+    }
+    starts[tid] = prefix - n + prior;
+    if (lane == 31) {
+        bins[warp] = prefix;
+        valid[warp] = validCount;
+    }
+    Simt::ThreadBarrier();
+    int before = lane < 12 ? bins[lane] : 0;
+    const int validBefore = Simt::WarpReduceAddSync(lane < 12 ? valid[lane] : 0);
+#pragma unroll
+    for (int delta = 1; delta < 12; delta *= 2) {
+        const int prev = Simt::WarpShflUpSync(before, delta);
+        if (lane >= delta) before += prev;
+    }
+    if (block == warp) {
+        const int earlier = Simt::WarpShflSync(before, warp ? warp - 1 : 0);
+        ends[tid] = (warp ? earlier : 0) + prefix;
+    }
+    if (tid >= 256) return;
+    // Four lanes count equal keys before i. Preserve the input order
+    // even for repeated experts and move masked slots behind valid rows.
+    const int i = tid / 4;
+    const int key = keys[i];
+    const int sublane = tid % 4;
+    int ordinal = 0;
+#pragma unroll
+    for (int j = 0; j < 64; j += 4) {
+        ordinal += (j + sublane < i) && (keys[j + sublane] == key);
+    }
+    ordinal += Simt::WarpShflDownSync(ordinal, 2);
+    ordinal += Simt::WarpShflDownSync(ordinal, 1);
+    const int bin = key / 32;
+    const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
+    const int start = (bin ? earlier : 0) + (key == 384 ? first - validBefore : starts[key]);
+    if (!sublane) {
+        const int row = start + ordinal;
+        inverse[first + i] = row;
+        starts[mapOffset / sizeof(int32_t) + i] = key == 384 ? 3584 : row;
+        if (key < 384) scales[row] = rowScales[(i / 8) * 8];
+    }
+}
 
 template <typename Index, int stripe = routeStripe, bool saveRows = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
@@ -728,7 +838,11 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
     const int stop = first + stripe < slots ? first + stripe : slots;
     const int tokens = first < stop ? (stop - first) / 8 : 0;
     constexpr bool prequantized = sizeof(Input) == 1;
-    constexpr int scaleOffset = inputOffset + routeStripe / 8 * maxWidth;
+    // The SIMT scan also writes the FP32 scale bits. All SIMT accesses
+    // must stay in the low 8 KiB of UB, below the original input IDs.
+    constexpr int scaleOffset = 3584;
+    static_assert(mapOffset + routeStripe * sizeof(int32_t) <= scaleOffset);
+    static_assert(scaleOffset + routeStripe * sizeof(int32_t) <= countsOffset);
     static_assert(scaleOffset + routeStripe * sizeof(float) <= 248 * 1024);
     if constexpr (prequantized) {
         // All rows in this stripe fit in UB. Load each token once while routing.
@@ -778,11 +892,19 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             }
             WaitFlag<HardEvent::MTE2_V>(0);
             auto* counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
-            RouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, experts,
-                        slots, first / 64 * 64);
+            if (base) {
+                RouteCounts448(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, first);
+            } else {
+                RouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, experts,
+                            slots, first / 64 * 64);
+            }
             PipeBarrier<PIPE_V>();
             auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
-            if (stripe == 32) {
+            if (base) {
+                Simt::VF_CALL<ScanStripe448>(Simt::Dim3{384}, ids, inverse, ends,
+                    histogram, counts, reinterpret_cast<__gm__ int32_t*>(packedScale),
+                    reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset));
+            } else if (stripe == 32) {
                 Simt::VF_CALL<RouteLarge<int32_t, 32, true>>(Simt::Dim3{threads}, ids, inverse, ends,
                     histogram, experts, slots, counts);
             } else if (stripe == 64) {
@@ -814,7 +936,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
                     const int target = targets.GetValue(i * 8 + slot);
                     if (target >= slots) continue;
                     DataCopy(codes[target * width], rows[i * width], width);
-                    DataCopyPad(scales[target], rowScales[i * 8], {1U, 4U, 0U, 0U, 0U});
+                    if (!base) DataCopyPad(scales[target], rowScales[i * 8], {1U, 4U, 0U, 0U, 0U});
                 }
             }
         }
@@ -1643,6 +1765,12 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
 #ifdef __DAV_C310_VEC__
+    // Send the first complete experts of the second wave before quantizing
+    // its remaining rows. Empty experts still advance the same event.
+    constexpr int earlyEnd = 12;
+    constexpr int packetFlag = sendFlag + parts;  // One additional AIV inter-core event.
+    const bool split = experts == 24 && w.slots == 448 * 8 && cuts[1].row == ends[7] && cuts[2].row == ends[13];
+    const int splitRow = split ? static_cast<int>(ends[earlyEnd - 1]) : cuts[1].row;
     // A long tail of tiny experts keeps AIV0 busy expanding weights.
     // Share the third return only when the remaining FC2 work is small.
     const int tailExperts = experts - cuts[sharedWave + 1].expert;
@@ -1709,8 +1837,24 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 LIQUID_TRACE_MARK(3 + 3 * wave);
                 WaitProjection(upFlag + wave);
                 LIQUID_TRACE_MARK(4 + 3 * wave);
+                int beginRow = cuts[wave].row;
+                int endRow = cuts[wave + 1].row;
+                int lane = worker, lanes = workers;
+                // Fifteen lanes just submitted the first return. Give them
+                // a shorter final activation stripe to offset that delay.
+                if (wave == 3 && experts == 24 && w.slots == 448 * 8) {
+                    const int boundary = beginRow + (endRow - beginRow) * 43 / 100;
+                    if (worker < 15) {
+                        endRow = boundary;
+                        lanes = 15;
+                    } else {
+                        beginRow = boundary;
+                        lane -= 15;
+                        lanes -= 15;
+                    }
+                }
                 row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes,
-                    scales, nullptr, cuts[wave].row, cuts[wave + 1].row, n / 2, worker, workers, k);
+                    scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
                 PublishInput(activationFlag + wave);
                 LIQUID_TRACE_MARK(5 + 3 * wave);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -1723,10 +1867,29 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             LIQUID_TRACE_MARK(3 + 3 * previous);
             WaitProjection(downFlag + previous);
             LIQUID_TRACE_MARK(4 + 3 * previous);
+#ifdef DEEPEP_LIQUID_TRACE
+            if (previous == 1) {
+                asc_store_dev(timer.record + 21, static_cast<int64_t>(0));
+                asc_store_dev(timer.record + 23, static_cast<int64_t>(0));
+            }
+#endif
+            if (split && previous == 1) {
+                row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
+                    index, cuts[1].row, splitRow, k, worker, workers);
+                LIQUID_TRACE_MARK(21);
+                asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
+                asc_sync_inter_wait(PIPE_S, packetFlag);
+                LIQUID_TRACE_MARK(22);
+                if (worker < 15) {
+                    const int limit = ReadGmBypassDCache(sender.prefix + sender.begin + earlyEnd - 1) - sender.first;
+                    sender.Post(base, w, txQ, txS, limit);
+                    LIQUID_TRACE_MARK(23);
+                }
+            }
             const int end = cuts[previous + 1].row;
             const int producers = shareReturn && previous == sharedWave ? 2 * workers : workers;
             row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-                index, cuts[previous].row, end, k, worker, producers);
+                index, previous == 1 ? splitRow : cuts[previous].row, end, k, worker, producers);
             LIQUID_TRACE_MARK(5 + 3 * previous);
             asc_sync_inter_arrive(PIPE_MTE3, sendFlag + previous);
             asc_sync_inter_wait(PIPE_S, sendFlag + previous);
@@ -1743,6 +1906,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // Only a shared third return needs this AIV0 to publish rows.
     // Post the empty contributions now and consume the events after
     // feeding weights. This keeps weight production off the wait path.
+    if (split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
     const int emptyEnd = sendFlag + (shareReturn ? sharedWave : parts - 1);
     for (int flag = headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_arrive(PIPE_MTE3, flag);
@@ -1751,39 +1915,52 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // the same order as Cube without waiting on activation or gather.
     Projection up{x, packed, params, static_cast<uint32_t>(n), static_cast<uint32_t>(k),
                   static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
-    // Shift FC2's remainder columns onto cores with fewer FC1 tiles.
-    const int downWorker = experts == 24 && w.slots == 448 * 8 ? (worker + 8) % workers : worker;
-#if defined(DEEPEP_LIQUID_TRACE) && defined(__DAV_C310_CUBE__)
-    // A multiple of 28 tiles has identical per-core counts under any rotation.
-    auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
-    asc_store_dev(schedule + 189, static_cast<int64_t>((downWorker + workers - worker) % workers));
-#endif
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
-                      static_cast<uint32_t>(k), static_cast<uint32_t>(downWorker)};
+                      static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     uint32_t sequence = 0;
     OpenRing<banks, true>();
+    // Derive the schedule from this rank's map on both Cube and AIV0.
+    // The contiguous FC2 quotas require one M tile per expert and complete
+    // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
+    bool linear = experts == 24 && w.slots == 448 * 8 && cuts[1].expert == 8 &&
+                  cuts[2].expert == 14 && cuts[3].expert == 19 &&
+                  cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
+    if (linear) {
+        int previous = 0;
+#pragma unroll 4
+        for (int e = 0; e < 24; ++e) {
+            const int next = ends[e];
+            linear &= static_cast<uint32_t>(next - previous - 1) < tile;
+            previous = next;
+        }
+    }
+#if defined(DEEPEP_LIQUID_TRACE) && defined(__DAV_C310_CUBE__)
+    auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
+    asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : 0));
+#endif
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
             RunGmm<banks, Pass::Up>(up, ends, dot, experts, cuts[wave], cuts[wave + 1],
-                                wave, sequence LIQUID_TRACE_ARG);
+                                wave, sequence LIQUID_TRACE_ARG, nullptr, linear);
         }
         if (wave >= lead) {
             const int ready = wave - lead;
             RunGmm<banks, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
-                                  ready, sequence LIQUID_TRACE_ARG);
+                                  ready, sequence LIQUID_TRACE_ARG, nullptr, linear);
         }
     }
     CloseRing<banks, true>();
 #ifdef __DAV_C310_VEC__
 #ifdef DEEPEP_LIQUID_TRACE
-    // AIV1 uses words 0..17. Clear the helper marker on routing changes.
+    // AIV1 owns words 0..17 and 21..23. AIV0 records the shared batch in 18..20.
     auto* helper = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker)
                            * TraceSpan::words + 18;
     asc_store_dev(helper, shareReturn ? asc_get_system_cycle() : static_cast<int64_t>(0));
 #endif
     for (int flag = headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_wait(PIPE_MTE3, flag);
+    if (split) asc_sync_inter_wait(PIPE_MTE3, packetFlag);
     WaitProjection(downFlag + sharedWave);
     if (shareReturn) {
         // Retire outstanding weight stores before reusing UB for quantization.
