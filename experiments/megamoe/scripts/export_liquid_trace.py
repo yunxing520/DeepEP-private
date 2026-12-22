@@ -18,7 +18,7 @@ GMM = ("GMM1", "GMM2")
 CYCLES_PER_US = 1000
 
 
-def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
+def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False, rotation=0):
     # Words 3..172 hold issue ticks. Each of four waves adds start, ready,
     # end and cumulative count. FC1 can pause inside wave 0 for the gather.
     block = number if track == "Cube" else number // 2
@@ -39,7 +39,7 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
         wait = int(rec[189]) if wave == 0 and stage == "GMM1" and track == "Cube" else 0
         for i in range(issued, count):
             finish = int(rec[3 + i])
-            task = block + 28 * i
+            task = (block + rotation) % 28 + 28 * i
             label = f"Issue {task}" if track == "Cube" else f"Dequant {task}"
             if wait and wait <= finish:
                 resume = int(rec[190])
@@ -61,7 +61,7 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False):
         raise ValueError(f"Missing {stage} tiles on {track} {number}")
 
 
-def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=False):
+def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=False, rotation=0):
     """Split a scalar issue interval at the measured Cube wait, including empty experts."""
     start, stop, count = map(int, rec[:3])
     cube = lane < 28
@@ -71,10 +71,10 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
     if not cube and not rec[191]:
         events.append((stage, track, number, "Weight producer", start, stop))
         return
-    if count != len(range(block, tasks, 28)) or not 0 <= count <= 185:
+    if count != len(range((block + rotation) % 28, tasks, 28)) or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
     if rec[191] == 4:
-        decode_wave_gmm(events, stage, track, number, rec, mix_gather)
+        decode_wave_gmm(events, stage, track, number, rec, mix_gather, rotation)
         return
     waits = []
     if rec[190]:
@@ -184,6 +184,16 @@ def decode(path, case, bs, rank):
             mask[29::2] = False  # AIV1 is the epilogue consumer.
         if (parts or short_mix) and stage == "SwiGLU quant":
             mask[28:] = False
+        # The FC2 start lane rotates by eight on the new 448 path. Match
+        # the complete count pattern so older traces keep their task IDs.
+        rotation = 0
+        if waves and stage == "GMM2":
+            counts = records[:28, 2]
+            original = np.array([len(range(core, tasks[stage], 28)) for core in range(28)])
+            marked = np.all(records[:28, 189] == 8)
+            inferred = not np.array_equal(counts, original) and np.array_equal(counts, np.roll(original, -8))
+            if marked or inferred:
+                rotation = 8
         active = records[mask]
         if (active[:, 0] <= 0).any() or (active[:, 1] < active[:, 0]).any() or records[~mask].any():
             raise ValueError(f"{path}: missing or invalid lanes in {stage}")
@@ -280,7 +290,7 @@ def decode(path, case, bs, rank):
             elif short_mix and stage == "SwiGLU quant":
                 events.append((stage, "Vector", 2 * lane + 1, "Part 0", start, stop))
             elif stage in GMM:
-                decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather, short_mix)
+                decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather, short_mix, rotation)
             elif waves and (stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
                 returning = stage == "Return quant"
                 vector = 2 * (lane - 56 if returning else lane) + 1
@@ -473,6 +483,14 @@ def decode(path, case, bs, rank):
         _, route_end = bounds["Route"]
         pack_start, pack_end = bounds["Pack"]
         bounds["Pack"] = (max(route_end, pack_start), pack_end)
+        # Prefix exchange may overlap other lanes' pack stores. Only the
+        # exposed dispatch interval contributes to the additive summary.
+        dispatch_start, dispatch_end = bounds["Dispatch"]
+        if dispatch_start < pack_end:
+            owners = raw[STAGES.index("Dispatch"), :15]
+            if (owners[:, 0] < pack[:15, 1]).any() or dispatch_end < pack_end:
+                raise ValueError(f"{path}: inconsistent fused dispatch markers")
+            bounds["Dispatch"] = (pack_end, dispatch_end)
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):

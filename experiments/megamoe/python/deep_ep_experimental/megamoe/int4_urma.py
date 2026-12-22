@@ -35,7 +35,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_route.restype = None
             self.lib.liquid_route_pack.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3
             self.lib.liquid_route_pack.restype = None
-            self.lib.liquid_route_pack_int8.argtypes = self.lib.liquid_route_pack.argtypes
+            self.lib.liquid_route_pack_int8.argtypes = [*self.lib.liquid_route_pack.argtypes, ctypes.c_void_p, ctypes.c_int]
             self.lib.liquid_route_pack_int8.restype = None
             self.lib.liquid_pack_dispatch.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3
             self.lib.liquid_pack_dispatch.restype = None
@@ -96,6 +96,7 @@ class UrmaPlan:
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
         route_pack = kernels.fused and ids.element_size() == 4
+        send_in_pack = route_pack and not fuse_smooth and local == 24 and self.bs == 448
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
@@ -124,10 +125,11 @@ class UrmaPlan:
             packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
             if route_pack:
                 pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
+                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
                     data.data_ptr(), scales.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                    experts, slots, width, *trace_args,
+                    experts, slots, width, *peer_args, *trace_args,
                 )
             else:
                 pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
@@ -163,7 +165,8 @@ class UrmaPlan:
         # Retain the packed tensors through the last peer Quiet in the fused kernel.
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
-        send(packed, False)
+        if not send_in_pack:
+            send(packed, False)
         # The fused large-batch map appends the common dispatch boundary.
         group_count = local + int(kernels.fused and not self.small)
         groups = torch.empty(group_count, device=self.device, dtype=torch.int64)

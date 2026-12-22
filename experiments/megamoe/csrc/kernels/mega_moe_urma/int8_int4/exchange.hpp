@@ -114,17 +114,31 @@ __aicore__ inline void PutWithEpoch(__gm__ uint8_t* base, Wire w, int peer, int 
         nullptr, 0U);
 }
 
-__aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
-    __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int peer LIQUID_TRACE_PARAM)
+// Only the peer owner advances the epoch. Prefix publication needs the
+// SIMT histogram, whereas the payload must wait for every MTE3 writer.
+__aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends, Wire w, int peer)
 {
-    LIQUID_TRACE_SCOPE(TraceStage::Dispatch, get_block_idx());
     auto* epoch = LocalEpoch(base, peer);
     const uint64_t sequence = ReadGmBypassDCache(epoch) + 1;
     WriteGmBypassDCache(epoch, sequence);
     asc_sync_data_barrier(DSB_DDR);
-    LIQUID_TRACE_MARK(2);
     const int begin = peer * w.local;
     const int start = begin ? (begin - 1) / 8 * 8 : 0;
+    PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, prefixSignal, sequence,
+        4096 + (w.rank * w.Experts() + start) * 4, reinterpret_cast<__gm__ uint8_t*>(ends + start),
+        (begin + w.local - start) * 4);
+    return sequence;
+}
+
+__aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
+    __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int peer, bool packing LIQUID_TRACE_PARAM)
+{
+    LIQUID_TRACE_SCOPE(TraceStage::Dispatch, get_block_idx());
+    LIQUID_TRACE_MARK(2);
+    LIQUID_TRACE_MARK(9);
+    const uint64_t sequence = PostPrefix(base, ends, w, peer);
+    LIQUID_TRACE_MARK(10);
+    const int begin = peer * w.local;
     const int first = begin ? ReadGmBypassDCache(ends + begin - 1) : 0;
     const int stripe = ReadGmBypassDCache(ends + begin + w.local / gmm::headDivisor - 1) - first;
     int head = stripe;
@@ -134,11 +148,7 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     }
     const int rows = ReadGmBypassDCache(ends + begin + w.local - 1) - first;
     const int target = w.Inbox() + w.rank * w.slots * w.width;
-    LIQUID_TRACE_MARK(9);
-    PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, prefixSignal, sequence,
-        4096 + (w.rank * w.Experts() + start) * 4, reinterpret_cast<__gm__ uint8_t*>(ends + start),
-        (begin + w.local - start) * 4);
-    LIQUID_TRACE_MARK(10);
+    if (packing) asc_sync_inter_wait(PIPE_S, 1);
     MegaMoeUrma::Put(base, w.Inbox() + (16 * w.width + 4 * w.rank) * w.slots,
                      scales + first * 4, rows * 4, peer);
     LIQUID_TRACE_MARK(11);
@@ -242,7 +252,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     const int peer = MegaMoeUrma::PeerForOwner(w.rank, get_block_idx());
 #ifdef DEEPEP_LIQUID_STATIC
     if (!returning && w.slots > StandaloneSlots(w.local)) {
-        PostDispatch(base, ends, codes, scales, w, peer LIQUID_TRACE_ARG);
+        PostDispatch(base, ends, codes, scales, w, peer, false LIQUID_TRACE_ARG);
         return;
     }
 #endif
@@ -680,9 +690,9 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
 // Each AIV computes the inverse for a whole number of tokens and retains
 // the destinations in its own UB. The packer only reads this local stripe.
 template <typename Input>
-__global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
+__schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
     __gm__ int32_t* ends, __gm__ Input* x, __gm__ float* smooth, __gm__ int8_t* packed,
-    __gm__ float* packedScale, int experts, int slots, int width LIQUID_TRACE_PARAM)
+    __gm__ float* packedScale, int experts, int slots, int width, __gm__ uint8_t* base, int rank LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
@@ -786,21 +796,42 @@ __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* 
             WaitFlag<HardEvent::V_S>(0);
         }
     }
-    LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
-    if (!tokens) return;
+    if (!tokens) {
+        LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
+        return;
+    }
     if constexpr (prequantized) {
-        LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
-        LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
-        WaitFlag<HardEvent::MTE2_MTE3>(0);
-        for (int i = 0; i < tokens; ++i) {
-            for (int slot = 0; slot < 8; ++slot) {
-                const int target = targets.GetValue(i * 8 + slot);
-                if (target >= slots) continue;
-                DataCopy(codes[target * width], rows[i * width], width);
-                DataCopyPad(scales[target], rowScales[i * 8], {1U, 4U, 0U, 0U, 0U});
+        // At BS=448 all 56 blocks own eight tokens and take both events.
+        if (base) asc_sync_inter_arrive(PIPE_V, 0);
+        {
+            LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
+            LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
+            LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
+            WaitFlag<HardEvent::MTE2_MTE3>(0);
+            for (int i = 0; i < tokens; ++i) {
+#pragma unroll
+                for (int slot = 0; slot < 8; ++slot) {
+                    const int target = targets.GetValue(i * 8 + slot);
+                    if (target >= slots) continue;
+                    DataCopy(codes[target * width], rows[i * width], width);
+                    DataCopyPad(scales[target], rowScales[i * 8], {1U, 4U, 0U, 0U, 0U});
+                }
+            }
+        }
+        if (base) {
+            asc_sync_inter_arrive(PIPE_MTE3, 1);
+            asc_sync_inter_wait(PIPE_S, 0);
+            if (block < 15) {
+                const Wire wire{rank, slots, width, experts / 16, slots};
+                const int peer = MegaMoeUrma::PeerForOwner(rank, block);
+                PostDispatch(base, ends, reinterpret_cast<__gm__ uint8_t*>(packed),
+                             reinterpret_cast<__gm__ uint8_t*>(packedScale), wire, peer, true LIQUID_TRACE_ARG);
+            } else {
+                asc_sync_inter_wait(PIPE_S, 1);
             }
         }
     } else {
+        LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
         for (int bank = 0; bank < 2; ++bank) SetFlag<HardEvent::MTE3_V>(bank);
         for (int i = 0; i < tokens; ++i) {
             const int bank = i % 2;
@@ -836,14 +867,15 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
     bfloat16_t* x, float* smooth, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
 {
     LiquidRoutePack<bfloat16_t><<<blocks, nullptr, stream>>>(
-        ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width LIQUID_TRACE_ARG);
+        ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width, nullptr, 0 LIQUID_TRACE_ARG);
 }
 
 extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
-    int8_t* x, float* scales, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
+    int8_t* x, float* scales, int8_t* packed, float* packedScale, int experts, int slots, int width,
+    uint8_t* base, int rank LIQUID_TRACE_HOST_PARAM)
 {
     LiquidRoutePack<int8_t><<<blocks, nullptr, stream>>>(
-        ids, inverse, ends, x, scales, packed, packedScale, experts, slots, width LIQUID_TRACE_ARG);
+        ids, inverse, ends, x, scales, packed, packedScale, experts, slots, width, base, rank LIQUID_TRACE_ARG);
 }
 
 // The layer shares one Smooth vector. Quantize once per token and fan out
@@ -1719,8 +1751,15 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // the same order as Cube without waiting on activation or gather.
     Projection up{x, packed, params, static_cast<uint32_t>(n), static_cast<uint32_t>(k),
                   static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
+    // Shift FC2's remainder columns onto cores with fewer FC1 tiles.
+    const int downWorker = experts == 24 && w.slots == 448 * 8 ? (worker + 8) % workers : worker;
+#if defined(DEEPEP_LIQUID_TRACE) && defined(__DAV_C310_CUBE__)
+    // A multiple of 28 tiles has identical per-core counts under any rotation.
+    auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
+    asc_store_dev(schedule + 189, static_cast<int64_t>((downWorker + workers - worker) % workers));
+#endif
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
-                      static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
+                      static_cast<uint32_t>(k), static_cast<uint32_t>(downWorker)};
     uint32_t sequence = 0;
     OpenRing<banks, true>();
     constexpr int lead = 2;
