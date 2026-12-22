@@ -27,6 +27,8 @@
 
 从每次最慢卡的 profiler 记录提取 MIX 区间，取 GMM 起点至尾段起点。case4 均衡 BS=384 从 349.63 降到 341.19 µs，BS=448 从 363.20 降到 354.53 µs。case3 均衡 BS=384 从 193.74 增到 195.50 µs，BS=448 从 210.86 增到 214.15 µs。该区间包括 GMM、激活、收拢与同步，单独反量化耗时本轮未打点。
 
+补采 `0bf326a` 的 case3 BS=448 均衡逐核流水，使用 `bash experiments/megamoe/scripts/run_mega_ep16.sh --trace-only`。打点库 `656a047a5b14`，16 张卡的输出与逐专家参考相同，1,344 条核时间线连续。最慢 rank 6 的单次打点跨度 302.011 µs，性能统计采用普通库的 20 次样本。后续快测仅为该场景采集打点，`--no-trace` 跳过打点。
+
 ### 验收与复现
 
 Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。DC/Mega 范式 SHA-256 `442626b603fd56bd83a0ed8a0adc5993b689dbb61062044895be11c6f22906ad`，moe-comm-bench `ea4d4f9288c92332fd3bfa6bd5a1e9799b432755`。case3 与 case4 的 H/I/E 分别为 3840/1280/384、4096/1536/640，BF16 输入、FP32 Smooth、TopK=8、双层 Liquid W4A8 G64。权重按八个通道重复，种子 100 和 200，激活种子 20261207 + rank + BS。ref-balanced 种子 20261014，合成 P90 种子 20261207 + BS。下表给出实际峰均比、卡内最热专家占比、全局前 20% 专家占比，以及按卡预归并 Golden 与逐专家实现的差异。四版在同一场景的差异数和最大绝对差一致。

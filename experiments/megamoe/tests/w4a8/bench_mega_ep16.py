@@ -29,6 +29,7 @@ from liquid_ep16 import SHAPES, projection
 CALLS = 23
 DISCARD = 3
 QUICK_BATCHES = (1, 448)
+TRACE_BS = 448
 FULL_BATCHES = (*range(1, 17), *range(32, 513, 32))
 GOLDEN_MODE = 'both' if G64_PATH.is_file() else 'legacy'
 
@@ -186,9 +187,8 @@ def run_case(api, case, align, l2, icache, output, batches, loads, trace):
             profile_runner(run_group, str(folder), rank, level='Level0')
             collect_results(folder, records, output, library_hash, l2, icache)
         if trace:
-            for bs in QUICK_BATCHES:
-                measure(api, buf, weights, case, bs, (ref1, ref2), (m1, m2), align, l2, icache, loads,
-                        trace_output=output)
+            measure(api, buf, weights, case, TRACE_BS, (ref1, ref2), (m1, m2), align, l2, icache,
+                    ('balanced',), trace_output=output)
     finally:
         buf.destroy()
 
@@ -208,14 +208,11 @@ def export_traces(output):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
     from export_liquid_trace import decode, snapshot, write_html
 
-    views = []
-    for bs in QUICK_BATCHES:
-        for load in ('balanced', 'p90'):
-            directory = output / 'current' / f'case3-{bs}-{load}'
-            selected = [decode(directory / f'rank{rank:02d}.bin', None, None, rank) for rank in range(WORLD)]
-            spans = [windows['Combine'][1] - windows['Route'][0] for windows, _ in selected]
-            views.append(snapshot(f'case3 · BS{bs} · {load}', selected, spans.index(max(spans))))
-    write_html(output / 'pipeline.html', views)
+    directory = output / 'current' / f'case3-{TRACE_BS}-balanced'
+    selected = [decode(directory / f'rank{rank:02d}.bin', None, None, rank) for rank in range(WORLD)]
+    spans = [windows['Combine'][1] - windows['Route'][0] for windows, _ in selected]
+    view = snapshot(f'case3 · BS{TRACE_BS} · balanced', selected, spans.index(max(spans)))
+    write_html(output / 'pipeline.html', [view])
 
 
 def latency_table(records, batches, skew):
@@ -304,7 +301,7 @@ def publish(output, builds, trace, batches, loads):
     lines.extend(['', '[下载逐点耗时和实际路由比例](summary.csv)'])
     if trace:
         export_traces(output)
-        lines.extend(['', '[打开 case3 四个场景的逐核流水图](pipeline.html)'])
+        lines.extend(['', '[打开 case3 BS=448 均衡逐核流水图](pipeline.html)'])
         files.append(output / 'pipeline.html')
     lines.extend(['', *detail])
     report = output / 'report.md'
@@ -323,6 +320,7 @@ def main():
     parser.add_argument('--baseline', type=Path, help='Optional compatible DeepEP checkout in the same EP16 job')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--trace-only', action='store_true', help='Only trace case3 BS=448 balanced')
     selection.add_argument('--full', action='store_true', help='128 performance cases, BS 1..16 and 32..512 step 32, balanced/P99')
     selection.add_argument('--bs', type=int, nargs='+', help='Profile selected batch sizes without per-core tracing')
     parser.add_argument('--skew', choices=TARGETS, help='Skewed load for quick or selected batches (default p90)')
@@ -333,6 +331,8 @@ def main():
     GOLDEN_MODE = args.golden
     if GOLDEN_MODE != 'legacy':
         load_g64()
+    if args.trace_only and (args.no_trace or args.baseline or args.skew):
+        parser.error('--trace-only uses only current case3 BS=448 balanced')
     if args.full and args.skew:
         parser.error('--full uses balanced/P99 loads')
     if args.bs and (len(set(args.bs)) != len(args.bs) or not all(1 <= bs <= 512 for bs in args.bs)):
@@ -340,6 +340,8 @@ def main():
     batches = FULL_BATCHES if args.full else args.bs or QUICK_BATCHES
     loads = ('balanced', 'p99' if args.full else args.skew or 'p90')
     trace_enabled = not (args.no_trace or args.full or args.bs or args.skew == 'p99')
+    if args.trace_only:
+        batches = ()
     output = args.output.resolve()
     builds = dict(versions(args.baseline))
     for name, api in builds.items():
@@ -351,6 +353,8 @@ def main():
             for trace in (False, True) if name == 'current' and trace_enabled else (False,):
                 lib = native.UrmaKernels(fused=True, trace=trace, group_k=64).lib
                 print(name, trace, hashlib.sha256(Path(lib._name).read_bytes()).hexdigest())
+        if trace_enabled:
+            print('trace', TRACE_BS, routes(TRACE_BS, SHAPES['case3'][2], 'balanced')[1])
         for case, (_, _, local) in SHAPES.items():
             for bs in batches:
                 for load in loads:
@@ -381,7 +385,7 @@ def main():
         dist.broadcast_object_list(endpoint, src=0)
         os.environ['DEEPEP_SHMEM_ENDPOINT'] = endpoint[0]
         for name, api in builds.items():
-            for case in ('case3', 'case4'):
+            for case in ('case3',) if args.trace_only else ('case3', 'case4'):
                 trace = name == 'current' and case == 'case3' and trace_enabled
                 run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
         dist.barrier()
@@ -390,7 +394,10 @@ def main():
     finally:
         dist.destroy_process_group()
     if rank == 0:
-        publish(output, builds, trace_enabled, batches, loads)
+        if args.trace_only:
+            export_traces(output)
+        else:
+            publish(output, builds, trace_enabled, batches, loads)
 
 
 if __name__ == '__main__':
