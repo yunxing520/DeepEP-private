@@ -12,6 +12,9 @@ static_assert(groupK == 64 || groupK == 256);
 constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
+// A dispatch route's low half is the return address, including its source rank.
+constexpr int routeBits = 16;
+constexpr int routeMask = (1 << routeBits) - 1;
 
 // One thread expands two K values. Each product plus offset fits a
 // byte by the checkpoint invariant, so the low byte cannot carry into the high.
@@ -348,7 +351,7 @@ __aicore__ inline void ReturnRowsPipelined(
         LocalTensor<float> factors(TPosition::VECCALC, bank * bankBytes + vectorBytes, width);
         if (row >= first + banks) {
             const int source = row - banks;
-            const int target = destinations[source];
+            const int target = destinations[source] & routeMask;
             LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
             WaitFlag<HardEvent::MTE2_V>(bank);

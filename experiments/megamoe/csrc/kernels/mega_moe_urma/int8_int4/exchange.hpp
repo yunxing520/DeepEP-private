@@ -169,6 +169,18 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
 #endif
 }
 
+// Probe without blocking. WaitSource still acquires each dependency and
+// fences the scalar reads before MTE2 consumes the source interval.
+__aicore__ inline bool SourceReady(__gm__ uint8_t* base, int peer, int signal)
+{
+    const auto epoch = ReadGmBypassDCache(LocalEpoch(base, peer));
+    auto* incoming = base + peer * signalStride;
+    const bool priorHead = signal == middleSignal || signal == secondSignal;
+    return ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(incoming + signal)) >= epoch &&
+           (!priorHead || ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(incoming + headSignal)) >= epoch) &&
+           (signal != secondSignal || ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(incoming + middleSignal)) >= epoch);
+}
+
 // Each worker acquires a source only when one of its input runs needs it.
 // The head signal also covers scales. Middle and second can arrive out
 // of order, so a cumulative cut must acquire the preceding ranges too.
@@ -368,6 +380,7 @@ constexpr int stripeUnit = 1 << 16;
 constexpr int countMask = stripeUnit - 1;
 static_assert(blocks * routeStripe >= maxSlots && maxSlots % threads == 0);
 static_assert(maxSlots < stripeUnit / 2);
+static_assert(16 * maxSlots <= (1U << routeBits));
 
 // The SIMT prefix scan occupies the first 4 KiB. Keep the VF snapshots
 // and the incoming IDs disjoint until all inverse indices are written.
@@ -980,7 +993,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
 #endif
         for (int i = lane; i < count; i += 32) {
             const int target = (i < firstRowsPerSource ? headRow : tailRow) + i;
-            index[target] = src * slots + first - sendBase + i;
+            int route = src * slots + first - sendBase + i;
+#ifdef DEEPEP_LIQUID_STATIC
+            // The MIX gather consumes the upper half as the number of contiguous
+            // source rows left in this run. Expert zero may have two disjoint runs.
+            if (!gather && slots > StandaloneSlots(local)) {
+                const bool split = e == 0 && i < firstRowsPerSource && count > firstRowsPerSource;
+                const int remaining = (split ? firstRowsPerSource : count) - i;
+                route |= remaining << routeBits;
+            }
+#endif
+            index[target] = route;
             expertId[target] = e;
         }
         if constexpr (gather) {
@@ -1055,6 +1078,18 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
     constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
     static_assert(banks * bankBytes <= 248 * 1024);
     InitSocState();
+    // One MTE2 burst for the route interval, including runs from multiple sources.
+    constexpr int planBytes = 248 * 1024 - banks * bankBytes;
+    const int entries = rows - firstRow;
+    const bool cachedPlan = entries > 0 && entries <= planBytes / sizeof(int32_t);
+    LocalTensor<int32_t> plan(TPosition::VECCALC, banks * bankBytes, planBytes / sizeof(int32_t));
+    if (cachedPlan) {
+        GlobalTensor<int32_t> indices;
+        indices.SetGlobalBuffer(index);
+        DataCopyPad(plan, indices[firstRow], {1U, static_cast<uint32_t>(entries * sizeof(int32_t)), 0U, 0U, 0U},
+                    {false, 0U, 0U, 0});
+        SetFlag<HardEvent::MTE2_S>(1);
+    }
     uint32_t ready = 1U << w.rank;
     const int localBegin = w.rank * w.slots;
     const int first = w.rank ? ends[w.rank * w.local - 1] : 0;
@@ -1063,48 +1098,66 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
     codesOut.SetGlobalBuffer(dstQ);
     scalesOut.SetGlobalBuffer(dstS);
     for (int bank = 0; bank < banks; ++bank) SetFlag<HardEvent::MTE3_MTE2>(bank);
+    if (cachedPlan) WaitFlag<HardEvent::MTE2_S>(1);
     int bank = 0;
-    for (int start = firstRow + worker * rowsPerStripe; start < rows; start += workers * rowsPerStripe) {
-        const int stop = start + rowsPerStripe < rows ? start + rowsPerStripe : rows;
-        for (int row = start; row < stop;) {
-            const int mapped = index[row];
-            const int peer = mapped / w.slots;
-            const bool local = peer == w.rank;
-            if (!(ready & (1U << peer))) {
+    // Keep ownership stable, moving an unready source to the next turn.
+    uint32_t active = 0xffffU;
+    while (active) {
+        uint32_t pending = 0;
+        const bool finalPass = (active & (active - 1)) == 0;
+        for (int start = firstRow + worker * rowsPerStripe; start < rows; start += workers * rowsPerStripe) {
+            const int stop = start + rowsPerStripe < rows ? start + rowsPerStripe : rows;
+            for (int row = start; row < stop;) {
+                const int route = cachedPlan ? plan.GetValue(row - firstRow) : index[row];
+                const int mapped = route & routeMask;
+                const int peer = mapped / w.slots;
+                const bool local = peer == w.rank;
+                const int run = route >> routeBits;
+                const int count = run < stop - row ? run : stop - row;
+                const uint32_t bit = 1U << peer;
+                if (!(active & bit) || (pending & bit)) {
+                    row += count;
+                    continue;
+                }
+                if (!(ready & bit)) {
+                    if (!finalPass && !SourceReady(base, peer, signal)) {
+                        pending |= bit;
+                        row += count;
+                        continue;
+                    }
 #ifdef DEEPEP_LIQUID_TRACE
-                auto* entry = waits + 1 + 3 * acquired++;
-                asc_store_dev(entry, static_cast<int64_t>(peer));
-                asc_store_dev(entry + 1, asc_get_system_cycle());
+                    auto* entry = waits + 1 + 3 * acquired++;
+                    asc_store_dev(entry, static_cast<int64_t>(peer));
+                    asc_store_dev(entry + 1, asc_get_system_cycle());
 #endif
-                WaitSource(base, peer, signal);
+                    WaitSource(base, peer, signal);
 #ifdef DEEPEP_LIQUID_TRACE
-                asc_store_dev(entry + 2, asc_get_system_cycle());
+                    asc_store_dev(entry + 2, asc_get_system_cycle());
 #endif
-                ready |= 1U << peer;
+                    ready |= 1U << peer;
+                }
+                const int from = local ? first + mapped - localBegin : mapped;
+                GlobalTensor<uint32_t> codesIn;
+                GlobalTensor<float> scalesIn;
+                codesIn.SetGlobalBuffer(local ? localQ : wireQ);
+                scalesIn.SetGlobalBuffer(local ? localS : wireS);
+                const int words = w.width / 4;
+                LocalTensor<uint32_t> codes(TPosition::VECCALC, bank * bankBytes, rowsPerStripe * words);
+                LocalTensor<float> scales(TPosition::VECCALC, bank * bankBytes + rowsPerStripe * w.width, rowsPerStripe);
+                const DataCopyExtParams scaleCopy{1U, static_cast<uint32_t>(count * sizeof(float)), 0U, 0U, 0U};
+                WaitFlag<HardEvent::MTE3_MTE2>(bank);
+                DataCopy(codes, codesIn[from * words], count * words);
+                DataCopyPad(scales, scalesIn[from], scaleCopy, {false, 0U, 0U, 0.0f});
+                SetFlag<HardEvent::MTE2_MTE3>(bank);
+                WaitFlag<HardEvent::MTE2_MTE3>(bank);
+                DataCopy(codesOut[row * words], codes, count * words);
+                DataCopyPad(scalesOut[row], scales, scaleCopy);
+                SetFlag<HardEvent::MTE3_MTE2>(bank);
+                bank = (bank + 1) % banks;
+                row += count;
             }
-            const int from = local ? first + mapped - localBegin : mapped;
-            const int available = w.slots - mapped % w.slots;
-            int count = 1;
-            while (row + count < stop && count < available && index[row + count] == mapped + count) ++count;
-            GlobalTensor<uint32_t> codesIn;
-            GlobalTensor<float> scalesIn;
-            codesIn.SetGlobalBuffer(local ? localQ : wireQ);
-            scalesIn.SetGlobalBuffer(local ? localS : wireS);
-            const int words = w.width / 4;
-            LocalTensor<uint32_t> codes(TPosition::VECCALC, bank * bankBytes, rowsPerStripe * words);
-            LocalTensor<float> scales(TPosition::VECCALC, bank * bankBytes + rowsPerStripe * w.width, rowsPerStripe);
-            const DataCopyExtParams scaleCopy{1U, static_cast<uint32_t>(count * sizeof(float)), 0U, 0U, 0U};
-            WaitFlag<HardEvent::MTE3_MTE2>(bank);
-            DataCopy(codes, codesIn[from * words], count * words);
-            DataCopyPad(scales, scalesIn[from], scaleCopy, {false, 0U, 0U, 0.0f});
-            SetFlag<HardEvent::MTE2_MTE3>(bank);
-            WaitFlag<HardEvent::MTE2_MTE3>(bank);
-            DataCopy(codesOut[row * words], codes, count * words);
-            DataCopyPad(scalesOut[row], scales, scaleCopy);
-            SetFlag<HardEvent::MTE3_MTE2>(bank);
-            bank = (bank + 1) % banks;
-            row += count;
         }
+        active = pending;
     }
     for (int i = 0; i < banks; ++i) WaitFlag<HardEvent::MTE3_MTE2>(i);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -1203,7 +1256,7 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     __gm__ int32_t* destinations, int first, int begin, int peer, int slots, int end)
 {
     if (!end) return 0;
-    const int last = destinations[end - 1];
+    const int last = destinations[end - 1] & routeMask;
     const int source = last / slots;
     if (peer == source) return last % slots + 1;
     const int expert = expertIds[end - 1];
