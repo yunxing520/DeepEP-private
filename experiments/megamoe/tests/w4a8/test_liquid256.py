@@ -1,5 +1,8 @@
 """Cross-check logical CPU weights against the physical tiles and routing contract."""
 
+from dataclasses import replace
+import pickle
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -60,6 +63,25 @@ def test_liquid_forward(high_first, group_k):
     routes = Routes.build(ids, 1, 2)
     assert routes.slots.tolist() == [0, 7, 8, 1, 2, 6, 9]
     assert routes.counts.tolist() == [[3, 4]]
+
+
+def test_liquid64_paired_planes_and_saved_projection():
+    raw = liquid_quantize(torch.zeros(1, 512, 256), group_k=64)
+    down = liquid_quantize(torch.zeros(1, 256, 256), group_k=64)
+    down[0][0, 17, :32] = torch.tensor([0x21] * 16 + [0x43] * 16)
+    down[2].fill_(1)
+    down[3].fill_(128)
+    weights = prepare_int8_int4_weights(
+        raw, down, spec1=IntWeightSpec.liquid64(0, "in"), spec2=IntWeightSpec.liquid64(0, "out"),
+        smooth1=torch.ones(256), smooth2=torch.ones(256),
+    )
+    assert weights.w2.tiles.shape == (1, 1, 1, 4, 256, 32)
+    assert weights.w2.tiles[0, 0, 0, 0, 17].tolist() == [0x31, 0x42] * 16
+    legacy = down[0].view(1, 1, 16, 16, 1, 8, 16).permute(0, 1, 4, 5, 2, 3, 6).contiguous()
+    saved = pickle.dumps(replace(weights.w2, tiles=legacy))
+    restored = pickle.loads(saved)
+    assert torch.equal(restored.tiles, weights.w2.tiles)
+    assert torch.equal(restored.unpack()[0], down[0])
 
 
 def test_liquid64_subgroups_and_carry():

@@ -23,13 +23,17 @@ def quantize_rows(x, smooth=None, *, liquid=False):
 
 
 def _decode_groups(weight: Int4Projection, expert):
-    """Expand one expert directly from its physical K32 tiles to [groups,N,256]."""
+    """Expand one expert from its physical tiles to [groups,N,256]."""
     import torch
 
     tiles = weight.tiles[expert]
     nb, groups = tiles.shape[:2]
-    pairs = tiles.permute(1, 0, 3, 4, 2, 5).reshape(groups, nb * 256, 128)
-    codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
+    if weight.tiles.ndim == 6:
+        pairs = tiles.permute(1, 0, 3, 2, 4)
+        codes = torch.cat((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
+    else:
+        pairs = tiles.permute(1, 0, 3, 4, 2, 5).reshape(groups, nb * 256, 128)
+        codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
     if weight.params is not None:
         # K256 tiles contain four consecutive K64 parameter rows per output channel.
         group_k = weight.spec.group_k

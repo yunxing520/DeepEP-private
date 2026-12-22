@@ -13,21 +13,28 @@ constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
 
-// One thread expands two adjacent K values. Each product plus offset fits a
+// One thread expands two K values. Each product plus offset fits a
 // byte by the checkpoint invariant, so the low byte cannot carry into the high.
 __simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
                                        __gm__ uint16_t* matrix, int j, int groups)
 {
     const int tile = j / 32768;
-    const int row = (j / 16) % 256;
-    const int kPair = (j / 4096) % 8 * 16 + j % 16;
-    const int group = tile * groupsPerTile + kPair / (groupK / 2);
+    constexpr int rowBytes = groupK == 64 ? 32 : 16;
+    const int row = (j / rowBytes) % 256;
+    const int group = j / (256 * (groupK / 2));
     const int meta = (group * 256 + row) * 2;
     const uint32_t byte = packed[j];
     const uint32_t codes = (byte & 15) | ((byte & 240) << 4);
-    const uint32_t value = codes * params[meta] + 257u * params[meta + 1];
+    const uint32_t value = (codes * params[meta] + 257u * params[meta + 1]) ^ 0x8080u;
     const int outRow = tile / groups * 256 + row;
-    matrix[(outRow * groups + tile % groups) * 128 + kPair] = value ^ 0x8080u;
+    auto* dst = matrix + (outRow * groups + tile % groups) * 128;
+    if constexpr (groupK == 64) {
+        auto* plane = reinterpret_cast<__gm__ uint8_t*>(dst) + (group % 4) * 64 + j % 32;
+        plane[0] = static_cast<uint8_t>(value);
+        plane[32] = static_cast<uint8_t>(value >> 8);
+    } else {
+        dst[(j / 4096) % 8 * 16 + j % 16] = value;
+    }
 }
 
 template <bool sparse>

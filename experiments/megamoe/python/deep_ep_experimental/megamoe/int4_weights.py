@@ -70,6 +70,15 @@ class Int4Projection:
     smooth: Tensor | None = None
     smooth_hash: str = ""
 
+    def __setstate__(self, state):
+        # Upgrade previously serialized K32 pairs once, before graph capture.
+        tiles = state["tiles"]
+        if state["spec"].group_k == 64 and tiles.ndim == 7:
+            experts, nb, groups = tiles.shape[:3]
+            packed = tiles.permute(0, 1, 4, 5, 2, 3, 6).reshape(experts, nb * 256, groups * 128)
+            state["tiles"] = _pack_g64(packed)
+        self.__dict__.update(state)
+
     def tensors(self):
         if self.params is not None:
             return self.tiles, self.scales, self.params, self.smooth
@@ -78,7 +87,15 @@ class Int4Projection:
     def unpack(self):
         """Recover the exact checkpoint bytes and logical metadata, including nibble order."""
         experts, nb, groups = self.tiles.shape[:3]
-        packed = self.tiles.permute(0, 1, 4, 5, 2, 3, 6).reshape(experts, nb * 256, groups * 128)
+        if self.tiles.ndim == 6:
+            pairs = self.tiles.permute(0, 1, 4, 2, 3, 5)
+            even, odd = pairs[..., ::2], pairs[..., 1::2]
+            packed = pairs.new_empty((*pairs.shape[:-1], 2, 16))
+            packed[..., 0, :] = (even & 15) | (odd << 4)
+            packed[..., 1, :] = (even >> 4) | (odd & 240)
+            packed = packed.view(experts, nb * 256, groups * 128)
+        else:
+            packed = self.tiles.permute(0, 1, 4, 5, 2, 3, 6).reshape(experts, nb * 256, groups * 128)
         if self.spec.nibble_order == "high_first":
             packed = _swap_nibbles(packed)
         values = [packed]
@@ -106,6 +123,19 @@ class Int4Weights:
 
 def _swap_nibbles(packed):
     return (packed >> 4) | ((packed & 15) << 4)
+
+
+def _pack_g64(packed):
+    """Pair q[k] and q[k+32] within a channel before uploading each K256 tile."""
+    experts, n, half_k = packed.shape
+    tiles = packed.new_empty((experts, n // 256, half_k // 128, 4, 256, 32))
+    # Bound scratch space to one expert, even for large local expert counts.
+    for src, dst in zip(packed, tiles):
+        planes = src.view(n // 256, 256, half_k // 128, 4, 2, 16).permute(0, 2, 3, 1, 4, 5)
+        first, second = planes.unbind(-2)
+        dst[..., ::2] = (first & 15) | (second << 4)
+        dst[..., 1::2] = (first >> 4) | (second & 240)
+    return tiles
 
 
 def _validate_liquid(packed, step, offset, name, group_k):
@@ -185,9 +215,12 @@ def _pack(raw, spec, *, gate_up, smooth):
 
     if spec.nibble_order == "high_first":
         packed = _swap_nibbles(packed)
-    # [E,N256,N16,ni,K256,K32,byte] -> [E,N256,K256,K32,N16,ni,byte].
-    tiles = physical(packed).reshape(experts, n // 256, 16, 16, half_k // 128, 8, 16)
-    tiles = tiles.permute(0, 1, 4, 5, 2, 3, 6).contiguous()
+    if spec.group_k == 64:
+        tiles = _pack_g64(physical(packed))
+    else:
+        # [E,N256,N16,ni,K256,K32,byte] -> [E,N256,K256,K32,N16,ni,byte].
+        tiles = physical(packed).reshape(experts, n // 256, 16, 16, half_k // 128, 8, 16)
+        tiles = tiles.permute(0, 1, 4, 5, 2, 3, 6).contiguous()
     if liquid:
         params = torch.stack((metadata(step), metadata(offset)), dim=-1)
         channel = physical(scales).reshape(experts, n // 256, 256).contiguous()

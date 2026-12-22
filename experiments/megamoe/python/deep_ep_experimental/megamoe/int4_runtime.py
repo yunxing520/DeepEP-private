@@ -188,7 +188,8 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
                 (weights.w2, buf.hidden, buf.intermediate_hidden, False),
             ):
                 shape = (local, n // 256, k // 256)
-                _tensor(layer.tiles, "tiles", buf._device, (torch.uint8,), (*shape, 8, 16, 16, 16))
+                layout = (4, 256, 32) if layer.spec.group_k == 64 else (8, 16, 16, 16)
+                _tensor(layer.tiles, "tiles", buf._device, (torch.uint8,), (*shape, *layout))
                 if layer.gate_up != gate or (layer.zeros is None) != (layer.spec.zero_mode == "none"):
                     raise ValueError("INT4 projection layout or zero mode mismatch")
                 if layer.spec.is_liquid:
