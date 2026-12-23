@@ -124,6 +124,62 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
         raise ValueError(f"Wait outside {stage} on Cube {number}")
 
 
+def decode_expert_stream(events, stage, lane, rec, rank):
+    """Expand the W=4 stream. Each core issues at most one column per step."""
+    if stage in GMM:
+        if stage == "GMM2":
+            return  # Both projections share one issue timeline in the GMM1 record.
+        cube = lane < 28
+        core = lane if cube else (lane - 28) // 2
+        track = "Cube" if cube else "Vector"
+        number = core if cube else 2 * core
+        verb = "Issue" if cube else "Dequant"
+        cursor = int(rec[0])
+        for step in range(28):
+            start, ready, middle, encoded, end = map(int, rec[3 + 5 * step:8 + 5 * step])
+            if not cursor <= start <= ready <= middle <= end <= rec[1]:
+                raise ValueError(f"Invalid stream step {step} on {track} {number}")
+            if cube:
+                if step in (0, 3, 8, 14):
+                    label = f"Wait gather at E{step}"
+                    if step >= 4:
+                        label += f" + SwiGLU E{step - 4}"
+                elif step >= 4:
+                    label = f"Wait SwiGLU E{step - 4}"
+                else:
+                    label = "Schedule"
+                events.append(("GMM1" if step < 4 else "GMM2", track, number, label, start, ready))
+            column = (core - 10 * step) % 28
+            if step < 24 and column < 10:
+                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, middle))
+            if encoded:
+                expert = step - 4
+                if expert < 0 or encoded > 15 or (step < 24 and column < 10):
+                    raise ValueError(f"Invalid FC2 ownership on core {core}, step {step}")
+                task = 15 * expert + encoded - 1
+                events.append(("GMM2", track, number, f"{verb} {task} · E{expert}", middle, end))
+            cursor = end
+        return
+    returning = stage == "Return quant"
+    worker = lane - 56 if returning else lane
+    vector = 2 * worker + 1
+    stride = 4 if returning else 3
+    for expert in range(23 if returning else 24):
+        mark = 3 + stride * expert
+        start, ready, end = map(int, rec[mark:mark + 3])
+        if not 0 < start <= ready <= end <= rec[1]:
+            raise ValueError(f"Invalid {stage} E{expert} on AIV {vector}")
+        events.append((stage, "Vector", vector, f"Wait FIX E{expert}", start, ready))
+        if not returning or worker < 16:
+            events.append((stage, "Vector", vector, f"Part E{expert}", ready, end))
+        if returning and worker < 15:
+            posted = int(rec[mark + 3])
+            peer = worker + int(worker >= rank)
+            label = f"Submit E{expert}"
+            events.append(("Return", "Vector", vector, f"{label} · peer {peer}", end, posted))
+            events.append(("Return", "Peer", peer, label, end, posted))
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     if path.stat().st_size != len(STAGES) * 84 * 192 * 8:
@@ -144,8 +200,9 @@ def decode(path, case, bs, rank):
     parts = 0 if short_mix else int(activation[0, 2])
     if short_mix and not np.all(activation[:28, 2] == 1):
         raise ValueError(f"{path}: inconsistent short MIX markers")
-    waves = parts == 4
-    if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
+    stream = parts == 24
+    waves = parts == 4 or stream
+    if parts and (parts not in (4, 8, 24) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
@@ -191,7 +248,7 @@ def decode(path, case, bs, rank):
             mask[28:] = False
         rotation = 0
         starts = None
-        if waves and stage == "GMM2":
+        if waves and not stream and stage == "GMM2":
             # New traces store a layout marker. Older rotated traces can
             # be recognized when the last round has fewer than 28 columns.
             counts = records[:28, 2]
@@ -243,7 +300,7 @@ def decode(path, case, bs, rank):
                 names = ("Setup", "Handshake") if direct else ("Submit cut 3", "Quiet", "Wait return")
                 if fused_return:
                     ticks = [start, int(rec[2]), stop]
-                    names = ("Submit cut 3", "Exit")
+                    names = ("Submit E23" if stream else "Submit cut 3", "Exit")
                 for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Peer", peer, label, left, right))
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
@@ -343,6 +400,8 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, f"{label} · peer {peer}", left, right))
             elif short_mix and stage == "SwiGLU quant":
                 events.append((stage, "Vector", 2 * lane + 1, "Part 0", start, stop))
+            elif stream and (stage in GMM or stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
+                decode_expert_stream(events, stage, lane, rec, rank)
             elif stage in GMM:
                 decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather, short_mix, rotation, starts)
             elif waves and (stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
@@ -384,7 +443,7 @@ def decode(path, case, bs, rank):
                         events.append(("Return", "Vector", vector, f"Submit cut {wave} · peer {peer}", submitted, sent))
                         events.append(("Return", "Peer", peer, f"Submit cut {wave}", submitted, sent))
             elif waves and stage == "Return quant":
-                label = "Part + MTE return 3" if direct else "Part 3"
+                label = "Part E23" if stream else ("Part + MTE return 3" if direct else "Part 3")
                 events.append((stage, "Vector", lane, label, start, int(rec[2])))
                 barrier = "Wait return writers" if raw[STAGES.index("Dispatch"), 0, 30] else "Wait SyncAll"
                 events.append((stage, "Vector", lane, barrier, int(rec[2]), stop))

@@ -1213,6 +1213,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         const int first = base + e ? ends[base + e - 1] : 0;
         const int count = ends[base + e] - first;
         const int sendBase = base ? ends[base - 1] : 0;
+#ifdef DEEPEP_LIQUID_STATIC
+        // Merged remote prefixes live in the scale packet. The vacated
+        // prefix area stores 16 exclusive source-row ends per expert.
+        if (merged && local == 24 && slots == 448 * 8 && lane == 0) {
+            auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(wireQ) - 16 * experts;
+            rowEnds[16 * e + src] = row + count;
+        }
+#endif
         if (src == 15) {
             if (lane == 0) groupEnds[e] = row + count;
             // One warp per expert already sees all 16 source prefixes.
@@ -1603,9 +1611,8 @@ struct SendWindow {
     __gm__ aclshmemi_ubmem_info_t* memory;
     bool active;
     uint32_t next;
-    // Reserve space for four MIX ranges, two scale ranges, the last
-    // data and two ordered notifications, including queue wrap.
-    static constexpr uint32_t reserve = 16;
+    // Up to 24 expert ranges, two scale ranges and two ordered epochs.
+    static constexpr uint32_t reserve = 32;
 
     __aicore__ inline void Open(int peer)
     {
@@ -1683,7 +1690,8 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
     int total = 0;
     {
         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
-        const int first = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
+        const int first = gmm::ExpertStream(groups, w.local, w.slots, w.merged)
+            ? groups[gmm::streamExperts - 2] : gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
         if (owner < 15) {
             sender.Init(base, w, owner);
             total = ReadGmBypassDCache(sender.prefix + sender.begin + w.local - 1) - sender.first;
@@ -1868,7 +1876,11 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         const int offset = w.Return() + w.slots * w.width + sender.first * 4;
         auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
         const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
-        const int sentScales = early ? sender.sent : 0;
+        // The stream sends through expert 22, but its first notification
+        // covers the same 19 experts as the ordinary four-wave path.
+        const int sentScales = gmm::ExpertStream(groups, w.local, w.slots, w.merged)
+            ? ReadGmBypassDCache(sender.prefix + sender.begin + notifyEnd - 1) - sender.first
+            : (early ? sender.sent : 0);
         sender.Post(base, w, codes, total, true);
         sender.window.Push(base, offset + 4 * sentScales, ratio + 4 * sentScales, 4 * (total - sentScales), sender.peer);
         if (!early) PublishEpoch(base, w.rank, sender.peer, prefixReady);
@@ -2155,6 +2167,84 @@ __aicore__ inline void WaitProjection(int flag)
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(7);
     if constexpr (!ahead) AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(7);
 }
+
+// One AIV1 owns all rows for its peer, including the quantization writes.
+// A separate local owner handles this rank. The all-AIV writer barrier
+// is then unnecessary for intermediate return packets.
+__aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t* base,
+    __gm__ int64_t* ends, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+    __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
+    __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, __gm__ float* downChannels LIQUID_TRACE_PARAM)
+{
+    const int worker = get_block_idx();
+    const int peer = worker < 15 ? sender.peer : w.rank;
+    auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(base + 4096);
+#ifdef DEEPEP_LIQUID_TRACE
+    TraceSpan act(trace, TraceStage::ActivationQuant, worker);
+    TraceSpan ret(trace, TraceStage::ReturnQuant, blocks + worker);
+    asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
+#endif
+    for (int step = 0; step < streamExperts + streamLead - 1; ++step) {
+        if (step >= streamLead) {
+            const int e = step - streamLead;
+            const int mark = 3 + 4 * e;
+#ifdef DEEPEP_LIQUID_TRACE
+            ret.mark(mark);
+#endif
+            WaitProjection(downFlag + e % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+            ret.mark(mark + 1);
+#endif
+            int count = 0;
+            if (worker < 16) {
+                const int pos = 16 * e + peer;
+                const int begin = pos ? ReadGmBypassDCache(rowEnds + pos - 1) : 0;
+                const int end = ReadGmBypassDCache(rowEnds + pos);
+                count = end - begin;
+                row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
+                    index, begin, end, w.width, 0, 1);
+                SetFlag<HardEvent::MTE3_S>(6);
+                WaitFlag<HardEvent::MTE3_S>(6);
+            }
+#ifdef DEEPEP_LIQUID_TRACE
+            ret.mark(mark + 2);
+#endif
+            if (worker < 15) {
+                const int limit = sender.sent + count;
+                const bool notify = e + 1 == notifyEnd;
+                sender.Post(base, w, txQ, limit, notify);
+                if (notify) {
+                    const int offset = w.Return() + w.slots * w.width + sender.first * 4;
+                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + peer * w.slots);
+                    sender.window.Push(base, offset, ratio, limit * 4, peer);
+                    PublishEpoch(base, w.rank, peer, prefixReady);
+                    // The ordered notification advanced the SHMEM queue.
+                    sender.window.Open(peer);
+                }
+            }
+#ifdef DEEPEP_LIQUID_TRACE
+            ret.mark(mark + 3);
+#endif
+        }
+        if (step < streamExperts) {
+            const int mark = 3 + step * 3;
+#ifdef DEEPEP_LIQUID_TRACE
+            act.mark(mark);
+#endif
+            WaitProjection<true>(upFlag + step % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+            act.mark(mark + 1);
+#endif
+            const int begin = step ? ends[step - 1] : 0;
+            row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
+                scales, nullptr, begin, ends[step], 1280, worker, get_block_num(), w.width);
+            asc_sync_intra_arrive(PIPE_MTE3, activationFlag + step % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+            act.mark(mark + 2);
+#endif
+        }
+    }
+}
 #endif
 
 template <uint32_t banks>
@@ -2176,6 +2266,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int workers = get_block_num();
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
+    const bool stream = ExpertStream(ends, experts, w.slots, w.merged);
 #ifdef __DAV_C310_VEC__
     // Send the first complete experts of the second wave before quantizing
     // its remaining rows. Empty experts still advance the same event.
@@ -2260,6 +2351,11 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             // Return Quiet. GET queues have already retired before FC1.
             if (!w.merged) DrainDispatch(w, worker LIQUID_TRACE_ARG);
             sender.Init(base, w, worker);
+        }
+        if (stream) {
+            StreamEpilogue(sender, w, base, ends, dot, channels, rowScales, expertIds, smooth, codes, scales,
+                           txQ, txS, index, downChannels LIQUID_TRACE_ARG);
+            return;
         }
         // Finish SwiGLU for wave 2 before posting the first return.
         // Cube can issue FC2 for wave 0 as soon as FC1 wave 2 finishes.
@@ -2352,8 +2448,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // Only a shared third return needs this AIV0 to publish rows.
     // Post the empty contributions now and consume the events after
     // feeding weights. This keeps weight production off the wait path.
-    if (split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
-    const int emptyEnd = sendFlag + (shareReturn ? sharedWave : parts - 1);
+    if (!stream && split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
+    const int emptyEnd = stream ? activationFlag : sendFlag + (shareReturn ? sharedWave : parts - 1);
     for (int flag = headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_arrive(PIPE_MTE3, flag);
 #endif
@@ -2365,6 +2461,18 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     uint32_t sequence = 0;
     OpenRing<banks, true>();
+    if (stream) {
+        StreamGmm<banks>(up, reduce, ends, dot, sequence LIQUID_TRACE_ARG);
+#ifdef __DAV_C310_VEC__
+        FinishWeights<banks, true>(0, sequence * 2);
+#endif
+        CloseRing<banks, true>();
+#ifdef __DAV_C310_VEC__
+        for (int flag = headFlag; flag < emptyEnd; ++flag)
+            asc_sync_inter_wait(PIPE_MTE3, flag);
+#endif
+        return;
+    }
     // Derive the schedule from this rank's map on both Cube and AIV0.
     // The contiguous FC2 quotas require one M tile per expert and complete
     // experts at the 8, 14 and 19 boundaries. Other routes use round robin.

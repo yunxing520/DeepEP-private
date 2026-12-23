@@ -391,6 +391,174 @@ __aicore__ inline void PublishProjection(int flag)
 }
 #endif
 
+// All three lanes and the separate final-return kernel select the same
+// schedule from the local map. The wire protocol is unchanged on other ranks.
+__aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots, int merged)
+{
+    if (!merged || experts != 24 || slots != 448 * 8 || ends[24] != 450) return false;
+    bool balanced = true;
+#pragma unroll 4
+    for (int e = 0; e < 24; ++e) {
+        const int count = e + 1;
+        balanced &= ends[e] == 149 * count + (count < 8 ? count : 8);
+    }
+    return balanced;
+}
+
+constexpr int streamLead = 4;
+constexpr int streamExperts = 24;
+
+// The next ten FC1 columns rotate through all 28 cores. Assign each FC2
+// column to a different core, preferring the least work issued so far
+// (FC1 costs 15 K tiles, FC2 costs 5). Break ties by physical core ID.
+// The final four steps have only FC2. Total work is 190 or 195 K tiles.
+__aicore__ inline int DownColumn(int expert, int lane)
+{
+    constexpr uint32_t owners[streamExperts] = {
+        0xfc001ff, 0x03ffe30, 0xfffc001, 0xf003fce, 0x01fffc0, 0xfff0007,
+        0xc001fff, 0x0efff00, 0xffc003b, 0x000efff, 0x3f7fc00, 0xff000fd,
+        0x00bf3fc, 0x7fff000, 0xfc001ff, 0x007fff0, 0xfffc002, 0xf000eff,
+        0x03bffc0, 0xfff0007, 0xfff000b, 0x8fc0f3c, 0xfff3001, 0x000fffe
+    };
+    const uint32_t bit = 1U << lane;
+    return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
+}
+
+template <uint32_t banks, bool single>
+__aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
+    int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear)
+{
+    const uint32_t k = projection.k;
+    const uint32_t groups = k / tile;
+#ifdef __DAV_C310_CUBE__
+    auto* x = projection.input;
+    LoadActivation(x + row * k, k, m, sequence);
+#else
+    auto* packed = projection.packed;
+    auto* params = projection.params;
+    const uint32_t columns = projection.n / tile;
+    constexpr uint32_t halves = single ? 2 : 1;
+    constexpr uint32_t ahead = inputBanks<banks, single> - 1;
+    const uint32_t startTile = (e * columns + col) * groups;
+    // Keep a hot expert's shared weights across M tiles and waves.
+    const uint32_t expertBegin = e ? ends[e - 1] : 0;
+    const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
+                                                     : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+    // Carry the MIX prefetch queue across column and wave boundaries.
+    // Both projections have the same packed format. A pending bank
+    // only needs its sequence number to complete the UB-to-L1 copy.
+    const uint32_t firstHalf = sequence * halves;
+#pragma unroll 2
+    for (uint32_t p = 0; p < groups * halves; ++p) {
+        const uint32_t current = firstHalf + p;
+        LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
+        if (current >= firstPending + ahead) Produce<banks, single>(current - ahead);
+    }
+    sequence += groups;
+#endif
+#ifdef __DAV_C310_CUBE__
+    for (uint32_t g = 0; g < groups; ++g, ++sequence) {
+        if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
+        Consume<single>(k, m, sequence, g);
+    }
+    // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
+    // consumed the entire part, FC2 can overwrite exactly those rows.
+    const uint32_t stride = projection.stride;
+    asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
+        tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+        asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+#endif
+}
+
+// Keep one extra step of FIX work in flight. An empty lane arrives
+// without writing a column. Its paired AIV must still consume the signal.
+#ifdef __DAV_C310_CUBE__
+__aicore__ inline void ReleaseExpert(int flag)
+{
+    asc_sync_inter_wait(PIPE_FIX, flag);
+    asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, flag));
+}
+#endif
+
+template <uint32_t banks>
+__aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_t* ends,
+    __gm__ int32_t* dot, uint32_t& sequence LIQUID_TRACE_PARAM)
+{
+    const int lane = get_block_idx();
+#ifdef DEEPEP_LIQUID_TRACE
+#ifdef __DAV_C310_CUBE__
+    const int track = lane;
+#else
+    const int track = 28 + lane * 2;
+#endif
+    TraceSpan first(trace, TraceStage::Gmm1, track);
+    TraceSpan second(trace, TraceStage::Gmm2, track);
+    first.mark(173);
+#endif
+    for (int step = 0; step < streamExperts + streamLead; ++step) {
+        const int ready = step - streamLead;
+        const int upColumn = (lane + 28 - (step * 10) % 28) % 28;
+        const int downColumn = ready >= 0 ? DownColumn(ready, lane) : -1;
+        const int mark = 3 + step * 5;
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(mark);
+#endif
+#ifdef __DAV_C310_CUBE__
+        if (step == 0) WaitInput(headFlag);
+        if (step == 3) WaitInput(gatherFlag);
+        if (step == 8) WaitInput(gatherFlag + 1);
+        if (step == 14) WaitInput(gatherFlag + 2);
+        if (ready >= 0) {
+            // All AIV1s write disjoint rows. Join the 28 paired releases
+            // on Cube so AIV0 can continue supplying weights uninterrupted.
+            asc_sync_intra_wait(PIPE_S, PeerFlag(1, activationFlag + ready % streamLead));
+            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
+        }
+#endif
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(mark + 1);
+#endif
+        if (step < streamExperts && upColumn < 10) {
+            const int row = step ? ends[step - 1] : 0;
+            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, 0, true);
+#ifdef DEEPEP_LIQUID_TRACE
+            ++up.issued;
+#endif
+        }
+#ifdef __DAV_C310_CUBE__
+        if (step < streamExperts) asc_sync_inter_arrive(PIPE_FIX, upFlag + step % streamLead);
+        if (ready >= 0) asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+#endif
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(mark + 2);
+        asc_store_dev(first.record + mark + 3, static_cast<int64_t>(downColumn + 1));
+#endif
+        if (downColumn >= 0) {
+            const int row = ready ? ends[ready - 1] : 0;
+            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, 0, true);
+#ifdef DEEPEP_LIQUID_TRACE
+            ++down.issued;
+#endif
+        }
+#ifdef __DAV_C310_CUBE__
+        if (ready >= 0 && ready < streamExperts - 1) {
+            asc_sync_inter_arrive(PIPE_FIX, downFlag + ready % streamLead);
+        }
+        // AIV1 handles the preceding FC2 before publishing FC1 activation.
+        // This also retires each slot before its next generation is issued.
+        if (ready > 0) ReleaseExpert(downFlag + (ready - 1) % streamLead);
+        if (step > 0 && step <= streamExperts) ReleaseExpert(upFlag + (step - 1) % streamLead);
+#endif
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(mark + 4);
+#endif
+    }
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(first.record + 2, static_cast<int64_t>(up.issued));
+    asc_store_dev(second.record + 2, static_cast<int64_t>(down.issued));
+#endif
+}
+
 enum class Pass { Standalone, Up, Down };
 
 template <uint32_t banks, Pass pass>
@@ -400,20 +568,9 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
-    const uint32_t k = projection.k;
-    auto* x = projection.input;
-    auto* packed = projection.packed;
-    auto* params = projection.params;
     auto& task = projection.task;
     const uint32_t columns = n / tile;
-    const uint32_t groups = k / tile;
-#ifdef __DAV_C310_VEC__
-    constexpr uint32_t halves = single ? 2 : 1;
-    constexpr uint32_t ahead = inputBanks<banks, single> - 1;
-    // Standalone resets the ring for each projection. MIX has one sequence
-    // for both layers, including empty waves and partial final rows.
     const uint32_t firstPending = single ? 0 : sequence;
-#endif
 #ifdef DEEPEP_LIQUID_TRACE
     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
 #ifdef __DAV_C310_CUBE__
@@ -487,37 +644,10 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
                 LIQUID_TRACE_MARK(190);
                 gathering = false;
             }
-            LoadActivation(x + row * k, k, m, sequence);
 #else
-            const uint32_t startTile = (e * columns + col) * groups;
-            // Keep a hot expert's shared weights across M tiles and waves.
-            const uint32_t expertBegin = e ? ends[e - 1] : 0;
-            const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                                             : asc_load_l2_cache_mode::NOTALLOC_KEEP;
-            // Carry the MIX prefetch queue across column and wave boundaries.
-            // Both projections have the same packed format. A pending bank
-            // only needs its sequence number to complete the UB-to-L1 copy.
-            const uint32_t firstHalf = sequence * halves;
-#pragma unroll 2
-            for (uint32_t p = 0; p < groups * halves; ++p) {
-                const uint32_t current = firstHalf + p;
-                LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
-                if (current >= firstPending + ahead) Produce<banks, single>(current - ahead);
-            }
-            sequence += groups;
+            const uint32_t row = 0, m = 0;
 #endif
-#ifdef __DAV_C310_CUBE__
-            for (uint32_t g = 0; g < groups; ++g, ++sequence) {
-                if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
-                Consume<single>(k, m, sequence, g);
-            }
-            // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
-            // consumed the entire part, FC2 can overwrite exactly those rows.
-            const uint32_t stride = projection.stride;
-            asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
-                tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
-#endif
+            IssueColumn<banks, single>(projection, ends, dot, e, col, row, m, sequence, firstPending, linear);
 #ifdef DEEPEP_LIQUID_TRACE
             // At most ceil((256 + 40) * 16 / 28) = 170 tasks per lane.
             timer.mark(3 + projection.issued++);
