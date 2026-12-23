@@ -148,6 +148,7 @@ def decode(path, case, bs, rank):
     if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
+    mapped_pull = waves and raw[STAGES.index("Dispatch"), 0, 33] == -1
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
     mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
     direct = waves and not split_dispatch
@@ -247,6 +248,17 @@ def decode(path, case, bs, rank):
                 for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Peer", peer, label, left, right))
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
+            elif stage == "Dispatch" and mapped_pull:
+                peer = lane + int(lane >= rank)
+                if rec[33] != -1 or not 1 <= rec[31] <= 56:
+                    raise ValueError(f"{path}: invalid mapped source on peer {peer}")
+                ticks = [start, int(rec[9]), int(rec[11]), int(rec[10]), stop]
+                labels = ("Read prefix", "Map peer + wait packets", "Submit token IDs", "Wait token IDs")
+                if ticks != sorted(ticks):
+                    raise ValueError(f"{path}: non-monotonic source publication on peer {peer}")
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    events.append((stage, "Peer", peer, label, left, right))
+                    events.append((stage, "Vector", int(rec[31]) - 1, f"{label} · peer {peer}", left, right))
             elif stage in TRANSFERS:
                 peer = lane + int(lane >= rank)
                 ticks = [start, *map(int, rec[2:5]), stop]
@@ -443,6 +455,24 @@ def decode(path, case, bs, rank):
                             events.append(("Return", "Vector", lane, "Exit", scale_end, sent))
                             sent = scale_start
                         events.append(("Return", "Vector", lane, f"Submit cut {cut} · peer {peer}", ready, sent))
+            elif stage == "Gather" and mapped_pull:
+                vector = 2 * lane + 1
+                if rec[10]:
+                    ticks = [start, int(rec[10]), int(rec[11]), stop]
+                    labels = ("Pull expert 0", "Pull expert 1", "Pull expert 2")
+                    if ticks != sorted(ticks) or not ticks[2] <= rec[12] <= stop:
+                        raise ValueError(f"{path}: invalid expert pulls on AIV {vector}")
+                    for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                        events.append((stage, "Vector", vector, label, left, right))
+                else:
+                    events.append((stage, "Vector", vector, "Pull head", start, stop))
+                cursor = stop
+                for cut in range(3):
+                    begin, end = map(int, rec[2 + 2 * cut:4 + 2 * cut])
+                    if not cursor <= begin <= end:
+                        raise ValueError(f"{path}: invalid continuation pull on AIV {vector}")
+                    events.append((stage, "Vector", vector, f"Pull segment {cut}", begin, end))
+                    cursor = end
             elif stage == "Gather" and source_waits:
                 # A worker may acquire multiple sources while the DMA queue
                 # handles earlier runs. Show the scalar wait on that worker.

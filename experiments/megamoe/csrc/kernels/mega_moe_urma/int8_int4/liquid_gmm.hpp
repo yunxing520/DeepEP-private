@@ -396,7 +396,8 @@ enum class Pass { Standalone, Up, Down };
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
-    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false)
+    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false,
+    bool stagger = false)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -436,7 +437,10 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         if (wave == 0) WaitInput(headFlag);
         if (wave == 1 || wave == 2) WaitInput(gatherFlag + wave);
     }
-    const int head = pass == Pass::Up && !wave ? HeadRows(ends, experts) : 0;
+    // After a staggered release the next FC1 task on cores 0 and 1
+    // belongs to expert 2. It must wait for the rest of this wave too.
+    const int head = pass == Pass::Up && !wave
+        ? (stagger ? (get_block_idx() / 10 + 1) * 150 : HeadRows(ends, experts)) : 0;
     bool gathering = pass == Pass::Up && !wave;
 #endif
     if constexpr (single) LIQUID_TRACE_MARK(mark + 1);

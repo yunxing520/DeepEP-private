@@ -70,8 +70,8 @@ class UrmaPlan:
         # Active strides within the two regions, fixed boundary across graph replays.
         self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
         self.kernels = buf._runtime.kernels
-        # The grouped GETs need a dedicated send queue per peer.
-        self.hybrid = (self.kernels.fused and bs == 448 and self.local == 24 and
+        # Route metadata and return traffic use a dedicated queue per peer.
+        self.hybrid = (self.kernels.fused and bs == 448 and self.local == 24 and buf.hidden == 3840 and
                        os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic")
         self.small = bs in SMALL_BATCHES
         if self.kernels.fused:
@@ -132,8 +132,8 @@ class UrmaPlan:
         else:
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
-            # Own stripe in the symmetric inbox doubles as the GET source.
-            # Each peer's scale slice starts with a 32-word route header.
+            # The local stripe holds one activation and padded scale per token.
+            # The temporary scale buffer carries a 32-word route header and token IDs per peer.
             if send_in_pack:
                 dispatch_q = self.base + 4096 + 16 * experts * 4 + rank * slots * width
                 packed = None, scales.new_empty(slots + 16 * 32)
