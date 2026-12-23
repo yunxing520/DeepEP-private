@@ -65,7 +65,7 @@ def forward_spans(folder, count):
     return [times[i:i + CALLS] for i in range(0, len(times), CALLS)]
 
 
-def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache, loads, trace_output=None):
+def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache, loads, trace_output=None, paired=False):
     rank = dist.get_rank()
     h, _, local = SHAPES[case]
     buf.prepare(bs)
@@ -91,7 +91,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         prefetch()
 
     timer = buf.allocate_timer(bs=bs) if trace_output else None
-    count = DISCARD + 1 if trace_output else CALLS
+    count = DISCARD + 1 if trace_output and not paired else CALLS
 
     def forward():
         api.int8_int4_mega_moe(y, weights, buf, x=activation, timer=timer)
@@ -125,15 +125,17 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             check = dict(g64_mismatches=int((actual != g64).sum()),
                          g64_max_abs=float((actual.float() - g64.float()).abs().max()),
                          golden_sha256=load_g64().sha256)
-        if trace_output:
+        if trace_output or paired:
             errors = [None] * WORLD
             dist.all_gather_object(errors, mismatches)
             if any(errors):
                 raise RuntimeError(f'Trace mismatch {bs} {load} {errors}')
+        if trace_output:
             directory = trace_output / f'{case}-{bs}-{load}'
             directory.mkdir(parents=True, exist_ok=True)
             timer.cpu().numpy().tofile(directory / f'rank{rank:02d}.bin')
-            continue
+            if not paired:
+                continue
         records.append(dict(case=case, bs=bs, load=load, input_mode=INPUT_MODE, group_k=weights.w1.spec.group_k, route=profile,
                             mismatches=mismatches, golden_mode=GOLDEN_MODE, **check,
                             clock=windows, prefetch=prefetch.metadata(), backend=buf.last_launched_backend))
@@ -167,7 +169,50 @@ def collect_results(folder, records, output, library_hash, l2, icache):
             print('RESULT', *key, record['p50'], record['p95'], flush=True)
 
 
-def run_case(api, case, align, l2, icache, output, batches, loads, trace):
+def trace_check(api, buf, weights, case, references, smooth, align, l2, icache, output, repeats):
+    """Compare complete operator spans in the same graph benchmark and allocation."""
+    rank = dist.get_rank()
+    folder = output / 'profile' / f'rank{rank:02d}'
+    arms = 'ABBA' * repeats
+
+    def run():
+        for number, arm in enumerate(arms):
+            if rank == 0:
+                print('TRACE CHECK', number, arm, flush=True)
+            timer_output = output if arm == 'B' else None
+            measure(api, buf, weights, case, TRACE_BS, references, smooth, align,
+                    l2, icache, ('balanced',), trace_output=timer_output, paired=True)
+
+    profile_runner(run, str(folder), rank, level='Level0')
+    per_rank = [None] * WORLD
+    dist.all_gather_object(per_rank, forward_spans(folder, len(arms)))
+    if rank:
+        return
+    samples = {'A': [], 'B': []}
+    windows = []
+    for index, arm in enumerate(arms):
+        maxima = list(map(max, zip(*(r[index] for r in per_rank), strict=True)))
+        kept = maxima[DISCARD:]
+        samples[arm].extend(kept)
+        windows.append(dict(arm=arm, samples=kept, p50=statistics.median(kept)))
+    metrics = {}
+    for arm, values in samples.items():
+        metrics[arm] = dict(p50=statistics.median(values),
+                            p95=statistics.quantiles(values, n=100, method='inclusive')[94],
+                            count=len(values))
+    for arm, kernels in [('A', buf._runtime.kernels), ('B', buf._runtime.trace_kernels)]:
+        metrics[arm]['sha256'] = hashlib.sha256(Path(kernels.lib._name).read_bytes()).hexdigest()
+    errors = {key: 100 * (metrics['B'][key] / metrics['A'][key] - 1) for key in ('p50', 'p95')}
+    result = dict(case=case, bs=TRACE_BS, load='balanced', input_mode=INPUT_MODE,
+                  golden=GOLDEN_MODE, discarded_per_window=DISCARD, world=WORLD,
+                  protocol=os.environ.get('MEGA_PROTOCOL_SHA'), metrics=metrics,
+                  windows=windows, change_percent=errors,
+                  accepted=all(abs(error) <= 1 for error in errors.values()))
+    (output / 'trace-check.json').write_text(json.dumps(result, indent=2) + '\n')
+    print('TRACE OVERHEAD', metrics, errors, flush=True)
+
+
+def run_case(api, case, align, l2, icache, output, batches, loads, trace, check=0):
     rank = dist.get_rank()
     h, i, local = SHAPES[case]
     golden = load_g64() if GOLDEN_MODE != 'legacy' else None
@@ -183,6 +228,9 @@ def run_case(api, case, align, l2, icache, output, batches, loads, trace):
     buf = api.SymmBuffer(dist.group.WORLD, WORLD * local, 512, TOPK, h, i, mma_type='int8xint4',
                          quant_spec=weights.spec, schedule='static')
     try:
+        if check:
+            trace_check(api, buf, weights, case, (ref1, ref2), (m1, m2), align, l2, icache, output, check)
+            return
         library_hash = hashlib.sha256(Path(buf._runtime.kernels.lib._name).read_bytes()).hexdigest()
         for start in range(0, len(batches), 8):
             group = batches[start:start + 8]
@@ -221,7 +269,12 @@ def export_traces(output):
     directory = output / 'current' / f'case3-{TRACE_BS}-balanced'
     selected = [decode(directory / f'rank{rank:02d}.bin', None, None, rank) for rank in range(WORLD)]
     spans = [windows['Combine'][1] - windows['Route'][0] for windows, _ in selected]
-    view = snapshot(f'case3 · BS{TRACE_BS} · balanced', selected, spans.index(max(spans)))
+    title = f'case3 · BS{TRACE_BS} · balanced'
+    paired = output / 'current/trace-check.json'
+    if paired.exists():
+        errors = json.loads(paired.read_text())['change_percent']
+        title += f" · P50 {errors['p50']:+.3f}% · P95 {errors['p95']:+.3f}%"
+    view = snapshot(title, selected, spans.index(max(spans)))
     write_html(output / 'pipeline.html', [view])
 
 
@@ -338,6 +391,8 @@ def main():
     selection.add_argument('--full', action='store_true', help='128 performance cases, BS 1..16 and 32..512 step 32, balanced/P99')
     selection.add_argument('--bs', type=int, nargs='+', help='Profile selected batch sizes without per-core tracing')
     parser.add_argument('--skew', choices=TARGETS, help='Skewed load for quick or selected batches (default p90)')
+    selection.add_argument('--trace-check', type=int, choices=range(1, 9), metavar='CYCLES',
+                           help='Compare tracing off/on using ABBA cycles for case3 BS448 balanced')
     parser.add_argument('--prepare-only', action='store_true', help='Check routes and compile libraries offline')
     parser.add_argument('--golden', choices=('legacy', 'both', 'g64'), default=GOLDEN_MODE,
                         help='both verifies legacy and reports G64 differences. g64 requires exact G64 output')
@@ -346,6 +401,8 @@ def main():
     GOLDEN_MODE = args.golden
     if GOLDEN_MODE != 'legacy':
         load_g64()
+    if args.trace_check:
+        args.trace_only = True
     if args.trace_only and (args.no_trace or args.baseline or args.skew):
         parser.error('--trace-only uses only current case3 BS=448 balanced')
     if args.full and args.skew:
@@ -402,7 +459,10 @@ def main():
         for name, api in builds.items():
             for case in ('case3',) if args.trace_only else ('case3', 'case4'):
                 trace = name == 'current' and case == 'case3' and trace_enabled
-                run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
+                if args.trace_check:
+                    run_case(api, case, align, l2, icache, output / name, batches, loads, trace, args.trace_check)
+                else:
+                    run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
         dist.barrier()
         if rank == 0:
             print('EP16 PASS', 'G64' if GOLDEN_MODE == 'g64' else 'legacy', flush=True)
@@ -411,6 +471,8 @@ def main():
     if rank == 0:
         if args.trace_only:
             export_traces(output)
+            if args.trace_check and not json.loads((output / 'current/trace-check.json').read_text())['accepted']:
+                raise SystemExit('Trace overhead exceeds 1% at P50 or P95')
         else:
             publish(output, builds, trace_enabled, batches, loads)
 

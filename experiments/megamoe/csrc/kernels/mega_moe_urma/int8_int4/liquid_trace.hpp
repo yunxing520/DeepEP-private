@@ -11,12 +11,14 @@
 #define LIQUID_TRACE_SCOPE(stage, lane) liquid256::TraceSpan timer(trace, stage, lane)
 #define LIQUID_TRACE_MARK(index) timer.mark(index)
 
-// Opt-in device completion samples. Preserve the ordinary and legacy timer ABIs.
+// Extra storage is only present in the extended trace ABI.
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
 #define LIQUID_SAMPLE_PARAM , __gm__ int64_t* sample = nullptr
+#define LIQUID_PROBE_PARAM , bool probe = false
 #define LIQUID_SAMPLE_ARG(address) , address
 #else
 #define LIQUID_SAMPLE_PARAM
+#define LIQUID_PROBE_PARAM
 #define LIQUID_SAMPLE_ARG(address)
 #endif
 
@@ -29,14 +31,47 @@ enum class TraceStage {
 // Keep in sync with int4_urma.py. The AIC task count is bounded by
 // ceil((65536 / 256 + 40) * 16 / 28) for the two supported EP16 shapes.
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
-// One row per stripe and one K128 half per wave. Drain only in the diagnostic
-// build. Keep timestamp stores outside the measured vector function.
-template <AscendC::HardEvent event>
-__aicore__ inline int64_t SampleCompletion()
+// Per block: AIV0 issues at most 390 K128 halves. AIV1 processes
+// at most 13 activation rows and 150 return rows per expert. The final
+// kernel splits E23 over all 56 AIVs, at most three rows each.
+constexpr int detailStride = 4928;
+constexpr int activationOffset = 512;
+constexpr int activationWords = 24;
+constexpr int returnOffset = 1152;
+constexpr int returnWords = 160;
+constexpr int tailOffset = 4864;
+constexpr int tailWords = 8;
+static_assert(400 + 390 / 10 < activationOffset);
+static_assert(activationWords >= 4 + 13 + 1 && returnWords >= 4 + 150 + 1 && tailWords >= 4 + 3 + 1);
+static_assert(28 * detailStride <= 12 * 84 * 192);
+static_assert(activationOffset + 24 * activationWords <= returnOffset);
+static_assert(returnOffset + 23 * returnWords <= tailOffset);
+static_assert(tailOffset + 2 * tailWords <= detailStride);
+
+__aicore__ inline __gm__ int64_t* Detail(__gm__ int64_t* trace, int block)
 {
-    AscendC::SetFlag<event>(6);
-    AscendC::WaitFlag<event>(6);
-    return asc_get_system_cycle();
+    return trace + 12 * 84 * 192 + detailStride * block;
+}
+
+__aicore__ inline void Tick(__gm__ int64_t* address)
+{
+    asc_store_dev(address, asc_get_system_cycle());
+}
+
+// The enclosing span supplies the high bits. Store both VF issue
+// timestamps in a single GM write, including a possible 32-bit wrap.
+__aicore__ inline void RecordIssue(__gm__ int64_t* address, int64_t begin)
+{
+    const uint64_t end = asc_get_system_cycle();
+    asc_store_dev(address, static_cast<int64_t>((end << 32) | static_cast<uint32_t>(begin)));
+}
+
+// Use a single producer per expert for a fenced observation. The other
+// lanes retain their ordinary asynchronous dependencies.
+__aicore__ inline void FinishVector()
+{
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(6);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(6);
 }
 
 __aicore__ inline void SampleFix(__gm__ int64_t* sample)
@@ -73,6 +108,7 @@ struct TraceSpan {
 }  // namespace liquid256
 #else
 #define LIQUID_SAMPLE_PARAM
+#define LIQUID_PROBE_PARAM
 #define LIQUID_SAMPLE_ARG(address)
 #define LIQUID_TRACE_PARAM
 #define LIQUID_TRACE_HOST_PARAM

@@ -216,7 +216,7 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 }
 
 template <uint32_t banks, bool single>
-__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM)
+__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
 {
     const uint32_t producer = single ? sequence % 2 : get_subblockid();
     constexpr uint32_t outputs = outputBanks<banks, single>;
@@ -229,13 +229,15 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM)
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    int64_t drained = 0, readyAt = 0, expanded = 0, freeAt = 0;
-    if (sample) drained = SampleCompletion<AscendC::HardEvent::V_S>();
+    // The first half of column zero has sequence divisible by ten.
+    // Its input wait uses a separate word after the 390 packed issues.
+    if (probe) Tick(sample - sequence + 400 + sequence / 10);
 #endif
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    if (sample) readyAt = SampleCompletion<AscendC::HardEvent::V_S>();
+    if (probe) FinishVector();
+    const int64_t issuedAt = sample ? asc_get_system_cycle() : 0;
 #endif
     if constexpr (groupK == 64) {
         ExpandG64(input, output);
@@ -243,33 +245,16 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM)
         ExpandG256(input, output);
     }
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    if (sample) expanded = SampleCompletion<AscendC::HardEvent::V_S>();
+    if (probe) FinishVector();
+    if (sample) RecordIssue(sample, issuedAt);
 #endif
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
     // One credit protects the whole L1 tile. Both copies on AIV0 share
     // the same MTE3 queue and Cube returns the credit after the second read.
-#ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    if (sample) freeAt = SampleCompletion<AscendC::HardEvent::MTE3_S>();
-#endif
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
-#ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    if (sample) {
-        const int64_t slotAt = SampleCompletion<AscendC::HardEvent::MTE3_S>();
-        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
-        const int64_t copied = SampleCompletion<AscendC::HardEvent::MTE3_S>();
-        asc_store_dev(sample, drained);
-        asc_store_dev(sample + 1, readyAt);
-        asc_store_dev(sample + 2, expanded);
-        asc_store_dev(sample + 3, freeAt);
-        asc_store_dev(sample + 4, slotAt);
-        asc_store_dev(sample + 5, copied);
-    } else
-#endif
-    {
-        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
-    }
+    copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     const uint32_t ready = single ? PeerFlag(0, producer * 8 + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
@@ -277,11 +262,11 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM)
 // Only the last inputBanks-1 reads can still be pending. Consume those
 // banks before CloseRing reclaims the UB and waits on Cube's credits.
 template <uint32_t banks, bool single>
-__aicore__ inline void FinishWeights(uint32_t first, uint32_t end)
+__aicore__ inline void FinishWeights(uint32_t first, uint32_t end LIQUID_SAMPLE_PARAM)
 {
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     for (uint32_t p = end - first < ahead ? first : end - ahead; p < end; ++p) {
-        Produce<banks, single>(p);
+        Produce<banks, single>(p LIQUID_SAMPLE_ARG(sample ? sample + p : nullptr));
     }
 }
 
@@ -486,7 +471,9 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         const uint32_t current = firstHalf + p;
         LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
         if (current >= firstPending + ahead) {
-            Produce<banks, single>(current - ahead LIQUID_SAMPLE_ARG(p == ahead ? sample : nullptr));
+            Produce<banks, single>(current - ahead
+                LIQUID_SAMPLE_ARG(sample ? sample + (current - ahead) : nullptr)
+                LIQUID_SAMPLE_ARG(sample && col == 0 && p == ahead));
         }
     }
     sequence += groups;
@@ -529,6 +516,9 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     TraceSpan first(trace, TraceStage::Gmm1, track);
     TraceSpan second(trace, TraceStage::Gmm2, track);
     first.mark(173);
+#if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
+    asc_store_dev(first.record + 190, static_cast<int64_t>(1));
+#endif
 #endif
     for (int step = 0; step < streamExperts + streamLead; ++step) {
         const int ready = step - streamLead;
@@ -536,14 +526,13 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         const int downColumn = ready >= 0 ? DownColumn(ready, lane) : -1;
         const int mark = 3 + step * 5;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-        // Each lane issues at most one projection in a step. Sample the
-        // first K128 of each issued column in the unused GMM2 timeline.
-        auto* sample = second.record + 3 + 6 * step;
 #ifdef __DAV_C310_VEC__
-        asc_store_dev(sample, static_cast<int64_t>(0));
+        auto* sample = Detail(trace, lane);
+#else
+        __gm__ int64_t* sample = nullptr;
 #endif
 #endif
-#ifdef DEEPEP_LIQUID_TRACE
+#if defined(DEEPEP_LIQUID_TRACE) && (defined(__DAV_C310_CUBE__) || !defined(DEEPEP_LIQUID_TRACE_DETAIL))
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
@@ -560,7 +549,9 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
             asc_sync_inter_arrive(PIPE_MTE3, flag);
         }
 #endif
-#ifdef DEEPEP_LIQUID_TRACE
+#if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
+        if (step < streamExperts && upColumn < 10) first.mark(mark + 1);
+#elif defined(DEEPEP_LIQUID_TRACE)
         first.mark(mark + 1);
 #endif
         if (step < streamExperts && upColumn < 10) {
@@ -578,7 +569,9 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         // Only the 15 consumers of this expert need its activated rows.
         if (downColumn >= 0) WaitInput(activationFlag + ready % streamLead);
 #endif
-#ifdef DEEPEP_LIQUID_TRACE
+#if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
+        if (downColumn >= 0 || (step < streamExperts && upColumn < 10)) first.mark(mark + 2);
+#elif defined(DEEPEP_LIQUID_TRACE)
         first.mark(mark + 2);
         asc_store_dev(first.record + mark + 3, static_cast<int64_t>(downColumn + 1));
 #endif
@@ -598,7 +591,9 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         if (ready > 0) ReleaseExpert(downFlag + (ready - 1) % streamLead);
         if (step > 0 && step <= streamExperts) ReleaseExpert(upFlag + (step - 1) % streamLead);
 #endif
-#ifdef DEEPEP_LIQUID_TRACE
+#if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
+        if (downColumn >= 0) first.mark(mark + 4);
+#elif defined(DEEPEP_LIQUID_TRACE)
         first.mark(mark + 4);
 #endif
     }

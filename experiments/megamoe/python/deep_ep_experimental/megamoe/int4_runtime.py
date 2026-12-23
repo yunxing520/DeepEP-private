@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from .int4_compute import expert_forward, quantize_rows, reduce_slots
 from .int4_weights import Int4Weights, IntWeightSpec
+from .int4_native import TRACE_DETAIL
 from .validation import check_routing, collective_check
 
 if TYPE_CHECKING:
@@ -20,7 +21,7 @@ SHAPES = {"case3": (3840, 1280, 24), "case4": (4096, 1536, 40)}
 SMALL_BATCHES = range(1, 11)
 LARGE_BATCHES = range(448, 513)
 # One replay, 12 stages, 28 Cube + 56 vector lanes. See liquid_trace.hpp.
-TRACE_SHAPE = (12, 84, 192)
+TRACE_SHAPE = (24 if TRACE_DETAIL else 12, 84, 192)
 
 
 def check_batch(bs, capacity, *, schedule=None):

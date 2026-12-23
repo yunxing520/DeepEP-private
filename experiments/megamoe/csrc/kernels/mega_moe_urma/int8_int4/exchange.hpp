@@ -1719,8 +1719,8 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
     int total = 0;
     {
         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
-        const int first = gmm::ExpertStream(groups, w.local, w.slots, w.merged)
-            ? groups[gmm::streamExperts - 2] : gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
+        const bool stream = gmm::ExpertStream(groups, w.local, w.slots, w.merged);
+        const int first = stream ? groups[gmm::streamExperts - 2] : gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
         if (owner < 15) {
             sender.Init(base, w, owner);
             total = ReadGmBypassDCache(sender.prefix + sender.begin + w.local - 1) - sender.first;
@@ -1729,7 +1729,8 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
         }
         row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
             destinations, first, groups[w.local - 1], w.width, GetBlockIdx(), GetBlockNum(), -1
-            LIQUID_SAMPLE_ARG(timer.record + 32));
+            LIQUID_SAMPLE_ARG(stream ?
+                Detail(trace, owner / 2) + tailOffset + (owner % 2) * tailWords : nullptr));
         LIQUID_TRACE_MARK(2);
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
@@ -2344,15 +2345,15 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                 count = end - begin;
                 row_quant::ReturnRowsPipelined<false, true>(dot, downChannels, scales, expertIds, txQ, txS,
                     index, begin, end, w.width, 0, 1, e
-                    LIQUID_SAMPLE_ARG(e % 2 == 0 ? ret.record + 96 + (e / 2) * 8 : nullptr));
+                    LIQUID_SAMPLE_ARG(Detail(trace, worker) + returnOffset + e * returnWords));
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-                if (e % 2 == 0) ret.mark(101 + (e / 2) * 8);
+                Tick(Detail(trace, worker) + returnOffset + e * returnWords + 3);
 #endif
                 SetFlag<HardEvent::MTE3_S>(6);
                 WaitFlag<HardEvent::MTE3_S>(6);
             }
 #ifdef DEEPEP_LIQUID_TRACE
-            ret.mark(mark + 2);
+            if (worker < 16) ret.mark(mark + 2);
 #endif
             if (worker < 15) {
                 const int limit = sender.sent + count;
@@ -2368,7 +2369,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                 }
             }
 #ifdef DEEPEP_LIQUID_TRACE
-            ret.mark(mark + 3);
+            if (worker < 15) ret.mark(mark + 3);
 #endif
         }
         if (step < streamExperts) {
@@ -2388,7 +2389,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                 row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
                     scales, nullptr, begin, ends[step], 1280, worker - firstWorker,
                     get_block_num() - firstWorker, w.width
-                    LIQUID_SAMPLE_ARG(step % 2 == 0 ? act.record + 96 + (step / 2) * 8 : nullptr));
+                    LIQUID_SAMPLE_ARG(Detail(trace, worker) + activationOffset + step * activationWords));
             } else {
                 WaitProjection(upFlag + step % streamLead);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2401,7 +2402,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             if (DownColumn(step, worker) >= 0)
                 asc_sync_intra_arrive(PIPE_MTE3, activationFlag + step % streamLead);
 #ifdef DEEPEP_LIQUID_TRACE
-            act.mark(mark + 2);
+            if (worker >= firstWorker) act.mark(mark + 2);
 #endif
         }
     }
@@ -2642,7 +2643,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     if (stream) {
         StreamGmm<banks>(up, reduce, ends, dot, sequence LIQUID_TRACE_ARG);
 #ifdef __DAV_C310_VEC__
-        FinishWeights<banks, true>(0, sequence * 2);
+        FinishWeights<banks, true>(0, sequence * 2 LIQUID_SAMPLE_ARG(Detail(trace, worker)));
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        Tick(Detail(trace, worker) + sequence * 2);
+#endif
 #endif
         CloseRing<banks, true>();
 #ifdef __DAV_C310_VEC__

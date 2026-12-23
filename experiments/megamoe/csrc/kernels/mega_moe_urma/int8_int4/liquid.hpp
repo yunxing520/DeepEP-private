@@ -361,8 +361,7 @@ __aicore__ inline void ReturnRowsPipelined(
     const int limit = begin + (end - begin) * (worker + 1) / workers;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
     if (sample) {
-        asc_store_dev(sample, static_cast<int64_t>(0));
-        asc_store_dev(sample + 2, static_cast<int64_t>(0));
+        asc_store_dev(sample + 2, static_cast<int64_t>(limit - first));
     }
 #endif
     if (first == limit) {
@@ -411,24 +410,22 @@ __aicore__ inline void ReturnRowsPipelined(
             LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-            const bool measure = sample && source == first;
-            const int64_t queued = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+            auto* record = sample ? sample + 4 + (source - first) : nullptr;
+            const bool probe = record && source == first && (oneExpert ? get_block_idx() == 15 : worker == 28);
+            if (probe) Tick(sample + (oneExpert ? returnWords : tailWords) - 1);
 #endif
             WaitFlag<HardEvent::MTE2_V>(bank);
             WaitFlag<HardEvent::MTE3_V>(bank);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-            const int64_t started = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+            if (probe) FinishVector();
+            const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
             ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
                 reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-            if (measure) {
-                const int64_t ended = SampleCompletion<HardEvent::V_S>();
-                asc_store_dev(sample + 2, queued);
-                asc_store_dev(sample + 3, started);
-                asc_store_dev(sample + 4, ended);
-            }
+            if (probe) FinishVector();
+            if (record) RecordIssue(record, issuedAt);
 #endif
             SetFlag<HardEvent::V_MTE2>(bank);
             SetFlag<HardEvent::V_MTE3>(bank);
@@ -467,8 +464,7 @@ __aicore__ inline void ProjectRows(
     const int limit = begin + rows * (worker + 1) / workers;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
     if (sample) {
-        asc_store_dev(sample, static_cast<int64_t>(0));
-        asc_store_dev(sample + 2, static_cast<int64_t>(0));
+        asc_store_dev(sample + 2, static_cast<int64_t>(limit - first));
     }
 #endif
     if (first == limit) {
@@ -524,8 +520,9 @@ __aicore__ inline void ProjectRows(
         const float rowScale = rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-        const bool measure = sample && row == first;
-        const int64_t queued = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+        auto* record = sample ? sample + 4 + (row - first) : nullptr;
+        const bool probe = record && row == first && worker == 0;
+        if (probe) Tick(sample + activationWords - 1);
 #endif
         auto data = inputs.DeQue<int32_t>();
         auto out = outputs.AllocTensor<int8_t>();
@@ -533,17 +530,14 @@ __aicore__ inline void ProjectRows(
         auto* temp = reinterpret_cast<__ubuf__ float*>(values.GetPhyAddr());
         auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-        const int64_t started = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+        if (probe) FinishVector();
+        const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
         ProjectRow<stage>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
                           q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-        if (measure) {
-            const int64_t ended = SampleCompletion<HardEvent::V_S>();
-            asc_store_dev(sample + 2, queued);
-            asc_store_dev(sample + 3, started);
-            asc_store_dev(sample + 4, ended);
-        }
+        if (probe) FinishVector();
+        if (record) RecordIssue(record, issuedAt);
 #endif
         inputs.FreeTensor(data);
         outputs.EnQue(out);
@@ -552,6 +546,9 @@ __aicore__ inline void ProjectRows(
         DataCopyPad(gScales[target], ready[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
         outputs.FreeTensor(ready);
     }
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) Tick(sample + 3);
+#endif
     coefficients.FreeTensor(channel);
 }
 #endif

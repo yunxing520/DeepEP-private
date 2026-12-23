@@ -199,6 +199,15 @@ def decode_expert_stream(events, stage, lane, rec, rank):
         cursor = int(rec[0])
         for step in range(28):
             start, ready, middle, encoded, end = map(int, rec[3 + 5 * step:8 + 5 * step])
+            if not cube and rec[190] == 1:
+                # The matching Cube carries column ownership. Vector
+                # records only include the bounds of active columns.
+                if not middle:
+                    if encoded or (step < 24 and (core - 10 * step) % 28 < 10):
+                        raise ValueError(f"Missing vector work at step {step} on block {core}")
+                    continue
+                start = ready = ready or middle
+                end = end or middle
             if not cursor <= start <= ready <= middle <= end <= rec[1]:
                 raise ValueError(f"Invalid stream step {step} on {track} {number}")
             issued = middle
@@ -238,9 +247,11 @@ def decode_expert_stream(events, stage, lane, rec, rank):
     for expert in range(23 if returning else 24):
         mark = 3 + stride * expert
         start, ready, end = map(int, rec[mark:mark + 3])
+        skipped = not returning and rec[191] == 12 and worker < 16 and expert >= 4
+        if not end and (skipped or (returning and worker >= 16)):
+            end = ready
         if not 0 < start <= ready <= end <= rec[1]:
             raise ValueError(f"Invalid {stage} E{expert} on AIV {vector}")
-        skipped = not returning and rec[191] == 12 and worker < 16 and expert >= 4
         dependency = "Wait FIX" if returning or skipped else "Queue FIX dependency"
         events.append((stage, "Vector", vector, f"{dependency} E{expert}", start, ready))
         if skipped:
@@ -255,11 +266,104 @@ def decode_expert_stream(events, stage, lane, rec, rank):
             events.append(("Return", "Peer", peer, label, end, posted))
 
 
+def issue_pair(word, origin):
+    """Recover two modulo-2**32 ticks relative to this kernel launch."""
+    mask = (1 << 32) - 1
+    first = origin + ((int(word) - origin) & mask)
+    last = first + (((int(word) >> 32) - first) & mask)
+    return first, last
+
+
+def split_stream_detail(events, records):
+    """Split scalar issue, queue dependencies and blocking completion events."""
+    result = []
+    pending = [[] for _ in range(28)]
+    offsets = [0] * 28
+
+    def span(stage, vector, name, left, right):
+        if left > right:
+            raise ValueError(f"Reversed {stage} / {name} on AIV {vector}")
+        if left < right:
+            result.append((stage, "Vector", vector, name, left, right))
+
+    def weights(block, jobs, start, stop):
+        vector = block * 2
+        cursor = start
+        for layer, expert, half in jobs:
+            pos = offsets[block]
+            begin, end = issue_pair(records[block, pos], start)
+            label = f"{expert} · K{half}"
+            queued = int(records[block, 400 + pos // 10]) if half == 0 else 0
+            span(layer, vector, f"Weight DMA / dependencies {label}", cursor, queued or begin)
+            if queued:
+                span(layer, vector, f"Wait weight inputs / prior vector {label}", queued, begin)
+            name = "VF INT4 expand sample" if queued else "Enqueue INT4"
+            span(layer, vector, f"{name} {label}", begin, end)
+            cursor = end
+            offsets[block] += 1
+        span(layer, vector, f"Publish L1 {expert}", cursor, stop)
+
+    for stage, track, vector, label, start, stop in events:
+        if track != "Vector" or not label.startswith(("Part E", "Dequant ")):
+            result.append((stage, track, vector, label, start, stop))
+            continue
+        block = vector // 2
+        expert = label.split()[-1]
+        if stage in GMM:
+            # Four input banks. The next column services the preceding
+            # column's final three K128 halves before consuming its own.
+            jobs = pending[block]
+            count = 30 if stage == "GMM1" else 10
+            jobs.extend((stage, expert, half) for half in range(count))
+            weights(block, jobs[:-3], start, stop)
+            pending[block] = jobs[-3:]
+            continue
+        index = int(expert[1:])
+        if stage == "SwiGLU quant":
+            offset, capacity = 512 + 24 * index, 24
+        elif index == 23:
+            offset, capacity = 4864 + 8 * (vector % 2), 8
+        else:
+            offset, capacity = 1152 + 160 * index, 160
+        rec = records[block, offset:offset + capacity]
+        fix, ready, count, drain = map(int, rec[:4])
+        if not 0 <= count <= len(rec) - 5:
+            raise ValueError(f"Invalid row count {count} for {stage} {expert} on AIV {vector}")
+        cursor = start
+        if stage == "SwiGLU quant" and count:
+            span(stage, vector, f"Prefetch {expert}", start, fix)
+            span(stage, vector, f"Wait FIX completion {expert}", fix, ready)
+            cursor = ready
+        for row, word in enumerate(rec[4:4 + count]):
+            begin, end = issue_pair(word, start)
+            queued = int(rec[-1]) if row == 0 else 0
+            span(stage, vector, f"Row DMA / dependencies {expert}", cursor, queued or begin)
+            if queued:
+                span(stage, vector, f"Wait row inputs / prior vector {expert}", queued, begin)
+            name = "VF row sample" if queued else "Enqueue VF"
+            span(stage, vector, f"{name} {expert} · row {row}", begin, end)
+            cursor = end
+        span(stage, vector, f"Publish rows {expert}", cursor, drain or stop)
+        if drain:
+            name = "Drain return stores" if stage == "Return quant" else "Release activation"
+            span(stage, vector, f"{name} {expert}", drain, stop)
+    for block, jobs in enumerate(pending):
+        offset = offsets[block]
+        if len(jobs) != 3 or offset + 3 not in (380, 390):
+            raise ValueError(f"Incomplete weight queue for block {block}")
+        finish = int(records[block, offset + 3])
+        first, _ = issue_pair(records[block, offset], finish - (1 << 31))
+        weights(block, jobs, first, finish)
+    return result
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
-    if path.stat().st_size != len(STAGES) * 84 * 192 * 8:
+    size = len(STAGES) * 84 * 192
+    if path.stat().st_size not in (size * 8, size * 16):
         raise ValueError(f"{path}: unexpected timer buffer size")
-    raw = np.fromfile(path, dtype="<i8").reshape(len(STAGES), 84, 192)
+    words = np.fromfile(path, dtype="<i8")
+    raw = words[:size].reshape(len(STAGES), 84, 192)
     if case is not None:
         local, first, second = {"case3": (24, 10, 15), "case4": (40, 12, 16)}[case]
         tasks = {"GMM1": first * min(local, bs * 8), "GMM2": second * min(local, bs * 8)}
@@ -485,6 +589,9 @@ def decode(path, case, bs, rank):
             elif short_mix and stage == "SwiGLU quant":
                 events.append((stage, "Vector", 2 * lane + 1, "Part 0", start, stop))
             elif stream and (stage in GMM or stage == "SwiGLU quant" or (stage == "Return quant" and lane >= 56)):
+                if stage == "GMM1" and lane >= 28 and rec[190] == 1:
+                    rec = rec.copy()
+                    rec[6:143:5] = records[(lane - 28) // 2, 6:143:5]
                 decode_expert_stream(events, stage, lane, rec, rank)
             elif stage in GMM:
                 decode_gmm(events, stage, lane, rec, tasks[stage], mix_gather, short_mix, rotation, starts)
@@ -603,7 +710,7 @@ def decode(path, case, bs, rank):
                     events.append((stage, "Vector", vector, "Copy local tail", int(rec[2]), int(rec[3])))
                     for group, first in enumerate((3, 6, 9, 14, 19)):
                         left, right = map(int, rec[60 + 2 * group:62 + 2 * group])
-                        label = f"Wait GET E{first}"
+                        label = f"Wait GET E{first}" if lane < 15 else f"Queue GET dependency E{first}"
                         if lane < 15:
                             peer = lane + int(lane >= rank)
                             events.append((stage, "Peer", peer, label, left, right))
@@ -742,12 +849,16 @@ def decode(path, case, bs, rank):
             raise ValueError(f"{path}: inconsistent stage order at {stage}")
         windows[stage] = (begin, following)
     if stream and raw[STAGES.index("GMM1"), 0, 191] == 8:
-        events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
+        if len(words) > size:
+            events = split_stream_detail(events, words[size:size + 28 * 4928].reshape(28, 4928))
+        else:
+            events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
     return windows, events
 
 
 ENGINE_KINDS = ("AIC", "AIV0", "AIV1")
 COLORS = {
+    "enqueue": "rail_animation", "queue": "rail_response",
     "vf": "good", "mixed": "generic_work",
     "compute": "good", "dequant": "rail_animation", "transfer": "rail_response",
     "wait": "thread_state_iowait", "drain": "thread_state_runnable", "gap": "thread_state_uninterruptible",
@@ -756,11 +867,15 @@ COLORS = {
 
 
 def activity(stage, label):
+    if label.startswith("Enqueue "):
+        return "enqueue"
+    if label.startswith(("Queue ", "Row DMA", "Weight DMA", "Publish ", "Prefetch ")):
+        return "queue"
     if label.startswith("Empty"):
         return "empty"
     if label.startswith(("Wait", "Quiet", "Reuse", "Handshake")):
         return "wait"
-    if label == "VF INT4 expand sample":
+    if label.startswith("VF INT4 expand sample"):
         return "dequant"
     if label.startswith("VF "):
         return "vf"
@@ -903,7 +1018,7 @@ def validate_timings(data):
 
 def export(directory):
     data = json.loads((directory / "samples.json").read_text())
-    if data["world"] != 16 or data["clocks_per_us"] != CYCLES_PER_US or data["shape"] != [12, 84, 192]:
+    if data["world"] != 16 or data["clocks_per_us"] != CYCLES_PER_US or data["shape"] not in ([12, 84, 192], [24, 84, 192]):
         raise ValueError("Unsupported trace layout")
     overhead = validate_timings(data)
     last = []

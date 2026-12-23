@@ -21,11 +21,11 @@ i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px
 <main><div id="legend"></div><div id="panel"><div id="axis"></div><div id="plot"></div></div>
 <div id="timing"></div>
 <div id="status" aria-live="polite"></div>
-<small>每组依次为 AIC、AIV0、AIV1。各 rank 按本地起点对齐。悬停查看区间，点击固定，双击解除。灰色表示该逻辑核没有打点覆盖，硬件可能仍在执行已提交的指令。向量抽样使用硬件事件确认完成，包含事件开销。未拆分区间可含等待，详细模式会扰动流水。</small></main>
+<small>每组依次为 AIC、AIV0、AIV1。各 rank 按本地起点对齐。悬停查看区间，点击固定，双击解除。灰色表示该逻辑核没有打点覆盖，硬件可能仍在执行已提交的指令。向量提交记录标量发射区间，可能包含队列反压。硬件事件确认的等待和排空单列。不同流水线可以并行，提交时长不能代表向量单元的纯运算时长。</small></main>
 <script>
 const data = /*TRACE_DATA*/;
 const $ = id => document.getElementById(id);
-const colors = {compute:['计算提交','#1365b2'],dequant:['INT4 展开抽样','#008260'],vf:['激活及量化抽样','#278341'],mixed:['计算、搬运及等待未拆分','#468799'],transfer:['搬运与发送','#7555ad'],wait:['等待与同步','#c46217'],drain:['流水排空','#986878'],scope:['阶段范围','#526c89'],empty:['空任务','#acb9c7'],gap:['空闲 / 未覆盖','#e1e7ee']};
+const colors = {enqueue:['向量提交','#007c69'],queue:['搬运与依赖提交','#8362af'],compute:['计算提交','#1365b2'],dequant:['INT4 展开抽样','#008260'],vf:['激活及量化抽样','#278341'],mixed:['计算、搬运及等待未拆分','#468799'],transfer:['搬运与发送','#7555ad'],wait:['等待与同步','#c46217'],drain:['流水排空','#986878'],scope:['阶段范围','#526c89'],empty:['空任务','#acb9c7'],gap:['空闲 / 未覆盖','#e1e7ee']};
 function element(parent,cls,text='') {
   const item=document.createElement('div'); item.className=cls; item.textContent=text;
   parent.appendChild(item); return item;
