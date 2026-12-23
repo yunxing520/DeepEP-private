@@ -217,7 +217,31 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if fused_return and stage == "Combine":
+            if fused_return and stage == "Combine" and rec[9] == -1:
+                count = int(rec[10])
+                if not 8 <= count <= 16:
+                    raise ValueError(f"{path}: invalid token count on AIV {lane}")
+                cursor = int(rec[2])
+                events.append((stage, "Vector", lane, "Read routing", start, cursor))
+                for i in range(count):
+                    left, right, tag = map(int, rec[16 + 3 * i:19 + 3 * i])
+                    kind, row = divmod(tag, 8)
+                    if not 0 <= kind <= 2 or not cursor <= left <= right:
+                        raise ValueError(f"{path}: invalid token span on AIV {lane}")
+                    label = ("prefix", "remainder", "full")[kind]
+                    events.append((stage, "Vector", lane, "Wait tokens / scan", cursor, left))
+                    events.append((stage, "Vector", lane, f"TopK {label} · token {lane + 56 * row}", left, right))
+                    cursor = right
+                ticks = [cursor, *map(int, rec[5:9]), stop]
+                labels = ("Exit scan", "Drain stores", "Wait return", "Quiet", "Exit")
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    if lane >= 15 and label in ("Wait return", "Quiet"):
+                        label = "Exit"
+                    events.append((stage, "Vector", lane, label, left, right))
+                    if lane < 15 and label in ("Wait return", "Quiet"):
+                        peer = lane + int(lane >= rank)
+                        events.append(("Return", "Peer", peer, label, left, right))
+            elif fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[2:9]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: inconsistent fused reduction on AIV {lane}")

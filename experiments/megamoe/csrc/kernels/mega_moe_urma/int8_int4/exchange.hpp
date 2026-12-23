@@ -1845,9 +1845,9 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 }
 #endif
 
-// A prefix notification covers the first notifyEnd local experts. Reduce
-// an available leading run of TopK entries in original order, keeping its
-// FP32 sum in UB. Rows without a complete prefix use the one-pass path.
+// A token depends on the sources of its own expert slots. Bits 0..15
+// require this epoch's prefix (codes and scales), 16..31 the whole peer.
+// The local result is visible after PrepareLastReturn's producer fence.
 extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     __gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
@@ -1887,7 +1887,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     // The eight tokens owned by each lane need two 256-byte UB blocks
     // for the expert IDs and the positions in the packed inbox.
     static_assert(448 == blocks * 8);
-    constexpr int partials = 1024;
+    constexpr int partials = 2048;
     constexpr int arena = partials + 8 * width * sizeof(float);
     constexpr int bankBytes = 10 * width + 512;
     constexpr int banks = 2;
@@ -1899,7 +1899,14 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     LocalTensor<int32_t> positions(TPosition::VECCALC, 256, 64);
     const int laneBegin = owner;
     constexpr int laneStride = blocks;
-    int cuts[8];
+    LocalTensor<uint64_t> epochs(TPosition::VECCALC, 512, 16 * 4);
+    LocalTensor<uint64_t> signals(TPosition::VECCALC, 1024, 16 * 8);
+    static_assert(signalStride == 128 && returnSignal == 80 && prefixReady == 112);
+    GlobalTensor<uint64_t> incoming;
+    incoming.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(base + headSignal));
+    incoming.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    uint32_t needs[8], prefix[8];
+    uint32_t sources = 0;
     {
         GlobalTensor<int32_t> experts, packed;
         experts.SetGlobalBuffer(ids + laneBegin * 8);
@@ -1907,17 +1914,24 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         const DataCopyParams gather{8, 1, static_cast<uint16_t>(laneStride - 1), 0};
         DataCopy(targets, experts, gather);
         DataCopy(positions, packed, gather);
+        GlobalTensor<uint64_t> local;
+        local.SetGlobalBuffer(LocalEpoch(base, 0));
+        DataCopy(epochs, local, {16, 1, 3, 0});
         SetFlag<HardEvent::MTE2_S>(7);
         WaitFlag<HardEvent::MTE2_S>(7);
         for (int i = 0; i < 8; ++i) {
-            bool ready = src.valid == w.slots;
+            uint32_t mask = 0;
 #pragma unroll
-            for (int slot = 0; slot < prefixSlots; ++slot) {
-                const int expert = targets.GetValue(i * 8 + slot);
-                ready &= static_cast<uint32_t>(expert) < 384 &&
-                         (expert % 24 < notifyEnd || expert / 24 == w.rank);
+            for (int slot = 0; slot < 8; ++slot) {
+                const uint32_t expert = targets.GetValue(i * 8 + slot);
+                const uint32_t peer = expert / 24;
+                if (peer < 16 && peer != w.rank) {
+                    mask |= 1U << (peer + (expert % 24 < notifyEnd ? 0 : 16));
+                }
+                if (slot + 1 == prefixSlots) prefix[i] = mask;
             }
-            cuts[i] = ready ? prefixSlots : 0;
+            needs[i] = mask;
+            sources |= mask;
         }
     }
     auto* rows = reinterpret_cast<__ubuf__ const int32_t*>(positions.GetPhyAddr());
@@ -1926,48 +1940,64 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         SetFlag<HardEvent::MTE3_V>(b);
     }
     int issued = 0;
-#ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 9, static_cast<int64_t>(prefixSlots));
-    int prefixRows = 0;
-    for (int i = 0; i < 8; ++i) prefixRows += cuts[i] != 0;
-    asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
-#endif
+    uint32_t pending = 0xff;
+    uint32_t partialRows = 0;
+    uint32_t arrived = 0;
     LIQUID_TRACE_MARK(2);
-    // Phase 0 consumes the notified prefix. Phase 1 completes each
-    // token in TopK order, reusing the two local DMA buffers.
-    for (int phase = 0; phase < 2; ++phase) {
-        if (owner < 15) {
-            const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
-            const int signal = phase ? returnSignal : prefixReady;
-            MegaMoeUrma::WaitStartAtLeast(base + sender.peer * signalStride + signal, sequence);
+    while (pending) {
+        // One strided read captures all peer flags. Refresh only between
+        // passes. No AIV needs to wait for another AIV's token sources.
+        const uint32_t missing = sources & ~arrived;
+        if (missing) {
+            SetFlag<HardEvent::S_MTE2>(7);
+            WaitFlag<HardEvent::S_MTE2>(7);
+            DataCopy(signals, incoming, {16, 2, 2, 0});
+            SetFlag<HardEvent::MTE2_S>(7);
+            WaitFlag<HardEvent::MTE2_S>(7);
+            for (int peer = 0; peer < 16; ++peer) {
+                const uint32_t bit = 1U << peer;
+                if (!(missing & (bit | (bit << 16)))) continue;
+                const uint64_t epoch = epochs.GetValue(peer * 4);
+                if (signals.GetValue(peer * 8 + (returnSignal - headSignal) / 8) >= epoch) {
+                    arrived |= bit | (bit << 16);
+                } else if (signals.GetValue(peer * 8 + (prefixReady - headSignal) / 8) >= epoch) {
+                    arrived |= bit;
+                }
+            }
+            SetFlag<HardEvent::S_MTE2>(7);
+            WaitFlag<HardEvent::S_MTE2>(7);
         }
-        SetFlag<HardEvent::S_MTE3>(6);
-        WaitFlag<HardEvent::S_MTE3>(6);
-        asc_sync_inter_arrive(PIPE_MTE3, 1 + phase);
-        asc_sync_inter_wait(PIPE_S, 1 + phase);
-        SetFlag<HardEvent::S_MTE2>(7);
-        WaitFlag<HardEvent::S_MTE2>(7);
-        LIQUID_TRACE_MARK(3 + phase * 2);
-        if (phase) PipeBarrier<PIPE_V>();
+        const uint32_t prior = partialRows;
         for (int i = 0; i < 8; ++i) {
-            const int cut = cuts[i];
-            if (!phase && !cut) continue;
+            const uint32_t bit = 1U << i;
+            if (!(pending & bit)) continue;
+            const bool finish = !(needs[i] & ~arrived);
+            const int cut = (prior & bit) ? prefixSlots : 0;
+            if (!finish && (cut || src.valid != w.slots || (prefix[i] & ~arrived))) continue;
+#ifdef DEEPEP_LIQUID_TRACE
+            if (!issued) LIQUID_TRACE_MARK(3);
+            LIQUID_TRACE_MARK(16 + 3 * issued);
+            asc_store_dev(timer.record + 18 + 3 * issued, static_cast<int64_t>(i + (finish ? cut ? 8 : 16 : 0)));
+#endif
             const int token = laneBegin + i * laneStride;
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
             LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
             WaitFlag<HardEvent::V_MTE2>(bank);
-            const int current = FetchContributions(src, token, codes, phase ? cut : 0, phase ? 8 : cut, rows + i * 8);
+            const int current = FetchContributions(src, token, codes, cut, finish ? 8 : prefixSlots, rows + i * 8);
             SetFlag<HardEvent::MTE2_V>(bank);
             WaitFlag<HardEvent::MTE2_V>(bank);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
             auto* row = partial + i * width;
-            if (!phase) {
+            if (!finish) {
                 CombineRow<false, 0, prefixSlots>(q, nullptr, current, width, row);
                 SetFlag<HardEvent::V_MTE2>(bank);
+                partialRows |= bit;
+                LIQUID_TRACE_MARK(17 + 3 * (issued - 1));
                 continue;
             }
+            pending &= ~bit;
             WaitFlag<HardEvent::MTE3_V>(bank);
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
             if (cut) {
@@ -1982,12 +2012,24 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             WaitFlag<HardEvent::V_MTE3>(bank);
             DataCopy(dst[token * w.width], out, width);
             SetFlag<HardEvent::MTE3_V>(bank);
+            LIQUID_TRACE_MARK(17 + 3 * (issued - 1));
         }
-        LIQUID_TRACE_MARK(4 + phase * 2);
+        if (partialRows != prior) PipeBarrier<PIPE_V>();
     }
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(timer.record + 9, static_cast<int64_t>(-1));
+    asc_store_dev(timer.record + 10, static_cast<int64_t>(issued));
+#endif
+    LIQUID_TRACE_MARK(5);
     for (int b = 0; b < banks; ++b) {
         WaitFlag<HardEvent::V_MTE2>(b);
         WaitFlag<HardEvent::MTE3_V>(b);
+    }
+    LIQUID_TRACE_MARK(6);
+    if (owner < 15 && !(arrived & (1U << (16 + sender.peer)))) {
+        // Retire even empty edges before a later graph reuses this epoch.
+        const uint64_t epoch = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
+        MegaMoeUrma::WaitStartAtLeast(base + sender.peer * signalStride + returnSignal, epoch);
     }
     LIQUID_TRACE_MARK(7);
     if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
