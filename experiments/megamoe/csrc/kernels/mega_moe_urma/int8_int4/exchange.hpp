@@ -30,6 +30,7 @@ extern "C" int liquid_standalone_slots(int local)
 constexpr int pushedExperts = 14;
 constexpr int readPlanOffset = 1536;
 constexpr int pullBit = 1 << 30;
+constexpr int lastReturnExpert = 19;
 
 struct Wire {
     int rank;
@@ -94,7 +95,7 @@ constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
 constexpr int prefixReady = 112;
-constexpr int notifyEnd = 19;
+constexpr int notifyEnd = lastReturnExpert;
 constexpr int prefixSlots = 4;
 static_assert(prefixReady + sizeof(uint64_t) <= signalStride);
 constexpr int middleSignal = 88;
@@ -1213,6 +1214,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         const int first = base + e ? ends[base + e - 1] : 0;
         const int count = ends[base + e] - first;
         const int sendBase = base ? ends[base - 1] : 0;
+#ifdef DEEPEP_LIQUID_STATIC
+        // Merged packets carry all remote prefixes in the scale region.
+        // Reuse the vacant prefix region for exclusive group ends, so
+        // return workers can quantize contiguous rows of a single expert.
+        if (merged && e >= lastReturnExpert - 1 && (src & 3) == 3 && lane == 0) {
+            auto* groupLimits = reinterpret_cast<__gm__ int32_t*>(wireQ) - 16 * experts;
+            groupLimits[4 * e + src / 4] = row + count;
+        }
+#endif
         if (src == 15) {
             if (lane == 0) groupEnds[e] = row + count;
             // One warp per expert already sees all 16 source prefixes.
@@ -1673,12 +1683,53 @@ struct ReturnPeer {
     }
 };
 
+// Keep the twelve cross-group QP owners in the fast team. Each of the
+// five experts has three workers per remote group. The three local QP
+// owners split one local group slice, then eight lanes split four more.
+constexpr int localWriterFlag = 3;  // Combine uses flags 1 and 2.
+__aicore__ inline bool LocalReturnWorker(int owner, int rank)
+{
+    const int first = rank & ~3;
+    return owner >= 48 || (owner >= first && owner < first + 3);
+}
+
+__aicore__ inline void QuantizeReturnGroup(__gm__ uint8_t* base, int rank, int owner,
+    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+    __gm__ int32_t* destinations, __gm__ int8_t* codes, __gm__ float* scales, int width)
+{
+    const bool local = LocalReturnWorker(owner, rank);
+    const int home = rank / 4;
+    int expert, group, lane, workers;
+    if (local) {
+        group = home;
+        expert = owner < 15 ? lastReturnExpert : lastReturnExpert + 1 + (owner - 48) / 2;
+        lane = owner < 15 ? owner - 4 * home : owner % 2;
+        workers = owner < 15 ? 3 : 2;
+    } else {
+        const int remote = owner < 4 * home ? owner : owner - 3;
+        expert = lastReturnExpert + remote / 9;
+        group = (home + 1 + (remote / 3) % 3) % 4;
+        lane = remote % 3;
+        workers = 3;
+    }
+    auto* limits = reinterpret_cast<__gm__ int32_t*>(base + 4096) + 4 * expert + group;
+    const int begin = ReadGmBypassDCache(limits - 1);
+    const int end = ReadGmBypassDCache(limits);
+    // Capture both bounds before a faster peer can reuse prefix storage.
+    // Arrive on the opposite team's event without delaying its senders.
+    SetFlag<HardEvent::S_MTE3>(6);
+    WaitFlag<HardEvent::S_MTE3>(6);
+    asc_sync_inter_arrive(PIPE_MTE3, local ? 0 : localWriterFlag);
+    row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
+        destinations, begin, end, width, lane, workers);
+}
+
 // The last FC2 stripe is produced by all AIVs. Read the peer's packet
 // header before the barrier: a later dispatch may use a different stride.
 __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, __gm__ uint8_t* base,
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int64_t* groups, __gm__ int32_t* destinations, __gm__ int8_t* codes, __gm__ float* scales
-    LIQUID_TRACE_PARAM)
+    LIQUID_TRACE_PARAM, bool prioritizeCross = false)
 {
     int total = 0;
     {
@@ -1690,13 +1741,19 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
             sender.sent = ReturnPrefix(sender.prefix, expertIds, destinations, sender.first,
                                        sender.begin, sender.peer, w.slots, first);
         }
-        row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
-            destinations, first, groups[w.local - 1], w.width);
+        if (prioritizeCross) {
+            QuantizeReturnGroup(base, w.rank, owner, dot, channels, rowScales, expertIds,
+                destinations, codes, scales, w.width);
+        } else {
+            row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
+                destinations, first, groups[w.local - 1], w.width);
+        }
         LIQUID_TRACE_MARK(2);
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
-        asc_sync_inter_arrive(PIPE_MTE3, 0);
-        asc_sync_inter_wait(PIPE_S, 0);
+        const int ready = prioritizeCross && LocalReturnWorker(owner, w.rank) ? localWriterFlag : 0;
+        asc_sync_inter_arrive(PIPE_MTE3, ready);
+        asc_sync_inter_wait(PIPE_S, ready);
     }
     return total;
 }
@@ -1859,8 +1916,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     InitSocState();
     const int owner = GetBlockIdx();
     ReturnPeer sender;
+    const bool prioritizeCross = w.merged && w.local == 24 && w.slots == 448 * 8 &&
+        groups[23] == w.slots && gmm::WaveEnd(groups, w.local, gmm::parts - 2).row == groups[lastReturnExpert - 1];
     const int total = PrepareLastReturn(sender, w, owner, base, dot, channels, rowScales,
-                                        expertIds, groups, destinations, codes, scales LIQUID_TRACE_ARG);
+                                        expertIds, groups, destinations, codes, scales LIQUID_TRACE_ARG, prioritizeCross);
     if (owner < 15) {
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         // If the third wave stopped inside an earlier expert, release
@@ -1921,6 +1980,11 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         }
     }
     auto* rows = reinterpret_cast<__ubuf__ const int32_t*>(positions.GetPhyAddr());
+    if (prioritizeCross) {
+        // Senders have posted their own group and prefetched route IDs.
+        // Retire the opposite event before using any local contribution.
+        asc_sync_inter_wait(PIPE_S, LocalReturnWorker(owner, w.rank) ? 0 : localWriterFlag);
+    }
     for (int b = 0; b < banks; ++b) {
         SetFlag<HardEvent::V_MTE2>(b);
         SetFlag<HardEvent::MTE3_V>(b);
