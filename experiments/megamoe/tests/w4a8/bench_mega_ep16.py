@@ -174,14 +174,20 @@ def trace_check(api, buf, weights, case, references, smooth, align, l2, icache, 
     rank = dist.get_rank()
     folder = output / 'profile' / f'rank{rank:02d}'
     arms = 'ABBA' * repeats
+    golden_checks = []
 
     def run():
         for number, arm in enumerate(arms):
             if rank == 0:
                 print('TRACE CHECK', number, arm, flush=True)
             timer_output = output if arm == 'B' else None
-            measure(api, buf, weights, case, TRACE_BS, references, smooth, align,
-                    l2, icache, ('balanced',), trace_output=timer_output, paired=True)
+            record, = measure(api, buf, weights, case, TRACE_BS, references, smooth, align,
+                              l2, icache, ('balanced',), trace_output=timer_output, paired=True)
+            if 'g64_mismatches' in record:
+                counts = [None] * WORLD
+                dist.all_gather_object(counts, (record['g64_mismatches'], record['g64_max_abs']))
+                golden_checks.append(dict(arm=arm, mismatches=sum(x[0] for x in counts),
+                                          max_abs=max(x[1] for x in counts), sha256=record['golden_sha256']))
 
     profile_runner(run, str(folder), rank, level='Level0')
     per_rank = [None] * WORLD
@@ -208,6 +214,9 @@ def trace_check(api, buf, weights, case, references, smooth, align, l2, icache, 
                   protocol=os.environ.get('MEGA_PROTOCOL_SHA'), metrics=metrics,
                   windows=windows, change_percent=errors,
                   accepted=all(abs(error) <= 1 for error in errors.values()))
+    if golden_checks:
+        result['g64_checks'] = golden_checks
+        print('G64 CHECKS', golden_checks, flush=True)
     (output / 'trace-check.json').write_text(json.dumps(result, indent=2) + '\n')
     print('TRACE OVERHEAD', metrics, errors, flush=True)
 

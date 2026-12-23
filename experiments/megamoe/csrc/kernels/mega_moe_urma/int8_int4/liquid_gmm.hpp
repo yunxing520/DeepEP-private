@@ -285,7 +285,7 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
 }
 
 template <bool single>
-__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group)
+__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
 {
     const uint32_t slot = sequence % stages;
     const uint32_t mBlocks = (m + 15) / 16;
@@ -307,6 +307,14 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         // Only the last K128 product releases this tile to the NZ-to-ND store.
         const bool finalProduct = (group + 1) * tile == k && part == 1;
         const auto flag = finalProduct ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP;
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        if (sample && sequence == 0 && part == 0) {
+            // Acknowledge the first MTE1 -> M dependency, once per Cube.
+            AscendC::SetFlag<AscendC::HardEvent::M_S>(1);
+            AscendC::WaitFlag<AscendC::HardEvent::M_S>(1);
+            asc_store_dev(sample, asc_get_system_cycle());
+        }
+#endif
         asc_mmad(acc, left, right, m, 128, tile, flag, true, false, group == 0 && part == 0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(part);
     }
@@ -420,6 +428,7 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
+constexpr uint32_t primedHalves = stages * 2;
 // AIV inter-core flags 0..5 belong to dispatch. Keep the activation
 // generation live longer than the four-step FC1 lead.
 constexpr int rowFlag = 6;
@@ -466,8 +475,10 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // Both projections have the same packed format. A pending bank
     // only needs its sequence number to complete the UB-to-L1 copy.
     const uint32_t firstHalf = sequence * halves;
+    // A primed input is already in L1, with its original slot and sequence.
+    const uint32_t skip = single && firstHalf == 0 ? firstPending : 0;
 #pragma unroll 2
-    for (uint32_t p = 0; p < groups * halves; ++p) {
+    for (uint32_t p = skip; p < groups * halves; ++p) {
         const uint32_t current = firstHalf + p;
         LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
         if (current >= firstPending + ahead) {
@@ -481,7 +492,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 #ifdef __DAV_C310_CUBE__
     for (uint32_t g = 0; g < groups; ++g, ++sequence) {
         if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
-        Consume<single>(k, m, sequence, g);
+        Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
     }
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
@@ -495,10 +506,10 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 // Keep one extra step of FIX work in flight. An empty lane arrives
 // without writing a column. Its paired AIV must still consume the signal.
 #ifdef __DAV_C310_CUBE__
-__aicore__ inline void ReleaseExpert(int flag)
+__aicore__ inline void ReleaseExpert(int flag, bool consumer)
 {
     asc_sync_inter_wait(PIPE_FIX, flag);
-    asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, flag));
+    if (consumer) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(1, flag));
 }
 #endif
 
@@ -529,17 +540,17 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #ifdef __DAV_C310_VEC__
         auto* sample = Detail(trace, lane);
 #else
-        __gm__ int64_t* sample = nullptr;
+        auto* sample = first.record + 174;
 #endif
 #endif
 #if defined(DEEPEP_LIQUID_TRACE) && (defined(__DAV_C310_CUBE__) || !defined(DEEPEP_LIQUID_TRACE_DETAIL))
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0 || step == 14) WaitInput(headFlag);
-        if (step == 3 || step == 19) WaitInput(gatherFlag);
+        if (step == 0 || step == 16) WaitInput(headFlag);
+        if (step == 3 || step == 21) WaitInput(gatherFlag);
         if (step == 6) WaitInput(gatherFlag + 1);
-        if (step == 9) WaitInput(gatherFlag + 2);
+        if (step == 11) WaitInput(gatherFlag + 2);
 #else
         // Join the paired AIV1 writers from the weight lane. Recycle each
         // event after eight experts, without stalling the corresponding FC1.
@@ -556,7 +567,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (step < streamExperts && upColumn < 10) {
             const int row = step ? ends[step - 1] : 0;
-            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, 0, true LIQUID_SAMPLE_ARG(sample));
+            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++up.issued;
 #endif
@@ -577,19 +588,21 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (downColumn >= 0) {
             const int row = ready ? ends[ready - 1] : 0;
-            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, 0, true LIQUID_SAMPLE_ARG(sample));
+            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++down.issued;
 #endif
         }
 #ifdef __DAV_C310_CUBE__
-        if (ready >= 0 && ready < streamExperts - 1) {
+        if (ready >= 0) {
             asc_sync_inter_arrive(PIPE_FIX, downFlag + ready % streamLead);
         }
         // AIV1 handles the preceding FC2 before publishing FC1 activation.
         // This also retires each slot before its next generation is issued.
-        if (ready > 0) ReleaseExpert(downFlag + (ready - 1) % streamLead);
-        if (step > 0 && step <= streamExperts) ReleaseExpert(upFlag + (step - 1) % streamLead);
+        if (ready > 0) ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
+        if (ready == streamExperts - 1) ReleaseExpert(downFlag + ready % streamLead, lane < 16);
+        if (step > 0 && step <= streamExperts)
+            ReleaseExpert(upFlag + (step - 1) % streamLead, step <= streamLead || lane >= 16);
 #endif
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
         if (downColumn >= 0) first.mark(mark + 4);
@@ -598,6 +611,11 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
     }
 #ifdef DEEPEP_LIQUID_TRACE
+#if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_CUBE__)
+    AscendC::SetFlag<AscendC::HardEvent::M_S>(1);
+    AscendC::WaitFlag<AscendC::HardEvent::M_S>(1);
+    first.mark(175);
+#endif
     asc_store_dev(first.record + 2, static_cast<int64_t>(up.issued));
     asc_store_dev(first.record + 191, static_cast<int64_t>(rowDepth));
     asc_store_dev(second.record + 2, static_cast<int64_t>(down.issued));
