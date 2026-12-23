@@ -508,12 +508,6 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         if (step == 3) WaitInput(gatherFlag);
         if (step == 8) WaitInput(gatherFlag + 1);
         if (step == 14) WaitInput(gatherFlag + 2);
-        if (ready >= 0) {
-            // All AIV1s write disjoint rows. Join the 28 paired releases
-            // on Cube so AIV0 can continue supplying weights uninterrupted.
-            asc_sync_intra_wait(PIPE_S, PeerFlag(1, activationFlag + ready % streamLead));
-            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
-        }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark + 1);
@@ -527,7 +521,22 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         }
 #ifdef __DAV_C310_CUBE__
         if (step < streamExperts) asc_sync_inter_arrive(PIPE_FIX, upFlag + step % streamLead);
-        if (ready >= 0) asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(144 + step);
+#endif
+        if (ready >= 0) {
+            // Queue the activation dependency behind this step's independent
+            // FC1 loads. Only FC2 needs the complete set of activated rows.
+            // Non-producers acknowledge the previous return before their
+            // FIX slot can be reused, bounding sender backlog to four steps.
+            asc_sync_intra_wait(PIPE_MTE2, PeerFlag(1, activationFlag + ready % streamLead));
+            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
+            asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+#endif
+        }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark + 2);

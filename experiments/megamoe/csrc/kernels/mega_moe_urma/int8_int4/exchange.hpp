@@ -2183,6 +2183,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
     TraceSpan act(trace, TraceStage::ActivationQuant, worker);
     TraceSpan ret(trace, TraceStage::ReturnQuant, blocks + worker);
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
+    asc_store_dev(act.record + 191, static_cast<int64_t>(get_block_num() - 16));
 #endif
     for (int step = 0; step < streamExperts + streamLead - 1; ++step) {
         if (step >= streamLead) {
@@ -2231,13 +2232,25 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #ifdef DEEPEP_LIQUID_TRACE
             act.mark(mark);
 #endif
-            WaitProjection<true>(upFlag + step % streamLead);
+            // Retire every FIX event even on lanes dedicated to sending.
+            // Once FC2 is in flight, let the 12 non-sending lanes own all
+            // activations, so a slow peer cannot delay the next FC1 strip.
+            const int firstWorker = step < streamLead ? 0 : 16;
+            if (worker >= firstWorker) {
+                WaitProjection<true>(upFlag + step % streamLead);
 #ifdef DEEPEP_LIQUID_TRACE
-            act.mark(mark + 1);
+                act.mark(mark + 1);
 #endif
-            const int begin = step ? ends[step - 1] : 0;
-            row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
-                scales, nullptr, begin, ends[step], 1280, worker, get_block_num(), w.width);
+                const int begin = step ? ends[step - 1] : 0;
+                row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
+                    scales, nullptr, begin, ends[step], 1280, worker - firstWorker,
+                    get_block_num() - firstWorker, w.width);
+            } else {
+                WaitProjection(upFlag + step % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+                act.mark(mark + 1);
+#endif
+            }
             asc_sync_intra_arrive(PIPE_MTE3, activationFlag + step % streamLead);
 #ifdef DEEPEP_LIQUID_TRACE
             act.mark(mark + 2);

@@ -139,19 +139,27 @@ def decode_expert_stream(events, stage, lane, rec, rank):
             start, ready, middle, encoded, end = map(int, rec[3 + 5 * step:8 + 5 * step])
             if not cursor <= start <= ready <= middle <= end <= rec[1]:
                 raise ValueError(f"Invalid stream step {step} on {track} {number}")
+            # Later schedules timestamp the boundary between FC1 issue
+            # and the MTE2 dependency for FC2. Keep older traces readable.
+            after_up = int(rec[144 + step]) if cube else 0
+            if after_up and not ready <= after_up <= middle:
+                raise ValueError(f"Invalid FC1 timestamp on core {core}, step {step}")
             if cube:
                 if step in (0, 3, 8, 14):
                     label = f"Wait gather at E{step}"
-                    if step >= 4:
+                    if step >= 4 and not after_up:
                         label += f" + SwiGLU E{step - 4}"
-                elif step >= 4:
+                elif step >= 4 and not after_up:
                     label = f"Wait SwiGLU E{step - 4}"
                 else:
                     label = "Schedule"
-                events.append(("GMM1" if step < 4 else "GMM2", track, number, label, start, ready))
+                stage_name = "GMM1" if step < 4 or (after_up and step < 24) else "GMM2"
+                events.append((stage_name, track, number, label, start, ready))
+                if after_up and step >= 4:
+                    events.append(("GMM2", track, number, f"Wait MTE2 + SwiGLU E{step - 4}", after_up, middle))
             column = (core - 10 * step) % 28
             if step < 24 and column < 10:
-                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, middle))
+                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, after_up or middle))
             if encoded:
                 expert = step - 4
                 if expert < 0 or encoded > 15 or (step < 24 and column < 10):
@@ -170,7 +178,9 @@ def decode_expert_stream(events, stage, lane, rec, rank):
         if not 0 < start <= ready <= end <= rec[1]:
             raise ValueError(f"Invalid {stage} E{expert} on AIV {vector}")
         events.append((stage, "Vector", vector, f"Wait FIX E{expert}", start, ready))
-        if not returning or worker < 16:
+        if not returning and rec[191] == 12 and worker < 16 and expert >= 4:
+            events.append((stage, "Vector", vector, f"Release E{expert}", ready, end))
+        elif not returning or worker < 16:
             events.append((stage, "Vector", vector, f"Part E{expert}", ready, end))
         if returning and worker < 15:
             posted = int(rec[mark + 3])
