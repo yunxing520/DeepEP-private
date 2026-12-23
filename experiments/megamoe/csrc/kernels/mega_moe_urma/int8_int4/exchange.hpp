@@ -141,7 +141,7 @@ __aicore__ inline bool DirectPull(int rank, int peer, int slots, int local)
 // One QP owner issues a batch of peer/expert runs straight to the final GMM input.
 // BuildReadPlan leaves (destination, source << 16 | count) in UB.
 // A single CQE on the last nonempty run retires the entire GET batch.
-inline constexpr aclshmemx_udma_op_config_t stagedRead{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+inline constexpr aclshmemx_udma_op_config_t stagedRO{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
 __aicore__ inline void QueueExpertReads(__gm__ uint8_t* base, Wire w, int peer,
     __gm__ int8_t* dst)
 {
@@ -162,7 +162,7 @@ __aicore__ inline void QueueExpertReads(__gm__ uint8_t* base, Wire w, int peer,
         const int in = (spec >> 16) * w.width;
         const int out = runs.GetValue(2 * r) * w.width;
         if (r < last) {
-            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, stagedRead>(outputs + out,
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, stagedRO>(outputs + out,
                 inputs + in, scratch, count * w.width, peer, qp, 0U, aclshmemx_defer_t(batch));
         } else {
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_RO>(outputs + out,
@@ -1593,54 +1593,9 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     return cut ? ReadGmBypassDCache(prefix + cut - 1) - first : 0;
 }
 
-// Each peer has one QP0 owner. Post RO writes as soon as their data are
-// available. The final SO write publishes the epoch and requests a CQE
-// covering all earlier data on this queue, including the MIX handoff.
-inline constexpr aclshmemx_udma_op_config_t streamData{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
-struct SendWindow {
-    __gm__ aclshmemi_udma_wq_ctx_t* context;
-    __gm__ aclshmemi_udma_queue_state_t* state;
-    __gm__ aclshmemi_ubmem_info_t* memory;
-    bool active;
-    uint32_t next;
-    // Reserve space for four MIX ranges, two scale ranges, the last
-    // data and two ordered notifications, including queue wrap.
-    static constexpr uint32_t reserve = 16;
-
-    __aicore__ inline void Open(int peer)
-    {
-        constexpr auto qp = MegaMoeUrma::kCommunicationQp;
-        auto* table = aclshmemi_udma_qp_info_fetch();
-        const uint32_t slot = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
-        context = aclshmemi_udma_get_qp_ctx(table, slot, qp);
-        memory = aclshmemi_udma_get_mem_info(table, slot, qp);
-        state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(context->state_addr);
-        active = context->depth == shm::UDMA_SQ_BASKBLK_CNT && aclshmemi_udma_sq_has_credit(state, reserve);
-        next = state->sq_head;
-    }
-
-    __aicore__ inline void Push(__gm__ uint8_t* base, int offset, __gm__ uint8_t* data,
-                                int bytes, int peer, bool defer = false)
-    {
-        if (!bytes) return;
-        if (!active) {
-            // Use normal SHMEM completions under pressure or with another queue layout.
-            MegaMoeUrma::Put(base, offset, data, bytes, peer);
-            return;
-        }
-        auto* device = aclshmemi_get_state();
-        aclshmemi_udma_addr_ctx_t addressing{reinterpret_cast<uint64_t>(device->heap_base), memory->addr};
-        constexpr auto write = aclshmemi_udma_opcode_t::UDMA_OP_WRITE;
-        static_assert(get_wqe_bb_cnt<write>() == 1);
-        aclshmemi_udma_fill_post_send_wqe<uint8_t, write, streamData>(context, memory,
-            base + offset, data, next, context->wqe_size, bytes, {}, addressing);
-        ++next;
-        if (!defer) aclshmemi_udma_post_send_update_info(next, context, state);
-    }
-};
-
+// One owner per (peer, QP0). Post ready code ranges immediately; when
+// scales are ready too, submit both RO writes as one public SHMEM batch.
 struct ReturnPeer {
-    SendWindow window;
     int peer;
     int begin;
     int first;
@@ -1650,7 +1605,6 @@ struct ReturnPeer {
     __aicore__ inline void Init(__gm__ uint8_t* base, Wire w, int owner)
     {
         peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
-        window.Open(peer);
         begin = w.rank * w.local;
         if (w.merged) {
             prefix = reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)) + 8 - begin;
@@ -1662,14 +1616,32 @@ struct ReturnPeer {
     }
 
     __aicore__ inline void Post(__gm__ uint8_t* base, Wire w, __gm__ int8_t* codes,
-                               int limit, bool defer = false)
+                                int limit, __gm__ float* scales = nullptr, int firstScale = 0)
     {
-        if (limit <= sent) return;
-        const int src = peer * w.slots + sent;
-        const int dst = first + sent;
-        window.Push(base, w.Return() + dst * w.width,
-            reinterpret_cast<__gm__ uint8_t*>(codes + src * w.width), (limit - sent) * w.width, peer, defer);
-        sent = limit;
+        const int codeBytes = (limit - sent) * w.width;
+        const int scaleBytes = scales ? (limit - firstScale) * sizeof(float) : 0;
+        const int codeOffset = w.Return() + (first + sent) * w.width;
+        auto* src = reinterpret_cast<__gm__ uint8_t*>(codes + (peer * w.slots + sent) * w.width);
+        if (scaleBytes) {
+            const int scaleOffset = w.Return() + w.slots * w.width + (first + firstScale) * sizeof(float);
+            auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + peer * w.slots + firstScale);
+            if (codeBytes > 0) {
+                // Quantization has released its UB banks. The two 64-byte
+                // WQEs use the same staging area and event until submit returns.
+                auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(256);
+                constexpr auto qp = MegaMoeUrma::kCommunicationQp;
+                aclshmemx_submit_state_t batch{};
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, stagedRO>(base + codeOffset, src,
+                    scratch, codeBytes, peer, qp, 0U, aclshmemx_defer_t(batch));
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+                    base + scaleOffset, ratio, scratch, scaleBytes, peer, qp, 0U, aclshmemx_submit_t(batch));
+            } else {
+                MegaMoeUrma::Put(base, scaleOffset, ratio, scaleBytes, peer);
+            }
+        } else if (codeBytes > 0) {
+            MegaMoeUrma::Put(base, codeOffset, src, codeBytes, peer);
+        }
+        if (limit > sent) sent = limit;
     }
 };
 
@@ -1719,10 +1691,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
         const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
         // The final SO completion releases all contributions on this peer.
         // Defer the small transfers so the earlier waves post just codes.
-        const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-        auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
-        sender.Post(base, w, codes, total, true);
-        sender.window.Push(base, offset, ratio, total * 4, sender.peer);
+        sender.Post(base, w, codes, total, scales);
         PublishEpoch(base, w.rank, sender.peer, returnSignal);
         LIQUID_TRACE_MARK(2);
         MegaMoeUrma::Quiet(sender.peer);
@@ -1865,12 +1834,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         // If the third wave stopped inside an earlier expert, release
         // both notifications here, after the remaining scale writes.
-        const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-        auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
         const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
         const int sentScales = early ? sender.sent : 0;
-        sender.Post(base, w, codes, total, true);
-        sender.window.Push(base, offset + 4 * sentScales, ratio + 4 * sentScales, 4 * (total - sentScales), sender.peer);
+        sender.Post(base, w, codes, total, scales, sentScales);
         if (!early) PublishEpoch(base, w.rank, sender.peer, prefixReady);
         PublishEpoch(base, w.rank, sender.peer, returnSignal);
         LIQUID_TRACE_MARK(2);
@@ -2335,13 +2301,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                                                sender.begin, sender.peer, w.slots, end);
                 LIQUID_TRACE_MARK(12 + 2 * previous);
                 const bool advance = w.merged && previous == 2 && end >= ends[notifyEnd - 1];
-                sender.Post(base, w, txQ, limit, advance);
+                sender.Post(base, w, txQ, limit, advance ? txS : nullptr);
                 // Only release a prefix containing all 19 experts, even
                 // when a hot expert shifts this rank's wave boundaries.
                 if (advance) {
-                    const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + sender.peer * w.slots);
-                    sender.window.Push(base, offset, ratio, limit * 4, sender.peer);
                     PublishEpoch(base, w.rank, sender.peer, prefixReady);
                 }
                 LIQUID_TRACE_MARK(13 + 2 * previous);
