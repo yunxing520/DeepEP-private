@@ -12,6 +12,7 @@ static_assert(groupK == 64 || groupK == 256);
 constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
+constexpr int firstReadExpert = 6;
 // A dispatch route's low half is the return address, including its source rank.
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;
@@ -449,6 +450,93 @@ __aicore__ inline void ReturnRowsPipelined(
         WaitFlag<HardEvent::V_MTE2>(bank);
         WaitFlag<HardEvent::MTE3_V>(bank);
     }
+}
+
+// A balanced expert has at most 150 rows, split across at least 12 lanes.
+// Four rows per strided DMA let the next run arrive during the current VF.
+__aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channels,
+    __gm__ float* rowScales, __gm__ float* smooth, __gm__ int8_t* codes,
+    __gm__ float* scales, int begin, int end, int worker, int workers, int expert LIQUID_SAMPLE_PARAM)
+{
+    constexpr int rowsPerLoad = 4;
+    constexpr int width = 1280;
+    constexpr int stride = 3840;
+    constexpr int inputBytes = 2 * width * sizeof(int32_t);
+    constexpr int maximum = (150 + 11) / 12;
+    constexpr int coeff = maximum * inputBytes;
+    constexpr int scratch = coeff + inputBytes;
+    constexpr int multiplier = scratch + width * sizeof(float);
+    const int first = begin + (end - begin) * worker / workers;
+    const int rows = begin + (end - begin) * (worker + 1) / workers - first;
+    GlobalTensor<int32_t> src;
+    GlobalTensor<float> coeffs, factors, ratio;
+    GlobalTensor<int8_t> dst;
+    src.SetGlobalBuffer(dot);
+    coeffs.SetGlobalBuffer(channels);
+    factors.SetGlobalBuffer(smooth);
+    ratio.SetGlobalBuffer(scales);
+    dst.SetGlobalBuffer(codes);
+    LocalTensor<float> channel(TPosition::VECCALC, coeff, 2 * width);
+    LocalTensor<float> smoothRow(TPosition::VECCALC, multiplier, width);
+    DataCopy(channel, coeffs[expert * 2 * width], 2 * width);
+    DataCopy(smoothRow, factors, width);
+
+    constexpr int packed = multiplier + width * sizeof(float);
+    constexpr int meta = packed + maximum * width;
+    static_assert(meta + maximum * 32 <= 248 * 1024);
+    LocalTensor<int32_t> dots(TPosition::VECCALC, 0, maximum * width * 2);
+    LocalTensor<int8_t> out(TPosition::VECCALC, packed, maximum * width);
+    LocalTensor<float> ratios(TPosition::VECCALC, meta, maximum * 8);
+    const int chunks = (rows + rowsPerLoad - 1) / rowsPerLoad;
+    for (int b = 0; b < chunks; ++b) {
+        const int row = b * rowsPerLoad;
+        const int count = rows - row < rowsPerLoad ? rows - row : rowsPerLoad;
+        DataCopy(dots[row * 2 * width], src[(first + row) * stride],
+                 DataCopyParams{static_cast<uint16_t>(count), inputBytes / 32,
+                                (stride - 2 * width) * sizeof(int32_t) / 32, 0});
+        SetFlag<HardEvent::MTE2_V>(b);
+    }
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    asc_store_dev(sample + 2, static_cast<int64_t>(rows));
+    SampleFix(sample);
+#else
+    WaitFlag<HardEvent::MTE2_S>(7);
+#endif
+    for (int b = 0; b < chunks; ++b) {
+        const int row = b * rowsPerLoad;
+        const int count = rows - row < rowsPerLoad ? rows - row : rowsPerLoad;
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        if (!b && !worker) Tick(sample + activationWords - 1);
+#endif
+        WaitFlag<HardEvent::MTE2_V>(b);
+        for (int i = row; i < row + count; ++i) {
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            const bool probe = !i && !worker;
+            if (probe) FinishVector();
+            const int64_t issuedAt = asc_get_system_cycle();
+#endif
+            ProjectRow<Activation>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
+                reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(smoothRow.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(scratch),
+                reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()) + i * width,
+                reinterpret_cast<__ubuf__ float*>(ratios.GetPhyAddr()) + i * 8, rowScales[first + i], width / 64);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            if (probe) FinishVector();
+            RecordIssue(sample + 4 + i, issuedAt);
+#endif
+        }
+        SetFlag<HardEvent::V_MTE3>(b);
+        WaitFlag<HardEvent::V_MTE3>(b);
+        DataCopy(dst[(first + row) * width], out[row * width], width * count);
+        DataCopyPad(ratio[first + row], ratios[row * 8],
+                    {static_cast<uint16_t>(count), 4U, 0U, 0U, 0U});
+    }
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    Tick(sample + 3);
+#endif
+    SetFlag<HardEvent::MTE3_MTE2>(6);
+    WaitFlag<HardEvent::MTE3_MTE2>(6);
 }
 
 // Split expert-major rows into contiguous stripes to reuse channel multipliers.

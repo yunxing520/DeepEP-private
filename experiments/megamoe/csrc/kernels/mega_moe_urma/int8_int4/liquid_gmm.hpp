@@ -527,6 +527,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     TraceSpan first(trace, TraceStage::Gmm1, track);
     TraceSpan second(trace, TraceStage::Gmm2, track);
     first.mark(173);
+    asc_store_dev(first.record + 177, static_cast<int64_t>(firstReadExpert));
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
     asc_store_dev(first.record + 190, static_cast<int64_t>(1));
 #endif
@@ -549,7 +550,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #ifdef __DAV_C310_CUBE__
         if (step == 0 || step == 16) WaitInput(headFlag);
         if (step == 3 || step == 21) WaitInput(gatherFlag);
-        if (step == 6) WaitInput(gatherFlag + 1);
+        if (step == firstReadExpert) WaitInput(gatherFlag + 1);
         if (step == 11) WaitInput(gatherFlag + 2);
 #else
         // Join the paired AIV1 writers from the weight lane. Recycle each
