@@ -88,15 +88,18 @@ __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
 // The previous Return handshake already retired every reader of this peer's
 // dispatch rows and prefix. Its Combine reads only the fixed return region.
 // Short batches use the first 32 bytes for MTE. Large batches use one
-// immutable local sequence and six independent incoming QP0 signals.
+// immutable local sequence and eight independent incoming QP0 signals.
 constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
 constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
 constexpr int prefixReady = 112;
+constexpr int firstPrefixReady = 120;
+constexpr int firstNotifyEnd = 14;
+constexpr int firstSlots = 2;
 constexpr int notifyEnd = 19;
 constexpr int prefixSlots = 4;
-static_assert(prefixReady + sizeof(uint64_t) <= signalStride);
+static_assert(firstPrefixReady + sizeof(uint64_t) <= signalStride);
 constexpr int middleSignal = 88;
 constexpr int prefixSignal = 96;
 constexpr int secondSignal = 104;
@@ -1603,8 +1606,8 @@ struct SendWindow {
     __gm__ aclshmemi_ubmem_info_t* memory;
     bool active;
     uint32_t next;
-    // Reserve space for four MIX ranges, two scale ranges, the last
-    // data and two ordered notifications, including queue wrap.
+    // Four MIX data ranges, the final data, three scale ranges and
+    // three ordered notifications fit even with queue wrap.
     static constexpr uint32_t reserve = 16;
 
     __aicore__ inline void Open(int peer)
@@ -1845,9 +1848,9 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 }
 #endif
 
-// A prefix notification covers the first notifyEnd local experts. Reduce
-// an available leading run of TopK entries in original order, keeping its
-// FP32 sum in UB. Rows without a complete prefix use the one-pass path.
+// Each row gets at most one partial sum. Prefer four slots at either
+// prefix, then two at the first prefix for rows blocked by a late slot.
+// Keep FP32 in UB until the remaining slots arrive in original TopK order.
 extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     __gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
@@ -1871,7 +1874,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         const int sentScales = early ? sender.sent : 0;
         sender.Post(base, w, codes, total, true);
         sender.window.Push(base, offset + 4 * sentScales, ratio + 4 * sentScales, 4 * (total - sentScales), sender.peer);
-        if (!early) PublishEpoch(base, w.rank, sender.peer, prefixReady);
+        if (!early) {
+            PublishEpoch(base, w.rank, sender.peer, firstPrefixReady);
+            PublishEpoch(base, w.rank, sender.peer, prefixReady);
+        }
         PublishEpoch(base, w.rank, sender.peer, returnSignal);
         LIQUID_TRACE_MARK(2);
     }
@@ -1900,6 +1906,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     const int laneBegin = owner;
     constexpr int laneStride = blocks;
     int cuts[8];
+    uint32_t firstRows = 0;
     {
         GlobalTensor<int32_t> experts, packed;
         experts.SetGlobalBuffer(ids + laneBegin * 8);
@@ -1910,14 +1917,20 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         SetFlag<HardEvent::MTE2_S>(7);
         WaitFlag<HardEvent::MTE2_S>(7);
         for (int i = 0; i < 8; ++i) {
-            bool ready = src.valid == w.slots;
+            bool early = src.valid == w.slots;
+            bool pair = false;
+            bool ready = early;
 #pragma unroll
             for (int slot = 0; slot < prefixSlots; ++slot) {
                 const int expert = targets.GetValue(i * 8 + slot);
-                ready &= static_cast<uint32_t>(expert) < 384 &&
-                         (expert % 24 < notifyEnd || expert / 24 == w.rank);
+                const bool local = expert / 24 == w.rank;
+                const bool valid = static_cast<uint32_t>(expert) < 384;
+                early &= valid && (local || expert % 24 < firstNotifyEnd);
+                ready &= valid && (local || expert % 24 < notifyEnd);
+                if (slot + 1 == firstSlots) pair = early;
             }
-            cuts[i] = ready ? prefixSlots : 0;
+            cuts[i] = ready ? prefixSlots : pair ? firstSlots : 0;
+            if (early || (pair && !ready)) firstRows |= 1U << i;
         }
     }
     auto* rows = reinterpret_cast<__ubuf__ const int32_t*>(positions.GetPhyAddr());
@@ -1927,18 +1940,23 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     }
     int issued = 0;
 #ifdef DEEPEP_LIQUID_TRACE
+    int pairs = 0, fours = 0, later = 0;
+    for (int i = 0; i < 8; ++i) {
+        pairs += cuts[i] == firstSlots;
+        fours += cuts[i] == prefixSlots && (firstRows & (1U << i));
+        later += cuts[i] == prefixSlots && !(firstRows & (1U << i));
+    }
     asc_store_dev(timer.record + 9, static_cast<int64_t>(prefixSlots));
-    int prefixRows = 0;
-    for (int i = 0; i < 8; ++i) prefixRows += cuts[i] != 0;
-    asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
+    asc_store_dev(timer.record + 10, static_cast<int64_t>(later));
+    asc_store_dev(timer.record + 13, static_cast<int64_t>(pairs));
+    asc_store_dev(timer.record + 14, static_cast<int64_t>(fours));
 #endif
     LIQUID_TRACE_MARK(2);
-    // Phase 0 consumes the notified prefix. Phase 1 completes each
-    // token in TopK order, reusing the two local DMA buffers.
-    for (int phase = 0; phase < 2; ++phase) {
+    for (int phase = 0; phase < 3; ++phase) {
+        const bool final = phase == 2;
         if (owner < 15) {
             const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
-            const int signal = phase ? returnSignal : prefixReady;
+            const int signal = final ? returnSignal : phase ? prefixReady : firstPrefixReady;
             MegaMoeUrma::WaitStartAtLeast(base + sender.peer * signalStride + signal, sequence);
         }
         SetFlag<HardEvent::S_MTE3>(6);
@@ -1947,30 +1965,34 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         asc_sync_inter_wait(PIPE_S, 1 + phase);
         SetFlag<HardEvent::S_MTE2>(7);
         WaitFlag<HardEvent::S_MTE2>(7);
-        LIQUID_TRACE_MARK(3 + phase * 2);
-        if (phase) PipeBarrier<PIPE_V>();
+        LIQUID_TRACE_MARK(phase ? 1 + phase * 2 : 11);
+        if (final) PipeBarrier<PIPE_V>();
         for (int i = 0; i < 8; ++i) {
             const int cut = cuts[i];
-            if (!phase && !cut) continue;
+            const bool first = firstRows & (1U << i);
+            if (!final && (!cut || first != (phase == 0))) continue;
             const int token = laneBegin + i * laneStride;
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
             LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
             WaitFlag<HardEvent::V_MTE2>(bank);
-            const int current = FetchContributions(src, token, codes, phase ? cut : 0, phase ? 8 : cut, rows + i * 8);
+            const int current = FetchContributions(src, token, codes, final ? cut : 0, final ? 8 : cut, rows + i * 8);
             SetFlag<HardEvent::MTE2_V>(bank);
             WaitFlag<HardEvent::MTE2_V>(bank);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
             auto* row = partial + i * width;
-            if (!phase) {
-                CombineRow<false, 0, prefixSlots>(q, nullptr, current, width, row);
+            if (!final) {
+                if (cut == firstSlots) CombineRow<false, 0, firstSlots>(q, nullptr, current, width, row);
+                else CombineRow<false, 0, prefixSlots>(q, nullptr, current, width, row);
                 SetFlag<HardEvent::V_MTE2>(bank);
                 continue;
             }
             WaitFlag<HardEvent::MTE3_V>(bank);
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            if (cut) {
+            if (cut == firstSlots) {
+                CombineRow<false, firstSlots, 8>(q, yRow, current, width, row);
+            } else if (cut == prefixSlots) {
                 CombineRow<false, prefixSlots, 8>(q, yRow, current, width, row);
             } else if (current == 255) {
                 CombineRow<false>(q, yRow, current, width);
@@ -1983,7 +2005,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             DataCopy(dst[token * w.width], out, width);
             SetFlag<HardEvent::MTE3_V>(bank);
         }
-        LIQUID_TRACE_MARK(4 + phase * 2);
+        LIQUID_TRACE_MARK(phase ? 2 + phase * 2 : 12);
     }
     for (int b = 0; b < banks; ++b) {
         WaitFlag<HardEvent::V_MTE2>(b);
@@ -2245,6 +2267,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
         }
         ReturnPeer sender;
+        int publishedScales = 0;
         if (worker < 15) {
             // Retire empty edges too, before return can release the peer.
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2334,15 +2357,22 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 const int limit = ReturnPrefix(sender.prefix, expertIds, index, sender.first,
                                                sender.begin, sender.peer, w.slots, end);
                 LIQUID_TRACE_MARK(12 + 2 * previous);
-                const bool advance = w.merged && previous == 2 && end >= ends[notifyEnd - 1];
-                sender.Post(base, w, txQ, limit, advance);
-                // Only release a prefix containing all 19 experts, even
-                // when a hot expert shifts this rank's wave boundaries.
-                if (advance) {
-                    const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + sender.peer * w.slots);
-                    sender.window.Push(base, offset, ratio, limit * 4, sender.peer);
-                    PublishEpoch(base, w.rank, sender.peer, prefixReady);
+                // A shifted wave may miss either boundary. Publish both
+                // markers with the last return if wave 2 misses expert 19.
+                const bool prefix = w.merged && cuts[3].row >= ends[notifyEnd - 1];
+                const bool firstPrefix = prefix && cuts[2].row >= ends[firstNotifyEnd - 1];
+                const bool release = (previous == 1 && firstPrefix) || (previous == 2 && prefix);
+                sender.Post(base, w, txQ, limit, release);
+                if (release) {
+                    const int offset = w.Return() + w.slots * w.width + (sender.first + publishedScales) * 4;
+                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + sender.peer * w.slots + publishedScales);
+                    sender.window.Push(base, offset, ratio, (limit - publishedScales) * 4, sender.peer);
+                    publishedScales = limit;
+                    if (previous == 1 || !firstPrefix) PublishEpoch(base, w.rank, sender.peer, firstPrefixReady);
+                    if (previous == 2) PublishEpoch(base, w.rank, sender.peer, prefixReady);
+                    // PublishEpoch posts directly to the same SQ. Resume
+                    // after its descriptor on the next call to Post.
+                    sender.window.next = sender.window.state->sq_head;
                 }
                 LIQUID_TRACE_MARK(13 + 2 * previous);
             }

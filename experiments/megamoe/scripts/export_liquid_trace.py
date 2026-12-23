@@ -219,15 +219,21 @@ def decode(path, case, bs, rank):
             start, stop = map(int, rec[:2])
             if fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[2:9]), stop]
+                if rec[11]:
+                    ticks[2:2] = map(int, rec[11:13])
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: inconsistent fused reduction on AIV {lane}")
                 slots, rows = map(int, rec[9:11])
                 prefix = f"TopK prefix · {rows} rows × {slots} slots" if rows else "Empty prefix"
                 labels = ("Read routing", "Wait prefix", prefix, "Wait return", "TopK remainder",
                           "Drain stores", "Quiet" if lane < 15 else "Exit", "Exit")
+                if rec[11]:
+                    pairs, fours = map(int, rec[13:15])
+                    early = f"TopK early · {pairs} rows × 2 + {fours} rows × 4" if pairs or fours else "Empty early"
+                    labels = (labels[0], "Wait early prefix", early, *labels[1:])
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Vector", lane, label, left, right))
-                    if lane < 15 and label in ("Wait prefix", "Wait return", "Quiet"):
+                    if lane < 15 and label in ("Wait early prefix", "Wait prefix", "Wait return", "Quiet"):
                         peer = lane + int(lane >= rank)
                         events.append(("Return", "Peer", peer, label, left, right))
             elif waves and stage == "Map" and rec[5]:
@@ -520,7 +526,8 @@ def decode(path, case, bs, rank):
         if fused_return:
             # Charge the shared fence once. The vector lanes retain the actual
             # routing work performed in parallel with the incoming return.
-            finish = int(raw[STAGES.index("Combine"), :56, 3].min())
+            combine_records = raw[STAGES.index("Combine"), :56]
+            finish = int(combine_records[:, 11 if combine_records[0, 11] else 3].min())
             combine = (finish, combine[1])
         del bounds["Return quant"]
         bounds.update({"GMM waves": (start, end), "Return quant": (end, tail),
