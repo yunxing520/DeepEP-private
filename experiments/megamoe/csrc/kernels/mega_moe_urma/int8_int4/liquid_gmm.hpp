@@ -46,10 +46,10 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 {
     const int rows = ends[experts - 1];
     if (wave == parts - 1) return {experts, rows};
-    // When the first eight experts carry 1/3 to 3/8 of the rows, use
-    // 8/6/5/5 experts. The second gather then overlaps a longer FC1 wave.
-    if (experts == 24 && rows >= 3072 && ends[7] * 3 >= rows && ends[7] * 8 <= rows * 3) {
-        constexpr int boundaries[] = {8, 14, 19};
+    // Three pushed experts start FC1. Three pulled experts complete the
+    // first wave, keeping the existing second and third return boundaries.
+    if (experts == 24 && rows == 448 * 8 && ends[5] * 5 >= rows && ends[5] * 3 <= rows) {
+        constexpr int boundaries[] = {6, 14, 19};
         const int count = boundaries[wave];
         return {count, static_cast<int>(ends[count - 1])};
     }
@@ -454,11 +454,11 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         if (linear) {
             // One FC1 column consumes fifteen weight tiles, one FC2 column five.
             // Give more FC2 work to the lanes with just eight FC1 columns.
-            // Prefixes over 28 physical cores partition 120/90/75/75 FC2
+            // Prefixes over 28 physical cores partition 90/120/75/75 FC2
             // columns. Total cost over both layers is 190 or 195 K tiles.
             constexpr uint8_t boundaries[parts][29] = {
-                {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 69, 74, 79, 84, 89, 94, 99, 104, 108, 112, 116, 120},
                 {0, 3, 6, 9, 12, 15, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 42, 46, 50, 54, 58, 62, 66, 70, 75, 80, 85, 90},
+                {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 69, 74, 79, 84, 89, 94, 99, 104, 108, 112, 116, 120},
                 {0, 2, 4, 6, 8, 10, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 71, 73, 75},
                 {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 69, 72, 75}
             };

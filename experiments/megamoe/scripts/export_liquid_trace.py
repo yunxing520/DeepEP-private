@@ -203,7 +203,7 @@ def decode(path, case, bs, rank):
                 totals = records[:28, 176:189:4]
                 per_wave = np.diff(totals, axis=1, prepend=0)
                 if (not np.array_equal(totals, records[28::2, 176:189:4]) or
-                        not np.array_equal(per_wave.sum(axis=0), [120, 90, 75, 75])):
+                        per_wave.sum(axis=0).tolist() not in ([120, 90, 75, 75], [90, 120, 75, 75])):
                     raise ValueError(f"{path}: inconsistent FC2 wave counts")
                 prior = totals.sum(axis=0)
                 starts = np.cumsum(per_wave, axis=0) - per_wave + np.r_[0, prior[:-1]]
@@ -233,8 +233,11 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Map" and rec[5]:
                 peer = int(rec[5]) - 1
                 ticks = [start, int(rec[3]), int(rec[4]), stop]
-                for label, left, right in zip(("Read plan", "Wait head", "Submit GET"),
-                                               ticks[:-1], ticks[1:], strict=True):
+                labels = ("Read plan", "Wait head", "Submit GET")
+                if rec[6]:
+                    ticks[3:3] = [int(rec[6]), int(rec[7])]
+                    labels = ("Read plan", "Wait head", "Submit GET 4–6", "Submit GET 7–14", "Submit GET 15–24")
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
                     events.append((stage, "Peer", peer, label, left, right))
             elif waves and stage == "Return":
@@ -280,8 +283,11 @@ def decode(path, case, bs, rank):
                         # pulls a range there is no matching sender-side write.
                         names = list(names)
                         names[2:4] = ["Submit prefix + scales", "Wait pack"]
-                        names[8:10] = ["Submit tail + signal", "Exit"]
-                        if rec[33]:
+                        if rec[33] == 3:
+                            names[6:8] = ["Peer GET (21 experts)", "Exit"]
+                        else:
+                            names[8:10] = ["Submit tail + signal", "Exit"]
+                        if rec[33] and rec[33] != 3:
                             names[8] = "Peer GET"
                             if rec[33] == 8:
                                 names[7] = "Peer GET"
@@ -309,6 +315,11 @@ def decode(path, case, bs, rank):
                         tail = (("Wait pushed rows", resume, done),)
                         if rec[34]:
                             events.append((stage, "Peer", peer, "Quiet GET", int(rec[34]), int(rec[35])))
+                        for cut in range(3):
+                            wait, ready = map(int, rec[36 + 2 * cut:38 + 2 * cut])
+                            if wait:
+                                label = f"Wait GET {cut}" if cut < 2 else "Quiet GET"
+                                events.append((stage, "Peer", peer, label, wait, ready))
                     else:
                         if not stop <= resume <= quiet <= done:
                             raise ValueError(f"{path}: invalid tail completion on peer {peer}")
@@ -462,10 +473,17 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, f"Wait source {peer} · {label}", entered, ready))
                         cursor = ready
                     if lane < 15:
-                        wait, ready = map(int, raw[STAGES.index("Dispatch"), lane, 34:36])
+                        dispatch = raw[STAGES.index("Dispatch"), lane]
+                        wait, ready = map(int, dispatch[34:36])
+                        reason = "Quiet GET"
+                        if segment and dispatch[36]:
+                            pos = 36 + 2 * (segment - 1)
+                            wait, ready = map(int, dispatch[pos:pos + 2])
+                            if segment < 3:
+                                reason = f"Wait GET {segment - 1}"
                         if cursor <= wait <= ready <= end:
                             events.append((stage, "Vector", vector, f"Gather {label}", cursor, wait))
-                            events.append((stage, "Vector", vector, "Quiet GET", wait, ready))
+                            events.append((stage, "Vector", vector, reason, wait, ready))
                             cursor = ready
                     events.append((stage, "Vector", vector, f"Gather {label}", cursor, end))
             else:
