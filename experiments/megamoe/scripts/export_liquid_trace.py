@@ -139,7 +139,16 @@ def decode_expert_stream(events, stage, lane, rec, rank):
             start, ready, middle, encoded, end = map(int, rec[3 + 5 * step:8 + 5 * step])
             if not cursor <= start <= ready <= middle <= end <= rec[1]:
                 raise ValueError(f"Invalid stream step {step} on {track} {number}")
-            if cube:
+            issued = middle
+            if cube and rec[144 + step]:
+                issued = int(rec[144 + step])
+                if not ready <= issued <= middle:
+                    raise ValueError(f"Invalid stream wait E{step} on core {core}")
+                label = f"Wait input E{step}" if step in (0, 3, 6, 9, 14, 19) else "Schedule"
+                events.append(("GMM1", track, number, label, start, ready))
+                if step >= 4:
+                    events.append(("GMM2", track, number, f"Wait SwiGLU E{step - 4}", issued, middle))
+            elif cube:
                 if step in (0, 3, 8, 14):
                     label = f"Wait gather at E{step}"
                     if step >= 4:
@@ -151,7 +160,7 @@ def decode_expert_stream(events, stage, lane, rec, rank):
                 events.append(("GMM1" if step < 4 else "GMM2", track, number, label, start, ready))
             column = (core - 10 * step) % 28
             if step < 24 and column < 10:
-                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, middle))
+                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, issued))
             if encoded:
                 expert = step - 4
                 if expert < 0 or encoded > 15 or (step < 24 and column < 10):
@@ -170,7 +179,9 @@ def decode_expert_stream(events, stage, lane, rec, rank):
         if not 0 < start <= ready <= end <= rec[1]:
             raise ValueError(f"Invalid {stage} E{expert} on AIV {vector}")
         events.append((stage, "Vector", vector, f"Wait FIX E{expert}", start, ready))
-        if not returning or worker < 16:
+        if not returning and rec[191] == 12 and worker < 16 and expert >= 4:
+            events.append((stage, "Vector", vector, f"Release E{expert}", ready, end))
+        elif not returning or worker < 16:
             events.append((stage, "Vector", vector, f"Part E{expert}", ready, end))
         if returning and worker < 15:
             posted = int(rec[mark + 3])
@@ -290,8 +301,14 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Map" and rec[5]:
                 peer = int(rec[5]) - 1
                 ticks = [start, int(rec[3]), int(rec[4]), stop]
-                for label, left, right in zip(("Read plan", "Wait head", "Submit GET"),
-                                               ticks[:-1], ticks[1:], strict=True):
+                labels = ["Read plan", "Wait head", "Submit GET"]
+                if rec[6] and not rec[10]:
+                    labels[-1] = "Submit GET E3–5"
+                if rec[10]:
+                    ticks[3:3] = map(int, rec[6:11])
+                    labels[2:] = ["Submit GET E3–5", "Submit GET E6–8", "Submit GET E9–13",
+                                  "Submit GET E14–18", "Submit GET E19–23", "Exit"]
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
                     events.append((stage, "Peer", peer, label, left, right))
             elif waves and stage == "Return":
@@ -337,8 +354,11 @@ def decode(path, case, bs, rank):
                         # pulls a range there is no matching sender-side write.
                         names = list(names)
                         names[2:4] = ["Submit prefix + scales", "Wait pack"]
-                        names[8:10] = ["Submit tail + signal", "Exit"]
-                        if rec[33]:
+                        if rec[33] == 3:
+                            names[6:10] = ["Peer GET", "Exit", "Wait prefix", "Exit"]
+                        else:
+                            names[8:10] = ["Submit tail + signal", "Exit"]
+                        if rec[33] and rec[33] != 3:
                             names[8] = "Peer GET"
                             if rec[33] == 8:
                                 names[7] = "Peer GET"
@@ -506,7 +526,26 @@ def decode(path, case, bs, rank):
                 # A worker may acquire multiple sources while the DMA queue
                 # handles earlier runs. Show the scalar wait on that worker.
                 vector = 2 * lane + 1
-                for segment, label in enumerate(("head", "0", "1", "2")):
+                if lane < 15 and rec[82] and raw[STAGES.index("Map"), 41, 6] and not raw[STAGES.index("Map"), 41, 10]:
+                    peer = lane + int(lane >= rank)
+                    for group, name in enumerate(("E6–8", "E9–13", "E14–18", "E19–23"), start=1):
+                        left, right = map(int, rec[80 + 2 * group:82 + 2 * group])
+                        if not start <= left <= right:
+                            raise ValueError(f"{path}: invalid read submission on AIV {vector}")
+                        label = f"Submit GET {name}"
+                        events.append((stage, "Peer", peer, label, left, right))
+                        events.append((stage, "Vector", vector, f"{label} · peer {peer}", left, right))
+                if stream and rec[60]:
+                    events.append((stage, "Vector", vector, "Copy local tail", int(rec[2]), int(rec[3])))
+                    for group, first in enumerate((3, 6, 9, 14, 19)):
+                        left, right = map(int, rec[60 + 2 * group:62 + 2 * group])
+                        label = f"Wait GET E{first}"
+                        if lane < 15:
+                            peer = lane + int(lane >= rank)
+                            events.append((stage, "Peer", peer, label, left, right))
+                        events.append((stage, "Vector", vector, label, left, right))
+                segments = ("head",) if stream and rec[60] else ("head", "0", "1", "2")
+                for segment, label in enumerate(segments):
                     cursor, end = map(int, rec[2 * segment:2 * segment + 2])
                     offset = 8 + segment * 46
                     count = int(rec[offset])
