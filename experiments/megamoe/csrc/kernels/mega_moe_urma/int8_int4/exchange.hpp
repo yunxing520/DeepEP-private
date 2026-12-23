@@ -466,10 +466,11 @@ static_assert(16 * maxSlots <= (1U << routeBits));
 // The SIMT prefix scan occupies the first 4 KiB. Keep the VF snapshots
 // and the incoming IDs disjoint until all inverse indices are written.
 constexpr int countsOffset = 4096;
+constexpr int stripeIdsOffset = countsOffset + 2 * maxExperts * sizeof(uint16_t);
 constexpr int routeIdsOffset = 8192;
 constexpr int mapOffset = 3072;
 static_assert((maxExperts + 1 + routeStripe + maxExperts / 32) * sizeof(int32_t) <= mapOffset);
-static_assert(countsOffset + 2 * maxExperts * sizeof(uint16_t) <= routeIdsOffset);
+static_assert(stripeIdsOffset + 64 * sizeof(uint32_t) <= routeIdsOffset);
 
 #ifdef __DAV_C310_VEC__
 // Each match mask selects just the low byte of matching INT32 IDs. Group
@@ -570,7 +571,7 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
 #endif
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
-    __gm__ const int32_t* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends,
+    __gm__ int32_t* inverse, __gm__ int32_t* ends,
     __ubuf__ int32_t* starts, __ubuf__ uint16_t* counts, __gm__ int32_t* scales, __ubuf__ const int32_t* rowScales)
 {
     const int tid = Simt::GetThreadIdx<0>();
@@ -585,7 +586,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
     auto* valid = bins + 12;
     auto* keys = valid + 12;
     if (tid < 64) {
-        const int id = ids[first + tid];
+        const int id = reinterpret_cast<__ubuf__ const int32_t*>(stripeIdsOffset)[tid];
         keys[tid] = static_cast<unsigned>(id) < 384 ? id : 384;
     }
     const int n = counts[tid];
@@ -932,9 +933,17 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
         if (tokens) {
             LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
             LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
-            DataCopy(rows, input[first / 8 * width], tokens * width);
             DataCopyPad(rowScales, multipliers[first / 8], {static_cast<uint16_t>(tokens), 4U, 0U, 0U, 0U},
                         {false, 0U, 0U, 0.0f});
+            if (base) {
+                // Route needs the scale and IDs only. Start its histogram
+                // while MTE2 is still loading the eight INT8 rows for Pack.
+                LocalTensor<uint32_t> inputKeys(TPosition::VECCALC, stripeIdsOffset, 64);
+                DataCopy(inputKeys, source[first], 64);
+                DataCopy(data, source, slots);
+                SetFlag<HardEvent::MTE2_V>(0);
+            }
+            DataCopy(rows, input[first / 8 * width], tokens * width);
             SetFlag<HardEvent::MTE2_MTE3>(0);
         }
     }
@@ -961,8 +970,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             SetFlag<HardEvent::V_S>(0);
             WaitFlag<HardEvent::V_S>(0);
         } else if (tokens) {
-            DataCopy(data, source, slots);
-            SetFlag<HardEvent::MTE2_V>(0);
+            if (!base || !prequantized) {
+                DataCopy(data, source, slots);
+                SetFlag<HardEvent::MTE2_V>(0);
+            }
             // MTE2 loads the shared coefficients and first two BF16 rows
             // while the vector pipe counts routes and assigns destinations.
             if constexpr (!prequantized) {
@@ -984,7 +995,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             PipeBarrier<PIPE_V>();
             auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
             if (base) {
-                Simt::VF_CALL<ScanStripe448>(Simt::Dim3{384}, ids, inverse, ends,
+                Simt::VF_CALL<ScanStripe448>(Simt::Dim3{384}, inverse, ends,
                     histogram, counts, reinterpret_cast<__gm__ int32_t*>(packedScale),
                     reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset));
             } else if (stripe == 32) {
@@ -1025,7 +1036,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
         if (base) {
             asc_sync_inter_arrive(PIPE_MTE3, 1);
             asc_sync_inter_wait(PIPE_S, 0);
-            const int owner = (block + 27) % 56;
+            const int owner = (block + 1) % blocks;
             if (owner < 15) {
                 const Wire wire{rank, slots, width, experts / 16, slots, 1};
                 const int peer = MegaMoeUrma::PeerForOwner(rank, owner);
@@ -1854,6 +1865,14 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     LocalTensor<int32_t> positions(TPosition::VECCALC, 256, 64);
     const int laneBegin = owner;
     constexpr int laneStride = blocks;
+    // Each source owns one 128-byte signal slot. Cache the 32-byte
+    // block containing its immutable local epoch alongside the row map.
+    static_assert(signalStride == 128 && headSignal % 32 == 0);
+    constexpr int epochStride = 32 / sizeof(uint64_t);
+    LocalTensor<uint64_t> epochs(TPosition::VECCALC, 512, 16 * epochStride);
+    GlobalTensor<uint64_t> sequenceData;
+    sequenceData.SetGlobalBuffer(LocalEpoch(base, 0));
+    DataCopy(epochs, sequenceData, DataCopyParams{16, 1, signalStride / 32 - 1, 0});
     int cuts[8];
     uint32_t pending[8];
     {
@@ -1903,16 +1922,39 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     // Keep the original TopK arithmetic order. Complete rows covered by
     // the prefix before waiting for the other rows' actual remote writers.
     uint32_t checked = 0;
+    uint32_t remaining = 0;
 #ifdef DEEPEP_LIQUID_TRACE
     int waits = 0;
 #endif
     for (int pass = 0; pass < 3; ++pass) {
         const bool phase = pass != 0;
         if (pass == 1) PipeBarrier<PIPE_V>();
-        for (int i = 0; i < 8; ++i) {
+        for (int step = 0; step < 8; ++step) {
+            int i = step;
+            if (pass == 0 && !cuts[i]) continue;
+            if (pass == 1 && pending[i]) {
+                remaining |= 1U << i;
+                continue;
+            }
+            if (pass == 2) {
+                if (!remaining) break;
+                // Reuse each acquired peer immediately. The lowest token
+                // index wins ties. Arithmetic within a token never moves.
+                int best = 9;
+                uint32_t options = remaining;
+                while (options) {
+                    const int k = GetBitCount<1>((options & -options) - 1);
+                    const int unseen = GetBitCount<1>(pending[k] & ~checked);
+                    if (unseen < best) {
+                        best = unseen;
+                        i = k;
+                    }
+                    if (!best) break;
+                    options &= options - 1;
+                }
+                remaining &= ~(1U << i);
+            }
             const int cut = cuts[i];
-            if (!phase && !cut) continue;
-            if (phase && (pass == 2) != (pending[i] != 0)) continue;
             if (pass == 2 && (pending[i] & ~checked)) {
                 uint32_t missing = pending[i] & ~checked;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -1922,7 +1964,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
 #endif
                 while (missing) {
                     const int peer = GetBitCount<1>((missing & -missing) - 1);
-                    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+                    const uint64_t sequence = epochs.GetValue(peer * epochStride);
                     MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
                     missing &= missing - 1;
                 }
@@ -2540,9 +2582,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // On a different expert layout the speculative columns cannot be
     // consumed. Return all four credits before running the generic path.
     if (fusedDispatch && !stream) {
-        for (uint32_t slot = 0; slot < stages; ++slot) {
+        for (uint32_t slot = 0; slot < primedHalves / 2; ++slot) {
             asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, slot));
-            asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, 8 + slot));
+            asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, 2 * stages + slot));
             asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
         }
     }

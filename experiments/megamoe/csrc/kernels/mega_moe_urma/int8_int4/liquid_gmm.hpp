@@ -22,8 +22,11 @@ template <uint32_t banks, bool single>
 constexpr uint32_t inputBanks = single ? 4 : banks;
 template <uint32_t banks, bool single>
 constexpr uint32_t outputBanks = single ? 3 : banks;
-constexpr uint32_t stages = 4;
-constexpr uint32_t emptyFlag = 4;
+// Give the producer one additional L1 tile to absorb short waits for
+// activation rows. The activation reader needs only one tile of lookahead.
+constexpr uint32_t stages = 5;
+constexpr uint32_t actBanks = 8 - stages;
+constexpr uint32_t emptyFlag = stages;
 // Four row waves. Shrink a heavy peer's head to the first expert.
 constexpr int parts = 4;
 constexpr int headDivisor = 8;
@@ -69,14 +72,14 @@ __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
     return rows < 512 ? rows : 512;
 }
 
-static_assert(2 * stages * tileBytes <= 512 * 1024);
+static_assert((stages + actBanks) * tileBytes <= 512 * 1024);
 
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
 
 // One producer expands all eight K32 planes, or two producers expand four each.
 // Bit 4 selects the producer on the Cube side of an intra-block event.
-// With one producer, IDs 0..3 and 8..11 distinguish the K128 halves.
-// IDs 4..7 return each L1 slot after both halves have been consumed.
+// With one producer, 0..4 and 10..14 distinguish the two K128 halves.
+// IDs 5..9 return each L1 slot after both halves have been consumed.
 __aicore__ inline uint32_t PeerFlag(uint32_t producer, uint32_t id)
 {
     return (producer << 4) | id;
@@ -256,7 +259,7 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
     copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
-    const uint32_t ready = single ? PeerFlag(0, producer * 8 + slot) : PeerFlag(producer, slot);
+    const uint32_t ready = single ? PeerFlag(0, producer * 2 * stages + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
 }
 // Only the last inputBanks-1 reads can still be pending. Consume those
@@ -275,7 +278,7 @@ __aicore__ inline void FinishWeights(uint32_t first, uint32_t end LIQUID_SAMPLE_
 #ifdef __DAV_C310_CUBE__
 __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence)
 {
-    const uint32_t slot = sequence % stages;
+    const uint32_t slot = sequence % actBanks;
     const uint32_t mBlocks = (m + 15) / 16;
     auto* a = reinterpret_cast<__cbuf__ int8_t*>((stages + slot) * tileBytes);
     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
@@ -288,17 +291,18 @@ template <bool single>
 __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
 {
     const uint32_t slot = sequence % stages;
+    const uint32_t activation = sequence % actBanks;
     const uint32_t mBlocks = (m + 15) / 16;
-    auto* a = reinterpret_cast<__cbuf__ int8_t*>((stages + slot) * tileBytes);
+    auto* a = reinterpret_cast<__cbuf__ int8_t*>((stages + activation) * tileBytes);
     auto* b = reinterpret_cast<__cbuf__ int8_t*>(slot * tileBytes);
     auto* acc = reinterpret_cast<__cc__ int32_t*>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(activation);
     for (uint32_t part = 0; part < 2; ++part) {
         auto* left = reinterpret_cast<__ca__ int8_t*>(part * halfBytes);
         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
-        const uint32_t ready = single ? PeerFlag(0, part * 8 + slot) : PeerFlag(part, slot);
+        const uint32_t ready = single ? PeerFlag(0, part * 2 * stages + slot) : PeerFlag(part, slot);
         asc_sync_intra_wait(PIPE_MTE1, ready);
         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
         if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
@@ -318,7 +322,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         asc_mmad(acc, left, right, m, 128, tile, flag, true, false, group == 0 && part == 0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(part);
     }
-    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(activation);
 }
 #endif
 
@@ -352,8 +356,9 @@ template <uint32_t banks, bool single>
 __aicore__ inline void OpenRing()
 {
 #ifdef __DAV_C310_CUBE__
-    for (uint32_t slot = 0; slot < stages; ++slot) {
+    for (uint32_t slot = 0; slot < actBanks; ++slot)
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+    for (uint32_t slot = 0; slot < stages; ++slot) {
         asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
         if constexpr (!single) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(1, emptyFlag + slot));
     }
@@ -378,7 +383,7 @@ __aicore__ inline void CloseRing()
     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
     AscendC::SetMMColumnMajor();
     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
-    for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+    for (uint32_t slot = 0; slot < actBanks; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
 #else
     for (uint32_t bank = 0; bank < inputBanks<banks, single>; ++bank) {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
@@ -431,8 +436,10 @@ constexpr int streamExperts = 24;
 // Each of the two tail experts gets 20 lanes. The first uses AIV0s only,
 // the second uses the remaining eight AIV0s and twelve activation lanes.
 constexpr int tailLanes = 20;
-constexpr int tailFlag = 12;
-constexpr uint32_t primedHalves = stages * 2;
+constexpr int tailFlag = 15;
+constexpr uint32_t primedHalves = 8;
+static_assert(3 * stages <= tailFlag && tailFlag < 16);
+static_assert(primedHalves % 2 == 0 && primedHalves <= 2 * stages);
 // AIV inter-core flags 0..5 belong to dispatch. Keep the activation
 // generation live longer than the four-step FC1 lead.
 constexpr int rowFlag = 6;
