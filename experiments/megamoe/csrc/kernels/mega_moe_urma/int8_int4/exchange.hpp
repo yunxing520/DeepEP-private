@@ -94,7 +94,7 @@ constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
 constexpr int prefixReady = 112;
-constexpr int notifyEnd = 19;
+constexpr int notifyEnd = 20;
 constexpr int prefixSlots = 4;
 static_assert(prefixReady + sizeof(uint64_t) <= signalStride);
 constexpr int middleSignal = 88;
@@ -2336,7 +2336,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 LIQUID_TRACE_MARK(12 + 2 * previous);
                 const bool advance = w.merged && previous == 2 && end >= ends[notifyEnd - 1];
                 sender.Post(base, w, txQ, limit, advance);
-                // Only release a prefix containing all 19 experts, even
+                // Only release a prefix containing all 20 experts, even
                 // when a hot expert shifts this rank's wave boundaries.
                 if (advance) {
                     const int offset = w.Return() + w.slots * w.width + sender.first * 4;
@@ -2367,10 +2367,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     OpenRing<banks, true>();
     // Derive the schedule from this rank's map on both Cube and AIV0.
     // The contiguous FC2 quotas require one M tile per expert and complete
-    // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
+    // experts at the 8, 14 and 20 boundaries. Other routes use round robin.
     bool linear = experts == 24 && w.slots == 448 * 8 && cuts[1].expert == 8 &&
-                  cuts[2].expert == 14 && cuts[3].expert == 19 &&
-                  cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
+                  cuts[2].expert == 14 && cuts[3].expert == 20 &&
+                  cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[19];
     if (linear) {
         int previous = 0;
 #pragma unroll 4
