@@ -197,13 +197,14 @@ def decode(path, case, bs, rank):
             counts = records[:28, 2]
             original = np.array([len(range(core, tasks[stage], 28)) for core in range(28)])
             layout = records[:28, 189]
-            if np.all(layout == 1):
+            if np.all(layout == 1) or np.all(layout == 2):
                 # Contiguous FC2 stripes are assigned in physical block
                 # order. Reconstruct each stripe from the actual wave ends.
                 totals = records[:28, 176:189:4]
                 per_wave = np.diff(totals, axis=1, prepend=0)
+                expected = [120, 90, 90, 60] if layout[0] == 2 else [120, 90, 75, 75]
                 if (not np.array_equal(totals, records[28::2, 176:189:4]) or
-                        not np.array_equal(per_wave.sum(axis=0), [120, 90, 75, 75])):
+                        not np.array_equal(per_wave.sum(axis=0), expected)):
                     raise ValueError(f"{path}: inconsistent FC2 wave counts")
                 prior = totals.sum(axis=0)
                 starts = np.cumsum(per_wave, axis=0) - per_wave + np.r_[0, prior[:-1]]

@@ -62,6 +62,34 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     return {e, aligned};
 }
 
+// The linear FC2 schedule moves expert 19 and its full 15-column
+// projection into the shared quantization wave. FC1 and SwiGLU keep
+// their original boundaries. Both kernels derive the cut from this map.
+constexpr int sharedExperts = 20;
+__aicore__ inline bool LinearSchedule(__gm__ int64_t* ends, int experts, int slots)
+{
+    if (experts != 24 || slots != 448 * 8) return false;
+    if (WaveEnd(ends, experts, 0).expert != 8 || WaveEnd(ends, experts, 1).expert != 14 ||
+        WaveEnd(ends, experts, 2).expert != 19) return false;
+    // Exactly one nonempty M tile per expert also guarantees the cuts
+    // above coincide with the ends of experts 7, 13 and 18.
+    bool linear = true;
+    int previous = 0;
+#pragma unroll 4
+    for (int e = 0; e < 24; ++e) {
+        const int next = ends[e];
+        linear &= static_cast<uint32_t>(next - previous - 1) < tile;
+        previous = next;
+    }
+    return linear;
+}
+
+__aicore__ inline int LastReturnStart(__gm__ int64_t* ends, int experts, int slots)
+{
+    if (LinearSchedule(ends, experts, slots)) return ends[sharedExperts - 1];
+    return WaveEnd(ends, experts, parts - 2).row;
+}
+
 __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
     // BuildMap supplies the common prefix, including locally packed rows.
@@ -431,7 +459,14 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     }
 #endif
 #ifdef __DAV_C310_CUBE__
-    if constexpr (pass == Pass::Down) WaitInput(activationFlag + wave);
+    if constexpr (pass == Pass::Down) {
+        // Lanes 23..27 execute expert 19 in wave 2. Its activations
+        // belong to wave 3; acquire that event once, before the first
+        // load, and skip its second consumption in wave 3.
+        const bool borrowed = linear && get_block_idx() >= 23;
+        if (!borrowed || wave != 3) WaitInput(activationFlag + wave);
+        if (borrowed && wave == 2) WaitInput(activationFlag + 3);
+    }
     if constexpr (pass == Pass::Up) {
         if (wave == 0) WaitInput(headFlag);
         if (wave == 1 || wave == 2) WaitInput(gatherFlag + wave);
@@ -454,14 +489,15 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         if (linear) {
             // One FC1 column consumes fifteen weight tiles, one FC2 column five.
             // Give more FC2 work to the lanes with just eight FC1 columns.
-            // Prefixes over 28 physical cores partition 120/90/75/75 FC2
-            // columns. Total cost over both layers is 190 or 195 K tiles.
+            // Keep each lane's total work constant across waves 2 and 3.
+            // Columns [75,90) in wave 2 all belong to expert 19.
             constexpr uint8_t boundaries[parts][29] = {
                 {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 69, 74, 79, 84, 89, 94, 99, 104, 108, 112, 116, 120},
                 {0, 3, 6, 9, 12, 15, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 42, 46, 50, 54, 58, 62, 66, 70, 75, 80, 85, 90},
-                {0, 2, 4, 6, 8, 10, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 71, 73, 75},
-                {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 69, 72, 75}
+                {0, 3, 6, 9, 12, 15, 18, 22, 26, 30, 34, 38, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72, 75, 78, 81, 84, 87, 90},
+                {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 27, 30, 33, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60}
             };
+            static_assert(boundaries[2][23] == 75 && boundaries[2][28] == 90);
             const int lane = get_block_idx();
             task = boundaries[wave][lane];
             stopTask = boundaries[wave][lane + 1];

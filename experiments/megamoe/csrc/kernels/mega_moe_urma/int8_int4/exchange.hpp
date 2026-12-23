@@ -94,7 +94,7 @@ constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
 constexpr int prefixReady = 112;
-constexpr int notifyEnd = 19;
+constexpr int notifyEnd = gmm::sharedExperts;
 constexpr int prefixSlots = 4;
 static_assert(prefixReady + sizeof(uint64_t) <= signalStride);
 constexpr int middleSignal = 88;
@@ -1677,13 +1677,12 @@ struct ReturnPeer {
 // header before the barrier: a later dispatch may use a different stride.
 __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, __gm__ uint8_t* base,
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
-    __gm__ int64_t* groups, __gm__ int32_t* destinations, __gm__ int8_t* codes, __gm__ float* scales
-    LIQUID_TRACE_PARAM)
+    __gm__ int64_t* groups, __gm__ int32_t* destinations, __gm__ int8_t* codes, __gm__ float* scales,
+    int first LIQUID_TRACE_PARAM)
 {
     int total = 0;
     {
         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
-        const int first = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
         if (owner < 15) {
             sender.Init(base, w, owner);
             total = ReadGmBypassDCache(sender.prefix + sender.begin + w.local - 1) - sender.first;
@@ -1712,8 +1711,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
     InitSocState();
     const int owner = GetBlockIdx();
     ReturnPeer sender;
+    const int first = gmm::LastReturnStart(groups, w.local, w.slots);
     const int total = PrepareLastReturn(sender, w, owner, base, dot, channels, rowScales,
-                                        expertIds, groups, destinations, codes, scales LIQUID_TRACE_ARG);
+                                        expertIds, groups, destinations, codes, scales, first LIQUID_TRACE_ARG);
     if (owner < 15) {
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
@@ -1859,15 +1859,16 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     InitSocState();
     const int owner = GetBlockIdx();
     ReturnPeer sender;
+    const int first = gmm::LastReturnStart(groups, w.local, w.slots);
     const int total = PrepareLastReturn(sender, w, owner, base, dot, channels, rowScales,
-                                        expertIds, groups, destinations, codes, scales LIQUID_TRACE_ARG);
+                                        expertIds, groups, destinations, codes, scales, first LIQUID_TRACE_ARG);
     if (owner < 15) {
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         // If the third wave stopped inside an earlier expert, release
         // both notifications here, after the remaining scale writes.
         const int offset = w.Return() + w.slots * w.width + sender.first * 4;
         auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
-        const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
+        const bool early = first >= groups[notifyEnd - 1];
         const int sentScales = early ? sender.sent : 0;
         sender.Post(base, w, codes, total, true);
         sender.window.Push(base, offset + 4 * sentScales, ratio + 4 * sentScales, 4 * (total - sentScales), sender.peer);
@@ -2176,6 +2177,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int workers = get_block_num();
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
+    const bool linear = LinearSchedule(ends, experts, w.slots);
+    const Boundary lastReturn = linear ? Boundary{sharedExperts, static_cast<int>(ends[sharedExperts - 1])}
+                                       : cuts[sharedWave + 1];
 #ifdef __DAV_C310_VEC__
     // Send the first complete experts of the second wave before quantizing
     // its remaining rows. Empty experts still advance the same event.
@@ -2185,8 +2189,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int splitRow = split ? static_cast<int>(ends[earlyEnd - 1]) : cuts[1].row;
     // A long tail of tiny experts keeps AIV0 busy expanding weights.
     // Share the third return only when the remaining FC2 work is small.
-    const int tailExperts = experts - cuts[sharedWave + 1].expert;
-    const int returnRows = cuts[sharedWave + 1].row - cuts[sharedWave].row;
+    const int tailExperts = experts - lastReturn.expert;
+    const int returnRows = lastReturn.row - cuts[sharedWave].row;
     const bool shareReturn = experts == 24 && returnRows >= 640 && tailExperts <= experts / 3;
     if (get_subblockid() == 1) {
         // The wire splits by expert, the compute waves by actual row count.
@@ -2318,7 +2322,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                     LIQUID_TRACE_MARK(23);
                 }
             }
-            const int end = cuts[previous + 1].row;
+            const int end = previous == sharedWave ? lastReturn.row : cuts[previous + 1].row;
             const int producers = shareReturn && previous == sharedWave ? 2 * workers : workers;
             if (split && previous == 1) {
                 row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
@@ -2336,7 +2340,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 LIQUID_TRACE_MARK(12 + 2 * previous);
                 const bool advance = w.merged && previous == 2 && end >= ends[notifyEnd - 1];
                 sender.Post(base, w, txQ, limit, advance);
-                // Only release a prefix containing all 19 experts, even
+                // Only release a prefix containing all 20 experts, even
                 // when a hot expert shifts this rank's wave boundaries.
                 if (advance) {
                     const int offset = w.Return() + w.slots * w.width + sender.first * 4;
@@ -2365,24 +2369,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     uint32_t sequence = 0;
     OpenRing<banks, true>();
-    // Derive the schedule from this rank's map on both Cube and AIV0.
-    // The contiguous FC2 quotas require one M tile per expert and complete
-    // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
-    bool linear = experts == 24 && w.slots == 448 * 8 && cuts[1].expert == 8 &&
-                  cuts[2].expert == 14 && cuts[3].expert == 19 &&
-                  cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
-    if (linear) {
-        int previous = 0;
-#pragma unroll 4
-        for (int e = 0; e < 24; ++e) {
-            const int next = ends[e];
-            linear &= static_cast<uint32_t>(next - previous - 1) < tile;
-            previous = next;
-        }
-    }
 #if defined(DEEPEP_LIQUID_TRACE) && defined(__DAV_C310_CUBE__)
     auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
-    asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : 0));
+    asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 2 : 0));
 #endif
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
@@ -2392,8 +2381,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         }
         if (wave >= lead) {
             const int ready = wave - lead;
-            RunGmm<banks, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
-                                  ready, sequence LIQUID_TRACE_ARG, nullptr, linear);
+            const Boundary begin = ready == parts - 1 ? lastReturn : cuts[ready];
+            const Boundary end = ready == sharedWave ? lastReturn : cuts[ready + 1];
+            RunGmm<banks, Pass::Down>(reduce, ends, dot, experts, begin, end,
+                                    ready, sequence LIQUID_TRACE_ARG, nullptr, linear);
         }
     }
 #ifdef __DAV_C310_VEC__
@@ -2419,7 +2410,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_store_dev(helper + 1, asc_get_system_cycle());
 #endif
         row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-            index, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers);
+            index, cuts[sharedWave].row, lastReturn.row, k, worker + workers, 2 * workers);
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(helper + 2, asc_get_system_cycle());
 #endif
