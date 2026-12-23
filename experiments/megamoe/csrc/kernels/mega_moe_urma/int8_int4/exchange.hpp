@@ -1377,7 +1377,9 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
 enum Move { Gather, Scatter, Unpack };
 #if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
 // The map is expert-major, with consecutive rows from the same source.
-// Coalesce runs inside an eight-row stripe without crossing a source boundary.
+// Only the late gather uses wider stripes. Fifteen of its workers still own
+// the peer queues, while the early activation workers skip this copy.
+template <int rowsPerStripe = 8, int banks = 4>
 __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
     __gm__ uint32_t* localQ, __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS,
     __gm__ int32_t* ends, __gm__ int32_t* index, Wire w, int firstRow, int rows, int worker, int workers,
@@ -1389,8 +1391,6 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
                             * TraceSpan::words + 8 + segment * 46;
     int acquired = 0;
 #endif
-    constexpr int rowsPerStripe = 8;
-    constexpr int banks = 4;
     constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
     static_assert(banks * bankBytes <= 248 * 1024);
     InitSocState();
@@ -2208,6 +2208,14 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         const int owner = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
         const bool queueReads = w.merged && DirectPull(w.rank, owner, w.slots, w.local);
         const int frontier = queueReads ? ends[pushedExperts - 1] : 0;
+        // The first two gathers release FC1 waves 0 and 1. While the
+        // remaining 20 lanes gather waves 2 and 3, eight non-senders
+        // can consume the first FIX event and quantize 32 rows each.
+        constexpr int tailWorkers = 20;
+        constexpr int earlyWorkers = 28 - tailWorkers;
+        constexpr int earlyRows = earlyWorkers * 32;
+        const bool overlap = w.merged && split && workers == 28 && cuts[1].row >= earlyRows;
+        const bool earlyActivation = overlap && worker >= tailWorkers;
         bool consumed = false;
         for (int cut = 0; cut < 3; ++cut) {
             const int end = cut == 2 ? cuts[parts].row : cuts[cut + 1].row;
@@ -2220,7 +2228,12 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             asc_store_dev(record + 8 + (cut + 1) * 46, static_cast<int64_t>(0));
             asc_store_dev(record + 2 + 2 * cut, asc_get_system_cycle());
 #endif
-            if (begin < end) {
+            if (overlap && cut == 2) {
+                if (!earlyActivation && begin < end) {
+                    GatherRuns<16, 3>(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+                        prefix, index, w, begin, end, worker, tailWorkers, base, signal, cut + 1 LIQUID_TRACE_ARG);
+                }
+            } else if (begin < end) {
                 GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
                            prefix, index, w, begin, end, worker, workers, base, signal, cut + 1 LIQUID_TRACE_ARG);
                 begin = end;
@@ -2239,7 +2252,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 WaitFlag<HardEvent::S_MTE3>(0);
                 consumed = true;
             }
-            PublishInput(gatherFlag + cut);
+            if (earlyActivation && cut == 2) {
+                // Contribute the empty stripe now. Waiting on MTE3 here
+                // would prevent activation stores during the tail gather.
+                asc_sync_inter_arrive(PIPE_MTE3, gatherFlag + 2);
+            } else {
+                PublishInput(gatherFlag + cut);
+            }
 #ifdef DEEPEP_LIQUID_TRACE
             asc_store_dev(record + 3 + 2 * cut, asc_get_system_cycle());
 #endif
@@ -2272,6 +2291,16 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 int beginRow = cuts[wave].row;
                 int endRow = cuts[wave + 1].row;
                 int lane = worker, lanes = workers;
+                if (wave == 0 && overlap) {
+                    if (earlyActivation) {
+                        row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
+                            scales, nullptr, 0, earlyRows, n / 2, worker - tailWorkers, earlyWorkers, k);
+                        // FC1 wave 2 can start once all input stripes landed.
+                        asc_sync_inter_wait(PIPE_MTE3, gatherFlag + 2);
+                        asc_sync_intra_arrive(PIPE_MTE3, gatherFlag + 2);
+                    }
+                    beginRow = earlyRows;
+                }
                 // Fifteen lanes just submitted the first return. Give them
                 // a shorter final activation stripe to offset that delay.
                 if (wave == 3 && experts == 24 && w.slots == 448 * 8) {
@@ -2285,8 +2314,14 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                         lanes -= 15;
                     }
                 }
-                row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
-                    scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
+                if (wave == 0 && earlyActivation) {
+                    // This lane already consumed the FIX fence for the prefix.
+                    row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes,
+                        scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
+                } else {
+                    row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
+                        scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
+                }
                 PublishInput(activationFlag + wave);
                 LIQUID_TRACE_MARK(5 + 3 * wave);
 #ifdef DEEPEP_LIQUID_TRACE
