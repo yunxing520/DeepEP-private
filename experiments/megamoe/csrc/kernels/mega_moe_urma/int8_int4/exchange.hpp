@@ -1691,7 +1691,8 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
                                        sender.begin, sender.peer, w.slots, first);
         }
         row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
-            destinations, first, groups[w.local - 1], w.width);
+            destinations, first, groups[w.local - 1], w.width, GetBlockIdx(), GetBlockNum()
+            LIQUID_SAMPLE_ARG(timer.record + 32));
         LIQUID_TRACE_MARK(2);
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
@@ -2286,7 +2287,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                     }
                 }
                 row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
-                    scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
+                    scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k
+                    LIQUID_SAMPLE_ARG(timer.record + 32 + wave * 8));
                 PublishInput(activationFlag + wave);
                 LIQUID_TRACE_MARK(5 + 3 * wave);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2307,7 +2309,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
             if (split && previous == 1) {
                 row_quant::ReturnRowsPipelined<true>(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, cuts[1].row, splitRow, k, worker, workers);
+                    index, cuts[1].row, splitRow, k, worker, workers LIQUID_SAMPLE_ARG(timer.record + 56));
                 LIQUID_TRACE_MARK(21);
                 asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
                 asc_sync_inter_wait(PIPE_S, packetFlag);
@@ -2322,10 +2324,11 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             const int producers = shareReturn && previous == sharedWave ? 2 * workers : workers;
             if (split && previous == 1) {
                 row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, splitRow, end, k, worker, producers);
+                    index, splitRow, end, k, worker, producers LIQUID_SAMPLE_ARG(timer.record + 40));
             } else {
                 row_quant::ReturnRowsPipelined<true>(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, previous == 1 ? splitRow : cuts[previous].row, end, k, worker, producers);
+                    index, previous == 1 ? splitRow : cuts[previous].row, end, k, worker, producers
+                    LIQUID_SAMPLE_ARG(timer.record + 32 + previous * 8));
             }
             LIQUID_TRACE_MARK(5 + 3 * previous);
             asc_sync_inter_arrive(PIPE_MTE3, sendFlag + previous);
@@ -2419,7 +2422,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_store_dev(helper + 1, asc_get_system_cycle());
 #endif
         row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-            index, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers);
+            index, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers
+            LIQUID_SAMPLE_ARG(helper + 46));
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(helper + 2, asc_get_system_cycle());
 #endif

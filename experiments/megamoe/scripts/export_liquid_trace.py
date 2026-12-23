@@ -124,6 +124,65 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
         raise ValueError(f"Wait outside {stage} on Cube {number}")
 
 
+def split_vector_samples(events, activation, returns):
+    """Replace only device-fenced samples. Keep the rest as mixed pipeline time."""
+    samples = {}
+
+    def add(stage, vector, ticks, names):
+        times = list(map(int, ticks))
+        if not times[0]:
+            return
+        if times != sorted(times) or len(times) != len(names) + 1:
+            raise ValueError(f"Invalid {stage} sample on AIV {vector}")
+        samples.setdefault((stage, vector), []).append((times, names))
+
+    def row(stage, vector, record, offset):
+        add(stage, vector, record[offset:offset + 2], ("Wait FIX completion",))
+        add(stage, vector, record[offset + 2:offset + 5], ("Wait row inputs / output bank", "VF row sample"))
+
+    for block in range(28):
+        vector = 2 * block + 1
+        for wave in range(4):
+            row("SwiGLU quant", vector, activation[block], 32 + 8 * wave)
+            for index, stage in enumerate(GMM):
+                offset = 96 + 8 * (4 * index + wave)
+                add(stage, vector - 1, activation[block, offset:offset + 6],
+                    ("Wait weight input / UB bank", "VF INT4 expand sample", "Drain to MTE3",
+                     "Wait L1 credit", "Copy UB to L1"))
+        # The two pieces of stripe 1 are recorded independently. AIV0 can
+        # contribute to stripe 2 while its partner is still processing rows.
+        for offset in (32, 56, 40, 48):
+            row("Return quant", vector, returns[56 + block], offset)
+        row("Return quant", vector - 1, returns[56 + block], 64)
+    for vector in range(56):
+        row("Return quant", vector, returns[vector], 32)
+    if not samples:
+        return events
+
+    result = []
+    for stage, track, vector, label, start, end in events:
+        spans = samples.get((stage, vector)) if track == "Vector" else None
+        if not spans or not label.startswith(("Part", "Dequant")):
+            result.append((stage, track, vector, label, start, end))
+            continue
+        for times, names in sorted(spans):
+            if not start <= times[0] < end:
+                continue
+            if times[-1] > end:
+                raise ValueError(f"Sample crosses {stage} / {label} on AIV {vector}")
+            if start < times[0]:
+                result.append((stage, track, vector, label, start, times[0]))
+            for name, a, b in zip(names, times[:-1], times[1:], strict=True):
+                result.append((stage, track, vector, name, a, b))
+            start = times[-1]
+            spans.remove((times, names))
+        if start < end:
+            result.append((stage, track, vector, label, start, end))
+    if any(samples.values()):
+        raise ValueError("Unmatched vector sample outside its producer interval")
+    return result
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     if path.stat().st_size != len(STAGES) * 84 * 192 * 8:
@@ -359,7 +418,9 @@ def decode(path, case, bs, rank):
                     wait, ready, end = map(int, rec[mark:mark + 3])
                     if not 0 < wait <= ready <= end <= stop:
                         raise ValueError(f"{path}: invalid {stage} wave {wave} on AIV {vector}")
-                    events.append((stage, "Vector", vector, "Wait FIX + sync", wait, ready))
+                    slot = 56 if returning and wave == 1 and rec[21] else 32 + 8 * wave
+                    dependency = "Queue FIX dependency" if rec[slot] else "Wait FIX + sync"
+                    events.append((stage, "Vector", vector, dependency, wait, ready))
                     label = "Part + MTE return" if returning and direct else "Part"
                     if returning and wave == 1 and rec[21]:
                         prefix, released, posted = map(int, rec[21:24])
@@ -579,11 +640,14 @@ def decode(path, case, bs, rank):
         if following < last:
             raise ValueError(f"{path}: inconsistent stage order at {stage}")
         windows[stage] = (begin, following)
+    if waves:
+        events = split_vector_samples(events, activation, return_quant)
     return windows, events
 
 
 ENGINE_KINDS = ("AIC", "AIV0", "AIV1")
 COLORS = {
+    "vf": "good", "mixed": "generic_work",
     "compute": "good", "dequant": "rail_animation", "transfer": "rail_response",
     "wait": "thread_state_iowait", "drain": "thread_state_runnable", "gap": "thread_state_uninterruptible",
     "scope": "generic_work", "empty": "grey", "window": "generic_work",
@@ -595,10 +659,18 @@ def activity(stage, label):
         return "empty"
     if label.startswith(("Wait", "Quiet", "Reuse", "Handshake")):
         return "wait"
-    if label == "Drain":
+    if label == "VF INT4 expand sample":
+        return "dequant"
+    if label.startswith("VF "):
+        return "vf"
+    if label.startswith("Copy "):
+        return "transfer"
+    if label.startswith("Drain"):
         return "drain"
     if label.startswith("Dequant") or label == "Weight producer":
-        return "dequant"
+        return "mixed"
+    if stage in ("SwiGLU quant", "Return quant") and label.startswith("Part"):
+        return "mixed"
     if label.startswith(("Issue", "Part", "TopK")):
         return "compute"
     if label.startswith("Submit") or stage == "Gather":

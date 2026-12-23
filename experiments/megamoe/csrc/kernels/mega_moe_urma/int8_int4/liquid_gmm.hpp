@@ -216,7 +216,7 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 }
 
 template <uint32_t banks, bool single>
-__aicore__ inline void Produce(uint32_t sequence)
+__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM)
 {
     const uint32_t producer = single ? sequence % 2 : get_subblockid();
     constexpr uint32_t outputs = outputBanks<banks, single>;
@@ -228,20 +228,48 @@ __aicore__ inline void Produce(uint32_t sequence)
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * WeightLayout::inputBytes);
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    int64_t drained = 0, readyAt = 0, expanded = 0, freeAt = 0;
+    if (sample) drained = SampleCompletion<AscendC::HardEvent::V_S>();
+#endif
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) readyAt = SampleCompletion<AscendC::HardEvent::V_S>();
+#endif
     if constexpr (groupK == 64) {
         ExpandG64(input, output);
     } else {
         ExpandG256(input, output);
     }
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) expanded = SampleCompletion<AscendC::HardEvent::V_S>();
+#endif
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
     // One credit protects the whole L1 tile. Both copies on AIV0 share
     // the same MTE3 queue and Cube returns the credit after the second read.
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) freeAt = SampleCompletion<AscendC::HardEvent::MTE3_S>();
+#endif
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
-    copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        const int64_t slotAt = SampleCompletion<AscendC::HardEvent::MTE3_S>();
+        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+        const int64_t copied = SampleCompletion<AscendC::HardEvent::MTE3_S>();
+        asc_store_dev(sample, drained);
+        asc_store_dev(sample + 1, readyAt);
+        asc_store_dev(sample + 2, expanded);
+        asc_store_dev(sample + 3, freeAt);
+        asc_store_dev(sample + 4, slotAt);
+        asc_store_dev(sample + 5, copied);
+    } else
+#endif
+    {
+        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+    }
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     const uint32_t ready = single ? PeerFlag(0, producer * 8 + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
@@ -421,6 +449,17 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #else
     LIQUID_TRACE_SCOPE(phase, 28 + get_block_idx() * 2 + get_subblockid());
 #endif
+#if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
+    // AIV1 owns 0..95 of its activation record. AIV0 samples the first
+    // complete K tile produced for this wave in 96..159. Reset on replay.
+    __gm__ int64_t* weightSample = nullptr;
+    if constexpr (single) {
+        weightSample = trace + (static_cast<int>(TraceStage::ActivationQuant) * TraceSpan::lanes
+                               + get_block_idx()) * TraceSpan::words + 96
+                               + 8 * (wave + (pass == Pass::Down ? parts : 0));
+        asc_store_dev(weightSample, static_cast<int64_t>(0));
+    }
+#endif
     const int mark = 173 + 4 * wave;
     if constexpr (single) {
         timer.mark(mark);
@@ -502,7 +541,16 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             for (uint32_t p = 0; p < groups * halves; ++p) {
                 const uint32_t current = firstHalf + p;
                 LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
-                if (current >= firstPending + ahead) Produce<banks, single>(current - ahead);
+                if (current >= firstPending + ahead) {
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+                    if (weightSample && p == ahead) {
+                        Produce<banks, single>(current - ahead, weightSample);
+                        weightSample = nullptr;
+                        continue;
+                    }
+#endif
+                    Produce<banks, single>(current - ahead);
+                }
             }
             sequence += groups;
 #endif
