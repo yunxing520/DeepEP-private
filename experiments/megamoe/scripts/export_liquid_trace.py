@@ -226,6 +226,20 @@ def decode(path, case, bs, rank):
                 labels = ("Read routing", "Wait prefix", prefix, "Wait return", "TopK remainder",
                           "Drain stores", "Quiet" if lane < 15 else "Exit", "Exit")
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    if rec[11] and label in ("Wait prefix", "Wait return"):
+                        phase = 0 if label == "Wait prefix" else 1
+                        received, arrived = map(int, rec[11 + 2 * phase:13 + 2 * phase])
+                        if not left <= received <= arrived <= right:
+                            raise ValueError(f"{path}: out-of-order return events on AIV {lane}")
+                        if lane < 15:
+                            peer = lane + int(lane >= rank)
+                            events.append(("Return", "Peer", peer, label, left, received))
+                            events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, received))
+                        else:
+                            events.append((stage, "Vector", lane, "Local setup", left, received))
+                        events.append((stage, "Vector", lane, "Signal barrier", received, arrived))
+                        events.append((stage, "Vector", lane, f"{label} barrier + fence", arrived, right))
+                        continue
                     events.append((stage, "Vector", lane, label, left, right))
                     if lane < 15 and label in ("Wait prefix", "Wait return", "Quiet"):
                         peer = lane + int(lane >= rank)

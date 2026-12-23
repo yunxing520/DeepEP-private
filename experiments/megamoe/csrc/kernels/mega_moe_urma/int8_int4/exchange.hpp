@@ -1941,9 +1941,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             const int signal = phase ? returnSignal : prefixReady;
             MegaMoeUrma::WaitStartAtLeast(base + sender.peer * signalStride + signal, sequence);
         }
+        // Separate the peer's arrival from waiting for other lanes.
+        LIQUID_TRACE_MARK(11 + 2 * phase);
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
         asc_sync_inter_arrive(PIPE_MTE3, 1 + phase);
+        LIQUID_TRACE_MARK(12 + 2 * phase);
         asc_sync_inter_wait(PIPE_S, 1 + phase);
         SetFlag<HardEvent::S_MTE2>(7);
         WaitFlag<HardEvent::S_MTE2>(7);
