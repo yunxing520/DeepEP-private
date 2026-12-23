@@ -216,7 +216,7 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 }
 
 template <uint32_t banks, bool single>
-__aicore__ inline void Produce(uint32_t sequence)
+__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM)
 {
     const uint32_t producer = single ? sequence % 2 : get_subblockid();
     constexpr uint32_t outputs = outputBanks<banks, single>;
@@ -228,20 +228,48 @@ __aicore__ inline void Produce(uint32_t sequence)
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * WeightLayout::inputBytes);
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    int64_t drained = 0, readyAt = 0, expanded = 0, freeAt = 0;
+    if (sample) drained = SampleCompletion<AscendC::HardEvent::V_S>();
+#endif
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) readyAt = SampleCompletion<AscendC::HardEvent::V_S>();
+#endif
     if constexpr (groupK == 64) {
         ExpandG64(input, output);
     } else {
         ExpandG256(input, output);
     }
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) expanded = SampleCompletion<AscendC::HardEvent::V_S>();
+#endif
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
     // One credit protects the whole L1 tile. Both copies on AIV0 share
     // the same MTE3 queue and Cube returns the credit after the second read.
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) freeAt = SampleCompletion<AscendC::HardEvent::MTE3_S>();
+#endif
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
-    copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        const int64_t slotAt = SampleCompletion<AscendC::HardEvent::MTE3_S>();
+        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+        const int64_t copied = SampleCompletion<AscendC::HardEvent::MTE3_S>();
+        asc_store_dev(sample, drained);
+        asc_store_dev(sample + 1, readyAt);
+        asc_store_dev(sample + 2, expanded);
+        asc_store_dev(sample + 3, freeAt);
+        asc_store_dev(sample + 4, slotAt);
+        asc_store_dev(sample + 5, copied);
+    } else
+#endif
+    {
+        copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+    }
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     const uint32_t ready = single ? PeerFlag(0, producer * 8 + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
@@ -407,6 +435,11 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
+// AIV inter-core flags 0..5 belong to dispatch. Keep the activation
+// generation live longer than the four-step FC1 lead.
+constexpr int rowFlag = 6;
+constexpr int rowDepth = 8;
+static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
 // The next ten FC1 columns rotate through all 28 cores. Assign each FC2
 // column to a different core, preferring the least work issued so far
@@ -426,7 +459,7 @@ __aicore__ inline int DownColumn(int expert, int lane)
 
 template <uint32_t banks, bool single>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
-    int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear)
+    int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
 {
     const uint32_t k = projection.k;
     const uint32_t groups = k / tile;
@@ -452,7 +485,9 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     for (uint32_t p = 0; p < groups * halves; ++p) {
         const uint32_t current = firstHalf + p;
         LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
-        if (current >= firstPending + ahead) Produce<banks, single>(current - ahead);
+        if (current >= firstPending + ahead) {
+            Produce<banks, single>(current - ahead LIQUID_SAMPLE_ARG(p == ahead ? sample : nullptr));
+        }
     }
     sequence += groups;
 #endif
@@ -500,19 +535,29 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         const int upColumn = (lane + 28 - (step * 10) % 28) % 28;
         const int downColumn = ready >= 0 ? DownColumn(ready, lane) : -1;
         const int mark = 3 + step * 5;
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        // Each lane issues at most one projection in a step. Sample the
+        // first K128 of each issued column in the unused GMM2 timeline.
+        auto* sample = second.record + 3 + 6 * step;
+#ifdef __DAV_C310_VEC__
+        asc_store_dev(sample, static_cast<int64_t>(0));
+#endif
+#endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0) WaitInput(headFlag);
-        if (step == 3) WaitInput(gatherFlag);
-        if (step == 8) WaitInput(gatherFlag + 1);
-        if (step == 14) WaitInput(gatherFlag + 2);
-        if (ready >= 0) {
-            // All AIV1s write disjoint rows. Join the 28 paired releases
-            // on Cube so AIV0 can continue supplying weights uninterrupted.
-            asc_sync_intra_wait(PIPE_S, PeerFlag(1, activationFlag + ready % streamLead));
-            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
+        if (step == 0 || step == 14) WaitInput(headFlag);
+        if (step == 3 || step == 19) WaitInput(gatherFlag);
+        if (step == 6) WaitInput(gatherFlag + 1);
+        if (step == 9) WaitInput(gatherFlag + 2);
+#else
+        // Join the paired AIV1 writers from the weight lane. Recycle each
+        // event after eight experts, without stalling the corresponding FC1.
+        if (step < streamExperts) {
+            const int flag = rowFlag + step % rowDepth;
+            if (step >= rowDepth) asc_sync_inter_wait(PIPE_MTE3, flag);
+            asc_sync_inter_arrive(PIPE_MTE3, flag);
         }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
@@ -520,14 +565,18 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (step < streamExperts && upColumn < 10) {
             const int row = step ? ends[step - 1] : 0;
-            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, 0, true);
+            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, 0, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++up.issued;
 #endif
         }
 #ifdef __DAV_C310_CUBE__
         if (step < streamExperts) asc_sync_inter_arrive(PIPE_FIX, upFlag + step % streamLead);
-        if (ready >= 0) asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(144 + step);
+#endif
+        // Only the 15 consumers of this expert need its activated rows.
+        if (downColumn >= 0) WaitInput(activationFlag + ready % streamLead);
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark + 2);
@@ -535,7 +584,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (downColumn >= 0) {
             const int row = ready ? ends[ready - 1] : 0;
-            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, 0, true);
+            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, 0, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++down.issued;
 #endif
@@ -555,6 +604,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     }
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(first.record + 2, static_cast<int64_t>(up.issued));
+    asc_store_dev(first.record + 191, static_cast<int64_t>(rowDepth));
     asc_store_dev(second.record + 2, static_cast<int64_t>(down.issued));
 #endif
 }

@@ -124,6 +124,68 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
         raise ValueError(f"Wait outside {stage} on Cube {number}")
 
 
+def split_vector_samples(events, activation, returns, down):
+    """Replace only device-fenced samples. Keep the rest as mixed pipeline time."""
+    samples = {}
+
+    def add(stage, vector, ticks, names):
+        times = list(map(int, ticks))
+        if not times[0]:
+            return
+        if times != sorted(times) or len(times) != len(names) + 1:
+            raise ValueError(f"Invalid {stage} sample on AIV {vector}")
+        samples.setdefault((stage, vector), []).append((times, names))
+
+    def row(stage, vector, record, offset):
+        add(stage, vector, record[offset:offset + 2], ("Wait FIX completion",))
+        add(stage, vector, record[offset + 2:offset + 5], ("Wait row inputs / output bank", "VF row sample"))
+
+    for block in range(28):
+        vector = 2 * block + 1
+        for expert in range(0, 24, 2):
+            offset = 96 + (expert // 2) * 8
+            row("SwiGLU quant", vector, activation[block], offset)
+            row("Return quant", vector, returns[56 + block], offset)
+            drain = int(returns[56 + block, offset + 5])
+            if drain:
+                finish = int(returns[56 + block, 5 + 4 * expert])
+                add("Return quant", vector, (drain, finish), ("Drain return stores",))
+        for step in range(28):
+            offset = 3 + step * 6
+            up = step < 24 and (block - 10 * step) % 28 < 10
+            stage = "GMM1" if up else "GMM2"
+            add(stage, vector - 1, down[28 + vector - 1, offset:offset + 6],
+                ("Wait weight input / UB bank", "VF INT4 expand sample", "Drain to MTE3",
+                 "Wait L1 credit", "Copy UB to L1"))
+    for vector in range(56):
+        row("Return quant", vector, returns[vector], 32)
+    if not samples:
+        return events
+
+    result = []
+    for stage, track, vector, label, start, end in events:
+        spans = samples.get((stage, vector)) if track == "Vector" else None
+        if not spans or not label.startswith(("Part", "Dequant")):
+            result.append((stage, track, vector, label, start, end))
+            continue
+        for times, names in sorted(spans):
+            if not start <= times[0] < end:
+                continue
+            if times[-1] > end:
+                raise ValueError(f"Sample crosses {stage} / {label} on AIV {vector}")
+            if start < times[0]:
+                result.append((stage, track, vector, label, start, times[0]))
+            for name, a, b in zip(names, times[:-1], times[1:], strict=True):
+                result.append((stage, track, vector, name, a, b))
+            start = times[-1]
+            spans.remove((times, names))
+        if start < end:
+            result.append((stage, track, vector, label, start, end))
+    if any(samples.values()):
+        raise ValueError("Unmatched vector sample outside its producer interval")
+    return result
+
+
 def decode_expert_stream(events, stage, lane, rec, rank):
     """Expand the W=4 stream. Each core issues at most one column per step."""
     if stage in GMM:
@@ -139,7 +201,16 @@ def decode_expert_stream(events, stage, lane, rec, rank):
             start, ready, middle, encoded, end = map(int, rec[3 + 5 * step:8 + 5 * step])
             if not cursor <= start <= ready <= middle <= end <= rec[1]:
                 raise ValueError(f"Invalid stream step {step} on {track} {number}")
-            if cube:
+            issued = middle
+            if cube and rec[144 + step]:
+                issued = int(rec[144 + step])
+                if not ready <= issued <= middle:
+                    raise ValueError(f"Invalid stream wait E{step} on core {core}")
+                label = f"Wait input E{step}" if step in (0, 3, 6, 9, 14, 19) else "Schedule"
+                events.append(("GMM1", track, number, label, start, ready))
+                if step >= 4 and (encoded or rec[191] != 8):
+                    events.append(("GMM2", track, number, f"Wait MTE2 + SwiGLU E{step - 4}", issued, middle))
+            elif cube:
                 if step in (0, 3, 8, 14):
                     label = f"Wait gather at E{step}"
                     if step >= 4:
@@ -151,7 +222,7 @@ def decode_expert_stream(events, stage, lane, rec, rank):
                 events.append(("GMM1" if step < 4 else "GMM2", track, number, label, start, ready))
             column = (core - 10 * step) % 28
             if step < 24 and column < 10:
-                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, middle))
+                events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, issued))
             if encoded:
                 expert = step - 4
                 if expert < 0 or encoded > 15 or (step < 24 and column < 10):
@@ -169,8 +240,12 @@ def decode_expert_stream(events, stage, lane, rec, rank):
         start, ready, end = map(int, rec[mark:mark + 3])
         if not 0 < start <= ready <= end <= rec[1]:
             raise ValueError(f"Invalid {stage} E{expert} on AIV {vector}")
-        events.append((stage, "Vector", vector, f"Wait FIX E{expert}", start, ready))
-        if not returning or worker < 16:
+        skipped = not returning and rec[191] == 12 and worker < 16 and expert >= 4
+        dependency = "Wait FIX" if returning or skipped else "Queue FIX dependency"
+        events.append((stage, "Vector", vector, f"{dependency} E{expert}", start, ready))
+        if skipped:
+            events.append((stage, "Vector", vector, f"Release E{expert}", ready, end))
+        elif not returning or worker < 16:
             events.append((stage, "Vector", vector, f"Part E{expert}", ready, end))
         if returning and worker < 15:
             posted = int(rec[mark + 3])
@@ -290,8 +365,14 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Map" and rec[5]:
                 peer = int(rec[5]) - 1
                 ticks = [start, int(rec[3]), int(rec[4]), stop]
-                for label, left, right in zip(("Read plan", "Wait head", "Submit GET"),
-                                               ticks[:-1], ticks[1:], strict=True):
+                labels = ["Read plan", "Wait head", "Submit GET"]
+                if rec[6] and not rec[10]:
+                    labels[-1] = "Submit GET E3–5"
+                if rec[10]:
+                    ticks[3:3] = map(int, rec[6:11])
+                    labels[2:] = ["Submit GET E3–5", "Submit GET E6–8", "Submit GET E9–13",
+                                  "Submit GET E14–18", "Submit GET E19–23", "Exit"]
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
                     events.append((stage, "Peer", peer, label, left, right))
             elif waves and stage == "Return":
@@ -337,8 +418,11 @@ def decode(path, case, bs, rank):
                         # pulls a range there is no matching sender-side write.
                         names = list(names)
                         names[2:4] = ["Submit prefix + scales", "Wait pack"]
-                        names[8:10] = ["Submit tail + signal", "Exit"]
-                        if rec[33]:
+                        if rec[33] == 3:
+                            names[6:10] = ["Peer GET", "Exit", "Wait prefix", "Exit"]
+                        else:
+                            names[8:10] = ["Submit tail + signal", "Exit"]
+                        if rec[33] and rec[33] != 3:
                             names[8] = "Peer GET"
                             if rec[33] == 8:
                                 names[7] = "Peer GET"
@@ -506,7 +590,26 @@ def decode(path, case, bs, rank):
                 # A worker may acquire multiple sources while the DMA queue
                 # handles earlier runs. Show the scalar wait on that worker.
                 vector = 2 * lane + 1
-                for segment, label in enumerate(("head", "0", "1", "2")):
+                if lane < 15 and rec[82] and raw[STAGES.index("Map"), 41, 6] and not raw[STAGES.index("Map"), 41, 10]:
+                    peer = lane + int(lane >= rank)
+                    for group, name in enumerate(("E6–8", "E9–13", "E14–18", "E19–23"), start=1):
+                        left, right = map(int, rec[80 + 2 * group:82 + 2 * group])
+                        if not start <= left <= right:
+                            raise ValueError(f"{path}: invalid read submission on AIV {vector}")
+                        label = f"Submit GET {name}"
+                        events.append((stage, "Peer", peer, label, left, right))
+                        events.append((stage, "Vector", vector, f"{label} · peer {peer}", left, right))
+                if stream and rec[60]:
+                    events.append((stage, "Vector", vector, "Copy local tail", int(rec[2]), int(rec[3])))
+                    for group, first in enumerate((3, 6, 9, 14, 19)):
+                        left, right = map(int, rec[60 + 2 * group:62 + 2 * group])
+                        label = f"Wait GET E{first}"
+                        if lane < 15:
+                            peer = lane + int(lane >= rank)
+                            events.append((stage, "Peer", peer, label, left, right))
+                        events.append((stage, "Vector", vector, label, left, right))
+                segments = ("head",) if stream and rec[60] else ("head", "0", "1", "2")
+                for segment, label in enumerate(segments):
                     cursor, end = map(int, rec[2 * segment:2 * segment + 2])
                     offset = 8 + segment * 46
                     count = int(rec[offset])
@@ -638,11 +741,14 @@ def decode(path, case, bs, rank):
         if following < last:
             raise ValueError(f"{path}: inconsistent stage order at {stage}")
         windows[stage] = (begin, following)
+    if stream and raw[STAGES.index("GMM1"), 0, 191] == 8:
+        events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
     return windows, events
 
 
 ENGINE_KINDS = ("AIC", "AIV0", "AIV1")
 COLORS = {
+    "vf": "good", "mixed": "generic_work",
     "compute": "good", "dequant": "rail_animation", "transfer": "rail_response",
     "wait": "thread_state_iowait", "drain": "thread_state_runnable", "gap": "thread_state_uninterruptible",
     "scope": "generic_work", "empty": "grey", "window": "generic_work",
@@ -654,10 +760,18 @@ def activity(stage, label):
         return "empty"
     if label.startswith(("Wait", "Quiet", "Reuse", "Handshake")):
         return "wait"
-    if label == "Drain":
+    if label == "VF INT4 expand sample":
+        return "dequant"
+    if label.startswith("VF "):
+        return "vf"
+    if label.startswith("Copy "):
+        return "transfer"
+    if label.startswith("Drain"):
         return "drain"
     if label.startswith("Dequant") or label == "Weight producer":
-        return "dequant"
+        return "mixed"
+    if stage in ("SwiGLU quant", "Return quant") and label.startswith("Part"):
+        return "mixed"
     if label.startswith(("Issue", "Part", "TopK")):
         return "compute"
     if label.startswith("Submit") or stage == "Gather":

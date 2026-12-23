@@ -31,6 +31,8 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
         if not (urma and fused):
             raise ValueError("Liquid tracing requires the static URMA backend")
         flags.append("-DDEEPEP_LIQUID_TRACE=1")
+        if os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1":
+            flags.append("-DDEEPEP_LIQUID_TRACE_DETAIL=1")
     if fused:
         flags.append("-DDEEPEP_LIQUID_STATIC=1")
         source_headers.append(header.with_name("liquid_gmm.hpp"))

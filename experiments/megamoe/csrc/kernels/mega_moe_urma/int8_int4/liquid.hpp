@@ -350,14 +350,21 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
-template <bool ahead = false>
+template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
-    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum())
+    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum(),
+    int expertIndex = -1 LIQUID_SAMPLE_PARAM)
 {
     const int first = begin + (end - begin) * worker / workers;
     const int limit = begin + (end - begin) * (worker + 1) / workers;
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        asc_store_dev(sample, static_cast<int64_t>(0));
+        asc_store_dev(sample + 2, static_cast<int64_t>(0));
+    }
+#endif
     if (first == limit) {
         if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
         return;
@@ -385,20 +392,44 @@ __aicore__ inline void ReturnRowsPipelined(
     for (int row = first; row < limit + banks; ++row) {
         const int bank = (row - first) % banks;
         LocalTensor<int32_t> dots(TPosition::VECCALC, bank * bankBytes, width);
-        LocalTensor<float> factors(TPosition::VECCALC, bank * bankBytes + vectorBytes, width);
+        // All rows in a single peer/expert slice use the same scale vector.
+        // Load it with the first bank and keep it immutable until all stores drain.
+        const int scaleBank = oneExpert ? 0 : bank;
+        LocalTensor<float> factors(TPosition::VECCALC, scaleBank * bankBytes + vectorBytes, width);
         if (row >= first + banks) {
             const int source = row - banks;
             if constexpr (ahead) {
-                if (source == first) WaitFlag<HardEvent::MTE2_S>(7);
+                if (source == first) {
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+                    SampleFix(sample);
+#else
+                    WaitFlag<HardEvent::MTE2_S>(7);
+#endif
+                }
             }
             const int target = destinations[source] & routeMask;
             LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            const bool measure = sample && source == first;
+            const int64_t queued = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+#endif
             WaitFlag<HardEvent::MTE2_V>(bank);
             WaitFlag<HardEvent::MTE3_V>(bank);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            const int64_t started = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+#endif
             ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
                 reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            if (measure) {
+                const int64_t ended = SampleCompletion<HardEvent::V_S>();
+                asc_store_dev(sample + 2, queued);
+                asc_store_dev(sample + 3, started);
+                asc_store_dev(sample + 4, ended);
+            }
+#endif
             SetFlag<HardEvent::V_MTE2>(bank);
             SetFlag<HardEvent::V_MTE3>(bank);
             WaitFlag<HardEvent::V_MTE3>(bank);
@@ -407,12 +438,12 @@ __aicore__ inline void ReturnRowsPipelined(
             SetFlag<HardEvent::MTE3_V>(bank);
         }
         if (row < limit) {
-            const int expert = expertIds[row];
+            const int expert = oneExpert ? expertIndex : expertIds[row];
             WaitFlag<HardEvent::V_MTE2>(bank);
             DataCopy(dots, gDot[row * width], width);
-            if (cached[bank] != expert) {
+            if (cached[scaleBank] != expert) {
                 DataCopy(factors, gChannels[expert * width], width);
-                cached[bank] = expert;
+                cached[scaleBank] = expert;
             }
             SetFlag<HardEvent::MTE2_V>(bank);
         }
@@ -429,11 +460,17 @@ __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
     __gm__ int32_t* destinations, int begin, int end, int width,
-    int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0)
+    int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0 LIQUID_SAMPLE_PARAM)
 {
     const int rows = end - begin;
     const int first = begin + rows * worker / workers;
     const int limit = begin + rows * (worker + 1) / workers;
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        asc_store_dev(sample, static_cast<int64_t>(0));
+        asc_store_dev(sample + 2, static_cast<int64_t>(0));
+    }
+#endif
     if (first == limit) {
         if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
         return;
@@ -464,7 +501,13 @@ __aicore__ inline void ProjectRows(
     LoadDots(inputs, gDot, first, inputWidth, rowStride);
     if (first + 1 < limit) LoadDots(inputs, gDot, first + 1, inputWidth, rowStride);
     if (first + 2 < limit) LoadDots(inputs, gDot, first + 2, inputWidth, rowStride);
-    if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
+    if constexpr (ahead) {
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        SampleFix(sample);
+#else
+        WaitFlag<HardEvent::MTE2_S>(7);
+#endif
+    }
     LocalTensor<float> channel;
     int previous = -1;
     for (int row = first; row < limit; ++row) {
@@ -480,13 +523,28 @@ __aicore__ inline void ProjectRows(
         if (row + 3 < limit) LoadDots(inputs, gDot, row + 3, inputWidth, rowStride);
         const float rowScale = rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        const bool measure = sample && row == first;
+        const int64_t queued = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+#endif
         auto data = inputs.DeQue<int32_t>();
         auto out = outputs.AllocTensor<int8_t>();
         auto* dots = reinterpret_cast<__ubuf__ int32_t*>(data.GetPhyAddr());
         auto* temp = reinterpret_cast<__ubuf__ float*>(values.GetPhyAddr());
         auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        const int64_t started = measure ? SampleCompletion<HardEvent::V_S>() : 0;
+#endif
         ProjectRow<stage>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
                           q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+        if (measure) {
+            const int64_t ended = SampleCompletion<HardEvent::V_S>();
+            asc_store_dev(sample + 2, queued);
+            asc_store_dev(sample + 3, started);
+            asc_store_dev(sample + 4, ended);
+        }
+#endif
         inputs.FreeTensor(data);
         outputs.EnQue(out);
         auto ready = outputs.DeQue<int8_t>();

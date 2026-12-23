@@ -17,15 +17,15 @@ i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px
 .seg:hover{outline:2px solid #172b44;outline-offset:-2px}.tick{position:absolute;color:#495c72;font:11px/20px monospace}
 #status{margin:12px 0 5px;font:13px/1.6 system-ui;min-height:21px}small{color:#53677f;line-height:1.6}label{display:flex;align-items:center;gap:7px}#cursor{position:absolute;top:0;bottom:0;width:1px;pointer-events:none;background:#13223888}
 </style>
-<header><h1>EP16 逐核流水</h1><label>快照<select id="snapshot"></select></label><label>Rank<select id="rank"></select></label><label>放大<input type="range" id="zoom" min="1" max="10" value="1"></label></header>
+<header><h1>EP16 逐核流水</h1><label>快照<select id="snapshot"></select></label><label>Rank<select id="rank"></select></label><label>放大<input type="range" id="zoom" min="1" max="48" value="1"></label></header>
 <main><div id="legend"></div><div id="panel"><div id="axis"></div><div id="plot"></div></div>
 <div id="timing"></div>
 <div id="status" aria-live="polite"></div>
-<small>每组依次为 AIC、AIV0、AIV1。各 rank 按本地起点对齐。悬停查看区间，点击固定，双击解除。灰色表示该逻辑核没有打点覆盖，硬件可能仍在执行已提交的指令。提交和阶段范围可包含内部等待。</small></main>
+<small>每组依次为 AIC、AIV0、AIV1。各 rank 按本地起点对齐。悬停查看区间，点击固定，双击解除。灰色表示该逻辑核没有打点覆盖，硬件可能仍在执行已提交的指令。向量抽样使用硬件事件确认完成，包含事件开销。未拆分区间可含等待，详细模式会扰动流水。</small></main>
 <script>
 const data = /*TRACE_DATA*/;
 const $ = id => document.getElementById(id);
-const colors = {compute:['计算提交','#1365b2'],dequant:['权重反量化','#09877c'],transfer:['搬运与发送','#7555ad'],wait:['等待与同步','#c46217'],drain:['流水排空','#986878'],scope:['阶段范围','#526c89'],empty:['空任务','#acb9c7'],gap:['空闲 / 未覆盖','#e1e7ee']};
+const colors = {compute:['计算提交','#1365b2'],dequant:['INT4 展开抽样','#008260'],vf:['激活及量化抽样','#278341'],mixed:['计算、搬运及等待未拆分','#468799'],transfer:['搬运与发送','#7555ad'],wait:['等待与同步','#c46217'],drain:['流水排空','#986878'],scope:['阶段范围','#526c89'],empty:['空任务','#acb9c7'],gap:['空闲 / 未覆盖','#e1e7ee']};
 function element(parent,cls,text='') {
   const item=document.createElement('div'); item.className=cls; item.textContent=text;
   parent.appendChild(item); return item;
@@ -64,7 +64,7 @@ function draw() {
     const band=row(plot,name);
     for(const [a,b,index] of items) {
       const [stage,label,state]=view.labels[index]; const [kind,color]=colors[state];
-      segment(band,a,b,state==='gap'?'':stage,color,`${name}  ·  ${kind}  ·  ${stage} / ${label}`);
+      segment(band,a,b,state==='gap'?'':state==='vf'||state==='dequant'?'VF':stage,color,`${name}  ·  ${kind}  ·  ${stage} / ${label}`);
     }
   }
   const cursor=element(plot,''); cursor.id='cursor'; cursor.hidden=true;
