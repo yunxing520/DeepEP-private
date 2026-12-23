@@ -200,11 +200,12 @@ class UrmaPlan:
             completion = index.new_empty((1, 32)) if gather_in_map else None
             rx_q = torch.empty((rows, width), dtype=torch.int8, device=self.device)
             rx_s = packed[1].new_empty(rows)
-        if gather_in_map or send_in_pack:
+        if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
-        lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
-                       None if stats is None else stats.data_ptr(), dispatch_q, packed[1].data_ptr(),
-                       *outputs, *self.wire, send_in_pack, *trace_args)
+        stats_ptr = None if stats is None else stats.data_ptr()
+        if not send_in_pack:
+            lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
+                           stats_ptr, dispatch_q, packed[1].data_ptr(), *outputs, *self.wire, False, *trace_args)
         if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
         if gather_in_mix or gather_in_map:
@@ -220,7 +221,8 @@ class UrmaPlan:
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
-                completion.data_ptr() if gather_in_map else None, self.base, ends.data_ptr(),
+                # Large MIX uses the short-path completion argument for optional expert counts.
+                completion.data_ptr() if gather_in_map else stats_ptr, self.base, ends.data_ptr(),
                 dispatch_q, packed[1].data_ptr(),
                 tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(),
                 weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, send_in_pack, *trace_args,

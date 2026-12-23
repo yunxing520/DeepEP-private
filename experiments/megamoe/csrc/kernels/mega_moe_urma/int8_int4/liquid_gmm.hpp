@@ -396,7 +396,8 @@ enum class Pass { Standalone, Up, Down };
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
-    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false)
+    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false,
+    uint32_t warmHalves = 0)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -412,7 +413,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     // Standalone resets the ring for each projection. MIX has one sequence
     // for both layers, including empty waves and partial final rows.
-    const uint32_t firstPending = single ? 0 : sequence;
+    const uint32_t firstPending = single ? warmHalves : sequence;
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
@@ -498,8 +499,11 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             // Both projections have the same packed format. A pending bank
             // only needs its sequence number to complete the UB-to-L1 copy.
             const uint32_t firstHalf = sequence * halves;
+            // Primed halves already own their L1 slots. Keep the original
+            // sequence numbers for Cube and resume prefetch after them.
+            const uint32_t beginHalf = firstHalf == 0 ? warmHalves : 0;
 #pragma unroll 2
-            for (uint32_t p = 0; p < groups * halves; ++p) {
+            for (uint32_t p = beginHalf; p < groups * halves; ++p) {
                 const uint32_t current = firstHalf + p;
                 LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
                 if (current >= firstPending + ahead) Produce<banks, single>(current - ahead);

@@ -1166,19 +1166,19 @@ extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smoot
 
 // For each (expert, source), assign the intersection of its source-major
 // wire interval and its expert-major GMM interval. Only valid rows get a map.
-template <bool gather>
+template <bool gather, int writers = blocks>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     __gm__ int32_t* summaries, __gm__ int32_t* selfEnds, __gm__ int64_t* groupEnds,
     __gm__ int32_t* index, __gm__ int32_t* expertId, __gm__ int32_t* stats, int rank, int slots, int local,
     __gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* localQ, __gm__ float* localS,
-    __gm__ uint32_t* dstQ, __gm__ float* dstS, int width, int merged)
+    __gm__ uint32_t* dstQ, __gm__ float* dstS, int width, int merged, int writer)
 {
     const int lane = Simt::GetThreadIdx<0>() % 32;
     const int experts = local * 16;
     const int base = rank * local;
     const int stride = merged ? slots + 32 : experts;
-    for (int pair = Simt::GetBlockIdx() * 8 + Simt::GetThreadIdx<0>() / 32;
-         pair < local * 16; pair += blocks * 8) {
+    for (int pair = writer * 8 + Simt::GetThreadIdx<0>() / 32;
+         pair < local * 16; pair += writers * 8) {
         // Distribute the sixteen sources of a hot expert across blocks.
         const int e = gather ? pair % local : pair / 16;
         const int src = gather ? pair / local : pair % 16;
@@ -1292,9 +1292,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     }
 }
 
-#ifdef DEEPEP_LIQUID_STATIC
-// The 48 active map blocks publish the row plan. Three otherwise idle
-// blocks independently form the contiguous GET descriptors in their own UB.
+#if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
+// Three dedicated map workers form the contiguous GET descriptors in
+// their own UB while other workers publish the expert row plan.
 // A destination row is the sum of preceding experts plus all lower sources
 // of this expert. The split expert 0 is fully included for every GET expert.
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildReadPlan(
@@ -1320,6 +1320,26 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildReadPlan(
         }
     }
 }
+
+__aicore__ inline void SubmitMapReads(__gm__ uint8_t* base, Wire w, __gm__ int32_t* summaries,
+    __gm__ int32_t* ends, __gm__ uint32_t* dstQ, int lane, int vector LIQUID_TRACE_PARAM)
+{
+    InitSocState();
+    LIQUID_TRACE_SCOPE(TraceStage::Map, vector);
+    const int peer = w.rank ^ (lane + 1);
+    auto* plan = reinterpret_cast<__ubuf__ int32_t*>(readPlanOffset);
+    Simt::VF_CALL<BuildReadPlan>(Simt::Dim3{threads}, summaries, ends, plan,
+        w.rank, peer, w.slots + 32, pushedExperts);
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    LIQUID_TRACE_MARK(3);
+    WaitSource(base, peer, headSignal);
+    LIQUID_TRACE_MARK(4);
+    QueueExpertReads(base, w, peer, reinterpret_cast<__gm__ int8_t*>(dstQ));
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(timer.record + 5, static_cast<int64_t>(peer + 1));
+#endif
+}
 #endif
 
 extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int32_t* ends,
@@ -1329,7 +1349,6 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
-    LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
     auto* summaries = reinterpret_cast<__gm__ int32_t*>(base + 4096);
     auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
     auto* scale = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
@@ -1341,33 +1360,24 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
 #ifdef DEEPEP_LIQUID_STATIC
     if (w.merged && get_block_idx() >= 48) {
         const int lane = get_block_idx() - 48;
-        if (lane >= 3) return;
-        InitSocState();
-        const int peer = w.rank ^ (lane + 1);
-        auto* plan = reinterpret_cast<__ubuf__ int32_t*>(readPlanOffset);
-        Simt::VF_CALL<BuildReadPlan>(Simt::Dim3{threads}, summaries, ends, plan,
-            w.rank, peer, w.slots + 32, pushedExperts);
-        SetFlag<HardEvent::V_S>(0);
-        WaitFlag<HardEvent::V_S>(0);
-        LIQUID_TRACE_MARK(3);
-        WaitSource(base, peer, headSignal);
-        LIQUID_TRACE_MARK(4);
-        QueueExpertReads(base, w, peer, reinterpret_cast<__gm__ int8_t*>(dstQ));
-#ifdef DEEPEP_LIQUID_TRACE
-        asc_store_dev(timer.record + 5, static_cast<int64_t>(peer + 1));
-#endif
+        if (lane >= 3) {
+            LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
+            return;
+        }
+        SubmitMapReads(base, w, summaries, ends, dstQ, lane, get_block_idx() LIQUID_TRACE_ARG);
         return;
     }
 #endif
+    LIQUID_TRACE_SCOPE(TraceStage::Map, get_block_idx());
     if (dstQ && !w.merged) {
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(timer.record + 2, static_cast<int64_t>(1));
 #endif
         Simt::VF_CALL<BuildMap<true>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats,
-            w.rank, w.slots, w.local, q, scale, localQ, localS, dstQ, dstS, w.width, w.merged);
+            w.rank, w.slots, w.local, q, scale, localQ, localS, dstQ, dstS, w.width, w.merged, get_block_idx());
     } else {
         Simt::VF_CALL<BuildMap<false>>(Simt::Dim3{threads}, summaries, ends, groups, index, expert, stats,
-            w.rank, w.slots, w.local, q, scale, localQ, localS, dstQ, dstS, w.width, w.merged);
+            w.rank, w.slots, w.local, q, scale, localQ, localS, dstQ, dstS, w.width, w.merged, get_block_idx());
     }
 #endif
 }
@@ -2164,7 +2174,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
     __gm__ uint8_t* base, __gm__ int32_t* prefix, __gm__ uint32_t* localQ, __gm__ float* localS,
     __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, __gm__ uint8_t* down, __gm__ uint8_t* downParams,
-    __gm__ float* downChannels, Wire w LIQUID_TRACE_PARAM)
+    __gm__ float* downChannels, __gm__ int32_t* stats, Wire w LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
@@ -2174,6 +2184,70 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int k = w.width;
     const int worker = get_block_idx();
     const int workers = get_block_num();
+    const bool inlineMap = w.merged && experts == 24 && w.slots == 448 * 8;
+    constexpr int mapDone = 15;
+    constexpr uint32_t warmHalves = 2 * stages;
+#ifdef __DAV_C310_VEC__
+    if (get_subblockid() == 0) OpenRing<banks, true>();
+#else
+    OpenRing<banks, true>();
+#endif
+    if (inlineMap) {
+#ifdef __DAV_C310_VEC__
+        const int vector = worker * 2 + get_subblockid();
+        if (get_subblockid() == 1) {
+            // Preserve the three direct GETs. Twenty-five workers publish
+            // all row indices, including runs owned by the other half of MIX.
+            constexpr int writers = 25;
+            auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
+            auto* scale = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
+            auto* summaries = reinterpret_cast<__gm__ int32_t*>(scale) + 8 - w.rank * w.local;
+            if (worker < writers) {
+                AscendC::InitSocState();
+                LIQUID_TRACE_SCOPE(TraceStage::Map, vector);
+                Simt::VF_CALL<BuildMap<false, writers>>(Simt::Dim3{threads}, summaries, prefix, ends,
+                    index, expertIds, stats, w.rank, w.slots, w.local, q, scale + 32, localQ, localS,
+                    reinterpret_cast<__gm__ uint32_t*>(x), rowScales, w.width, w.merged, worker);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(5);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(5);
+#ifdef DEEPEP_LIQUID_TRACE
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(5);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(5);
+#endif
+            } else {
+                SubmitMapReads(base, w, summaries, prefix, reinterpret_cast<__gm__ uint32_t*>(x),
+                    worker - writers, vector LIQUID_TRACE_ARG);
+            }
+            asc_sync_inter_arrive(PIPE_MTE3, mapDone);
+        } else {
+            // Keep the same K128 ring live across mapping and both projections.
+            // The first 28 N tiles cover experts 0, 1 and 2 in that order.
+            asc_sync_inter_arrive(PIPE_MTE3, mapDone);
+            LIQUID_TRACE_SCOPE(TraceStage::Map, vector);
+            constexpr uint32_t ahead = inputBanks<banks, true> - 1;
+            const uint32_t first = worker * (3840 / tile);
+            for (uint32_t i = 0; i < warmHalves; ++i) {
+                LoadWeight<banks, true>(packed, params, first + i / 2, i, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                if (i < ahead) continue;
+#ifdef DEEPEP_LIQUID_TRACE
+                if (i == ahead) LIQUID_TRACE_MARK(3);
+#endif
+                Produce<banks, true>(i - ahead);
+            }
+            FinishWeights<banks, true>(0, warmHalves);
+#ifdef DEEPEP_LIQUID_TRACE
+            // Timestamp actual completion of the last UB -> L1 transfer.
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(5);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(5);
+            asc_store_dev(timer.record + 6, static_cast<int64_t>(warmHalves));
+#endif
+        }
+        asc_sync_inter_wait(PIPE_S, mapDone);
+        if (get_subblockid() == 1) asc_sync_intra_arrive(PIPE_S, mapDone);
+#else
+        asc_sync_intra_wait(PIPE_S, PeerFlag(1, mapDone));
+#endif
+    }
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
 #ifdef __DAV_C310_VEC__
@@ -2364,7 +2438,6 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     uint32_t sequence = 0;
-    OpenRing<banks, true>();
     // Derive the schedule from this rank's map on both Cube and AIV0.
     // The contiguous FC2 quotas require one M tile per expert and complete
     // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
@@ -2384,11 +2457,39 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
     asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : 0));
 #endif
+    // Empty or multi-tile experts can change the first column assignment.
+    // In that case drain both half-ready events before reusing each slot.
+    // Check only earlier M tiles. The current expert may itself be hot:
+    // the first ten lanes still need its first row tile in that case.
+    const int firstExpert = worker / (2560 / tile);
+    bool warm = inlineMap;
+    if (warm) {
+        const int before = firstExpert ? ends[firstExpert - 1] : 0;
+        warm = cuts[1].row > before && ends[firstExpert] > before;
+        if (firstExpert >= 1) warm &= ends[0] > 0 && ends[0] <= tile;
+        if (firstExpert >= 2) warm &= ends[1] > ends[0] && ends[1] - ends[0] <= tile;
+    }
+#if defined(DEEPEP_LIQUID_TRACE) && defined(__DAV_C310_VEC__)
+    if (inlineMap) {
+        auto* map = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker)
+                          * TraceSpan::words;
+        asc_store_dev(map + 7, static_cast<int64_t>(warm));
+    }
+#endif
+#ifdef __DAV_C310_CUBE__
+    if (inlineMap && !warm) {
+        for (uint32_t slot = 0; slot < stages; ++slot) {
+            asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, slot));
+            asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, 8 + slot));
+            asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(0, emptyFlag + slot));
+        }
+    }
+#endif
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
             RunGmm<banks, Pass::Up>(up, ends, dot, experts, cuts[wave], cuts[wave + 1],
-                                wave, sequence LIQUID_TRACE_ARG, nullptr, linear);
+                                wave, sequence LIQUID_TRACE_ARG, nullptr, linear, warm ? warmHalves : 0);
         }
         if (wave >= lead) {
             const int ready = wave - lead;
@@ -2454,11 +2555,11 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, 
     if (local == 40 || slots >= 256 * 8) {
         liquid256::gmm::LiquidGmmActivation<3><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
             rowScales, expertIds, smooth, codes, scales, base, prefix, localQ, localS, txQ, txS, index,
-            down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots, merged} LIQUID_TRACE_ARG);
+            down, downParams, downChannels, completion, liquid256::Wire{rank, slots, width, local, capacitySlots, merged} LIQUID_TRACE_ARG);
     } else {
         liquid256::gmm::LiquidGmmActivation<2><<<28, nullptr, stream>>>(x, packed, params, ends, dot, channels,
             rowScales, expertIds, smooth, codes, scales, base, prefix, localQ, localS, txQ, txS, index,
-            down, downParams, downChannels, liquid256::Wire{rank, slots, width, local, capacitySlots, merged} LIQUID_TRACE_ARG);
+            down, downParams, downChannels, completion, liquid256::Wire{rank, slots, width, local, capacitySlots, merged} LIQUID_TRACE_ARG);
     }
 }
 

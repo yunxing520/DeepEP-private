@@ -230,6 +230,14 @@ def decode(path, case, bs, rank):
                     if lane < 15 and label in ("Wait prefix", "Wait return", "Quiet"):
                         peer = lane + int(lane >= rank)
                         events.append(("Return", "Peer", peer, label, left, right))
+            elif waves and stage == "Map" and rec[6]:
+                first = int(rec[3])
+                halves = int(rec[6])
+                if lane % 2 or halves != 8 or not start <= first <= stop:
+                    raise ValueError(f"{path}: invalid early weight stage on AIV {lane}")
+                events.append(("GMM1", "Vector", lane, "W1 prefetch", start, first))
+                action = "use" if rec[7] else "discard"
+                events.append(("GMM1", "Vector", lane, f"Dequant W1 to L1 · {halves} halves · {action}", first, stop))
             elif waves and stage == "Map" and rec[5]:
                 peer = int(rec[5]) - 1
                 ticks = [start, int(rec[3]), int(rec[4]), stop]
@@ -511,6 +519,11 @@ def decode(path, case, bs, rank):
             if not source_waits:
                 gather_start = int(raw[STAGES.index("Dispatch"), :15, 26].min())
             start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()), gather_start)
+        if raw[STAGES.index("Map"), 0, 6]:
+            # The last L1 producer can finish after AIV1 entered Gather.
+            # The timer lanes retain the full overlapping intervals.
+            begin, stop = bounds["Map"]
+            bounds["Map"] = (begin, min(stop, start))
         end = int(return_quant[:56, 0].min())
         for stage in (*GMM, "SwiGLU quant"):
             del bounds[stage]
