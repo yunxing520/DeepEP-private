@@ -10,19 +10,18 @@ constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
 constexpr uint32_t metaBytes = groupsPerTile * tile * 2;
-template <bool single>
+// Each transfer covers K128. G64 has two parameter groups per half,
+// whereas both halves of a G256 tile use the same channel parameters.
 struct WeightLayout {
-    static constexpr uint32_t outputBytes = single ? tileBytes : halfBytes;
-    static constexpr uint32_t packedSize = outputBytes / 2;
-    // In the standalone GMM each producer owns half of K. K256 shares
-    // parameters between producers, K64 splits the four groups into two pairs.
-    static constexpr uint32_t paramBytes = single || groupK == 256 ? metaBytes : metaBytes / 2;
-    static constexpr uint32_t inputBytes = packedSize + paramBytes;
+    static constexpr uint32_t paramBytes = groupK == 64 ? metaBytes / 2 : metaBytes;
+    static constexpr uint32_t inputBytes = packedBytes + paramBytes;
 };
-// A full K256 tile needs 34 KiB before expansion and 64 KiB after.
-// Three packed inputs and two expanded outputs occupy 230 KiB on AIV0.
+
+// AIV0 feeds both halves in MIX. Standalone splits K between two AIVs.
 template <uint32_t banks, bool single>
-constexpr uint32_t outputBanks = single ? 2 : banks;
+constexpr uint32_t inputBanks = single ? 4 : banks;
+template <uint32_t banks, bool single>
+constexpr uint32_t outputBanks = single ? 3 : banks;
 constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
 // Four row waves. Shrink a heavy peer's head to the first expert.
@@ -76,6 +75,8 @@ static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
 
 // One producer expands all eight K32 planes, or two producers expand four each.
 // Bit 4 selects the producer on the Cube side of an intra-block event.
+// With one producer, IDs 0..3 and 8..11 distinguish the K128 halves.
+// IDs 4..7 return each L1 slot after both halves have been consumed.
 __aicore__ inline uint32_t PeerFlag(uint32_t producer, uint32_t id)
 {
     return (producer << 4) | id;
@@ -116,12 +117,11 @@ __simd_callee__ inline void LoadParams(__ubuf__ uint16_t* params, AddrReg& metad
 
 // One byte pairs the same column of two K32 planes. Eight channels now
 // fill a single 256-byte load and share a broadcast of their G64 parameters.
-template <bool single>
 __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
-    constexpr uint16_t groups = single ? 4 : 2;
+    constexpr uint16_t groups = tile / 2 / 64;
     constexpr uint32_t planeBytes = tile * 32;
-    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + WeightLayout<single>::packedSize);
+    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + packedBytes);
     auto bytes = CreateMask<uint8_t, MaskPattern::ALL>();
     auto pairs = CreateMask<uint16_t, MaskPattern::ALL>();
     RegTensor<uint8_t> nibbles;
@@ -129,36 +129,54 @@ __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* out
     Duplicate(nibbles, uint8_t(15), bytes);
     Duplicate(byteMask, uint16_t(255), pairs);
     Duplicate(signBits, uint16_t(0x8080), pairs);
+    // Broadcast the upper byte of each [step, offset] pair with one VSELR.
+    // Every byte lane j reads the offset at (j | 1) from its own register.
+    RegTensor<int16_t> permutation;
+    Arange(permutation, int16_t(0));
+    Muls(permutation, permutation, int16_t(514), pairs);
+    Adds(permutation, permutation, int16_t(257), pairs);
     for (uint16_t i = 0; i < tile / 8; ++i) {
         auto metadata = CreateAddrReg<uint16_t>(i, 8);
         auto row = CreateAddrReg<uint8_t>(i, 256);
+        RegTensor<uint8_t> packed[groups], low[groups], high[groups];
+        RegTensor<uint16_t> meta[groups], step[groups], first[groups], second[groups];
 #pragma unroll
-        for (uint16_t group = 0; group < groups; ++group) {
-            RegTensor<uint8_t> packed, low, high;
-            RegTensor<uint16_t> step, first, second;
-            LoadAlign<uint8_t, LoadDist::DIST_NORM>(packed, input + group * planeBytes, row);
-            LoadParams(params + group * tile, metadata, step, first, byteMask, pairs);
-            second = first;
-            And(low, packed, nibbles, bytes);
-            ShiftRights(high, packed, int16_t(4), bytes);
-            MulAddDst(first, reinterpret_cast<RegTensor<uint16_t>&>(low), step, pairs);
-            MulAddDst(second, reinterpret_cast<RegTensor<uint16_t>&>(high), step, pairs);
-            Xor(first, first, signBits, pairs);
-            Xor(second, second, signBits, pairs);
-            auto* dst = output + group * 2 * planeBytes;
-            StoreAlign<uint8_t, StoreDist::DIST_NORM_B8>(dst, reinterpret_cast<RegTensor<uint8_t>&>(first), row, bytes);
+        for (uint16_t j = 0; j < groups; ++j) {
+            LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta[j], params + j * tile, metadata);
+            LoadAlign<uint8_t, LoadDist::DIST_NORM>(packed[j], input + j * planeBytes, row);
+        }
+#pragma unroll
+        for (uint16_t j = 0; j < groups; ++j) {
+            And(step[j], meta[j], byteMask, pairs);
+            AscendC::Reg::Gather(reinterpret_cast<RegTensor<uint8_t>&>(first[j]),
+                reinterpret_cast<RegTensor<uint8_t>&>(meta[j]), reinterpret_cast<RegTensor<uint8_t>&>(permutation));
+            second[j] = first[j];
+            And(low[j], packed[j], nibbles, bytes);
+            ShiftRights(high[j], packed[j], int16_t(4), bytes);
+        }
+#pragma unroll
+        for (uint16_t j = 0; j < groups; ++j) {
+            MulAddDst(first[j], reinterpret_cast<RegTensor<uint16_t>&>(low[j]), step[j], pairs);
+            MulAddDst(second[j], reinterpret_cast<RegTensor<uint16_t>&>(high[j]), step[j], pairs);
+        }
+#pragma unroll
+        for (uint16_t j = 0; j < groups; ++j) {
+            Xor(first[j], first[j], signBits, pairs);
+            Xor(second[j], second[j], signBits, pairs);
+            auto* dst = output + j * 2 * planeBytes;
+            StoreAlign<uint8_t, StoreDist::DIST_NORM_B8>(dst,
+                reinterpret_cast<RegTensor<uint8_t>&>(first[j]), row, bytes);
             StoreAlign<uint8_t, StoreDist::DIST_NORM_B8>(dst + planeBytes,
-                reinterpret_cast<RegTensor<uint8_t>&>(second), row, bytes);
+                reinterpret_cast<RegTensor<uint8_t>&>(second[j]), row, bytes);
         }
     }
 }
 
-template <bool single>
 __simd_vf__ inline void ExpandG256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
     auto bytes = CreateMask<uint8_t, MaskPattern::ALL>();
     auto pairs = CreateMask<uint16_t, MaskPattern::ALL>();
-    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + WeightLayout<single>::packedSize);
+    auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + packedBytes);
     RegTensor<uint8_t> low, high, nibbles;
     RegTensor<int8_t> shifts;
     RegTensor<uint16_t> step, offset, byteMask, signBits;
@@ -178,12 +196,6 @@ __simd_vf__ inline void ExpandG256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
         ExpandPlane<1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<2>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<3>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-        if constexpr (single) {
-            ExpandPlane<4>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-            ExpandPlane<5>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-            ExpandPlane<6>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-            ExpandPlane<7>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
-        }
     }
 }
 
@@ -191,47 +203,60 @@ template <uint32_t banks, bool single>
 __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
                                   uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
 {
-    using Layout = WeightLayout<single>;
-    const uint32_t producer = single ? 0 : get_subblockid();
-    const uint32_t bank = sequence % banks;
-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * Layout::inputBytes);
+    const uint32_t producer = single ? sequence % 2 : get_subblockid();
+    const uint32_t bank = sequence % inputBanks<banks, single>;
+    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * WeightLayout::inputBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
     asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
-                         1, Layout::packedSize, 0, 0, false, policy, 0, 0);
-    const uint32_t paramOffset = weightTile * metaBytes + (groupK == 64 ? producer * Layout::paramBytes : 0);
-    asc_copy_gm2ub_align(input + Layout::packedSize, params + paramOffset,
-                         1, Layout::paramBytes, 0, 0, false, policy, 0, 0);
+                         1, packedBytes, 0, 0, false, policy, 0, 0);
+    const uint32_t paramOffset = weightTile * metaBytes + (groupK == 64 ? producer * WeightLayout::paramBytes : 0);
+    asc_copy_gm2ub_align(input + packedBytes, params + paramOffset,
+                         1, WeightLayout::paramBytes, 0, 0, false, policy, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 
 template <uint32_t banks, bool single>
 __aicore__ inline void Produce(uint32_t sequence)
 {
-    using Layout = WeightLayout<single>;
-    const uint32_t producer = single ? 0 : get_subblockid();
+    const uint32_t producer = single ? sequence % 2 : get_subblockid();
     constexpr uint32_t outputs = outputBanks<banks, single>;
-    const uint32_t source = sequence % banks;
+    constexpr uint32_t inputs = inputBanks<banks, single>;
+    const uint32_t source = sequence % inputs;
     const uint32_t bank = sequence % outputs;
-    static_assert(banks * Layout::inputBytes + outputs * Layout::outputBytes <= 248 * 1024);
-    const uint32_t slot = sequence % stages;
-    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * Layout::inputBytes);
-    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(banks * Layout::inputBytes + bank * Layout::outputBytes);
+    static_assert(inputs * WeightLayout::inputBytes + outputs * halfBytes <= 248 * 1024);
+    const uint32_t slot = (single ? sequence / 2 : sequence) % stages;
+    auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * WeightLayout::inputBytes);
+    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
     if constexpr (groupK == 64) {
-        ExpandG64<single>(input, output);
+        ExpandG64(input, output);
     } else {
-        ExpandG256<single>(input, output);
+        ExpandG256(input, output);
     }
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
-    asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
-    copy_ubuf_to_cbuf(l1, output, 0, 1, Layout::outputBytes / 32, 0, 0);
+    // One credit protects the whole L1 tile. Both copies on AIV0 share
+    // the same MTE3 queue and Cube returns the credit after the second read.
+    if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
+    copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
-    asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(producer, slot));
+    const uint32_t ready = single ? PeerFlag(0, producer * 8 + slot) : PeerFlag(producer, slot);
+    asc_sync_intra_arrive(PIPE_MTE3, ready);
 }
+// Only the last inputBanks-1 reads can still be pending. Consume those
+// banks before CloseRing reclaims the UB and waits on Cube's credits.
+template <uint32_t banks, bool single>
+__aicore__ inline void FinishWeights(uint32_t first, uint32_t end)
+{
+    constexpr uint32_t ahead = inputBanks<banks, single> - 1;
+    for (uint32_t p = end - first < ahead ? first : end - ahead; p < end; ++p) {
+        Produce<banks, single>(p);
+    }
+}
+
 #endif
 
 #ifdef __DAV_C310_CUBE__
@@ -260,7 +285,8 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(part);
         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
-        if (!single || part == 0) asc_sync_intra_wait(PIPE_MTE1, PeerFlag(part, slot));
+        const uint32_t ready = single ? PeerFlag(0, part * 8 + slot) : PeerFlag(part, slot);
+        asc_sync_intra_wait(PIPE_MTE1, ready);
         asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
         if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
@@ -314,7 +340,7 @@ __aicore__ inline void OpenRing()
     AscendC::SetMMRowMajor();
     asc_set_l0c_copy_nz_para(1, 0, 0);
 #else
-    for (uint32_t bank = 0; bank < banks; ++bank) {
+    for (uint32_t bank = 0; bank < inputBanks<banks, single>; ++bank) {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
     }
     for (uint32_t bank = 0; bank < outputBanks<banks, single>; ++bank) {
@@ -333,7 +359,7 @@ __aicore__ inline void CloseRing()
     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
     for (uint32_t slot = 0; slot < stages; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
 #else
-    for (uint32_t bank = 0; bank < banks; ++bank) {
+    for (uint32_t bank = 0; bank < inputBanks<banks, single>; ++bank) {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
     }
     for (uint32_t bank = 0; bank < outputBanks<banks, single>; ++bank) {
@@ -381,6 +407,13 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     auto& task = projection.task;
     const uint32_t columns = n / tile;
     const uint32_t groups = k / tile;
+#ifdef __DAV_C310_VEC__
+    constexpr uint32_t halves = single ? 2 : 1;
+    constexpr uint32_t ahead = inputBanks<banks, single> - 1;
+    // Standalone resets the ring for each projection. MIX has one sequence
+    // for both layers, including empty waves and partial final rows.
+    const uint32_t firstPending = single ? 0 : sequence;
+#endif
 #ifdef DEEPEP_LIQUID_TRACE
     const auto phase = n == 2560 || n == 3072 ? TraceStage::Gmm1 : TraceStage::Gmm2;
 #ifdef __DAV_C310_CUBE__
@@ -410,6 +443,13 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     uint32_t begin = first.row;
     uint32_t taskStride = get_block_num();
     uint32_t stopTask = (last.expert - first.expert) * columns;
+    if constexpr (pass == Pass::Up) {
+        // The final gather has already released both waves. Give two
+        // columns of expert 19 to cores 22 and 23 before starting FC2.
+        // Leave the row boundaries for SwiGLU and the return path intact.
+        if (linear && wave == 2) stopTask += 2;
+        if (linear && wave == 3) task += 2;
+    }
     if constexpr (pass == Pass::Down) {
         if (linear) {
             // One FC1 column consumes fifteen weight tiles, one FC2 column five.
@@ -454,24 +494,23 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             const uint32_t expertBegin = e ? ends[e - 1] : 0;
             const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                              : asc_load_l2_cache_mode::NOTALLOC_KEEP;
-            LoadWeight<banks, single>(packed, params, startTile, sequence, policy);
-            constexpr uint32_t ahead = banks == 3 ? 2 : 1;
-            if constexpr (ahead == 2) {
-                if (groups > 1) LoadWeight<banks, single>(packed, params, startTile + 1, sequence + 1, policy);
+            // Carry the MIX prefetch queue across column and wave boundaries.
+            // Both projections have the same packed format. A pending bank
+            // only needs its sequence number to complete the UB-to-L1 copy.
+            const uint32_t firstHalf = sequence * halves;
+#pragma unroll 2
+            for (uint32_t p = 0; p < groups * halves; ++p) {
+                const uint32_t current = firstHalf + p;
+                LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
+                if (current >= firstPending + ahead) Produce<banks, single>(current - ahead);
             }
+            sequence += groups;
 #endif
-            // Preload the next K tile on both sides of the MIX group.
+#ifdef __DAV_C310_CUBE__
             for (uint32_t g = 0; g < groups; ++g, ++sequence) {
-#ifdef __DAV_C310_VEC__
-                if (g + ahead < groups)
-                    LoadWeight<banks, single>(packed, params, startTile + g + ahead, sequence + ahead, policy);
-                Produce<banks, single>(sequence);
-#else
                 if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
                 Consume<single>(k, m, sequence, g);
-#endif
             }
-#ifdef __DAV_C310_CUBE__
             // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
             // consumed the entire part, FC2 can overwrite exactly those rows.
             const uint32_t stride = projection.stride;
@@ -487,6 +526,9 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         task -= tasks;
         begin = end;
     }
+#ifdef __DAV_C310_VEC__
+    if constexpr (!single) FinishWeights<banks, false>(firstPending, sequence);
+#endif
 #ifdef __DAV_C310_CUBE__
     if constexpr (pass == Pass::Up) {
         // A core assigned only head rows still consumes the second event.

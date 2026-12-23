@@ -1424,7 +1424,54 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     return cut ? ReadGmBypassDCache(prefix + cut - 1) - first : 0;
 }
 
+// Each peer has one QP0 owner. Post RO writes as soon as their data are
+// available. The final SO write publishes the epoch and requests a CQE
+// covering all earlier data on this queue, including the MIX handoff.
+inline constexpr aclshmemx_udma_op_config_t streamData{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+struct SendWindow {
+    __gm__ aclshmemi_udma_wq_ctx_t* context;
+    __gm__ aclshmemi_udma_queue_state_t* state;
+    __gm__ aclshmemi_ubmem_info_t* memory;
+    bool active;
+    uint32_t next;
+    // Up to four RO packets in MIX, then all scales, the last data and
+    // the SO release in LiquidReturn. Reserve additional room for wrap.
+    static constexpr uint32_t reserve = 16;
+
+    __aicore__ inline void Open(int peer)
+    {
+        constexpr auto qp = MegaMoeUrma::kCommunicationQp;
+        auto* table = aclshmemi_udma_qp_info_fetch();
+        const uint32_t slot = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
+        context = aclshmemi_udma_get_qp_ctx(table, slot, qp);
+        memory = aclshmemi_udma_get_mem_info(table, slot, qp);
+        state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(context->state_addr);
+        active = context->depth == shm::UDMA_SQ_BASKBLK_CNT && aclshmemi_udma_sq_has_credit(state, reserve);
+        next = state->sq_head;
+    }
+
+    __aicore__ inline void Push(__gm__ uint8_t* base, int offset, __gm__ uint8_t* data,
+                                int bytes, int peer)
+    {
+        if (!bytes) return;
+        if (!active) {
+            // Use normal SHMEM completions under pressure or with another queue layout.
+            MegaMoeUrma::Put(base, offset, data, bytes, peer);
+            return;
+        }
+        auto* device = aclshmemi_get_state();
+        aclshmemi_udma_addr_ctx_t addressing{reinterpret_cast<uint64_t>(device->heap_base), memory->addr};
+        constexpr auto write = aclshmemi_udma_opcode_t::UDMA_OP_WRITE;
+        static_assert(get_wqe_bb_cnt<write>() == 1);
+        aclshmemi_udma_fill_post_send_wqe<uint8_t, write, streamData>(context, memory,
+            base + offset, data, next, context->wqe_size, bytes, {}, addressing);
+        ++next;
+        aclshmemi_udma_post_send_update_info(next, context, state);
+    }
+};
+
 struct ReturnPeer {
+    SendWindow window;
     int peer;
     int begin;
     int first;
@@ -1434,22 +1481,20 @@ struct ReturnPeer {
     __aicore__ inline void Init(__gm__ uint8_t* base, Wire w, int owner)
     {
         peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
+        window.Open(peer);
         begin = w.rank * w.local;
         prefix = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
         first = begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
         sent = 0;
     }
 
-    __aicore__ inline void Post(__gm__ uint8_t* base, Wire w, __gm__ int8_t* codes,
-                               __gm__ float* scales, int limit)
+    __aicore__ inline void Post(__gm__ uint8_t* base, Wire w, __gm__ int8_t* codes, int limit)
     {
         if (limit <= sent) return;
         const int src = peer * w.slots + sent;
         const int dst = first + sent;
-        MegaMoeUrma::Put(base, w.Return() + dst * w.width,
+        window.Push(base, w.Return() + dst * w.width,
             reinterpret_cast<__gm__ uint8_t*>(codes + src * w.width), (limit - sent) * w.width, peer);
-        MegaMoeUrma::Put(base, w.Return() + w.slots * w.width + dst * 4,
-            reinterpret_cast<__gm__ uint8_t*>(scales + src), (limit - sent) * 4, peer);
         sent = limit;
     }
 };
@@ -1485,7 +1530,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         const int total = ReadGmBypassDCache(sender.prefix + sender.begin + w.local - 1) - sender.first;
         const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
-        sender.Post(base, w, codes, scales, total);
+        // The final SO completion releases all contributions on this peer.
+        // Defer the small transfers so the earlier waves post just codes.
+        const int offset = w.Return() + w.slots * w.width + sender.first * 4;
+        auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
+        sender.window.Push(base, offset, ratio, total * 4, sender.peer);
+        sender.Post(base, w, codes, total);
         PublishEpoch(base, w.rank, sender.peer, returnSignal);
         LIQUID_TRACE_MARK(2);
         MegaMoeUrma::Quiet(sender.peer);
@@ -1570,6 +1620,11 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
         LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
         LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
     }
+    // UNPACK4 zero-extends the raw byte. XOR with 0x80 converts it to
+    // signed_code + 128. The mantissa at 2^23 represents each integer
+    // exactly, so subtracting 2^23 + 128 recovers the signed value.
+    RegTensor<uint32_t> exponent;
+    Duplicate(exponent, 0x4b000080U);
     for (uint16_t v = 0; v < width / 64; ++v) {
         RegTensor<float> sum;
         Duplicate(sum, 0.0f);
@@ -1577,11 +1632,11 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
         for (int s = 0; s < 8; ++s) {
             if (masked && !(active & (1 << s))) continue;
             RegTensor<int8_t> packed;
-            RegTensor<int32_t> code;
             RegTensor<float> value;
             LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, codes + s * width + v * 64);
-            Cast<int32_t, int8_t, widenCode>(code, packed, mask);
-            Cast<float, int32_t, row_quant::toFloat>(value, code, mask);
+            RegTensor<uint32_t> decoded;
+            Xor(decoded, reinterpret_cast<RegTensor<uint32_t>&>(packed), exponent, mask);
+            Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
             Mul(value, value, scales[s], mask);
             row_quant::RoundBF16(value, mask);
             Mul(value, value, weights[s], mask);
@@ -1882,7 +1937,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 LIQUID_TRACE_MARK(22);
                 if (worker < 15) {
                     const int limit = ReadGmBypassDCache(sender.prefix + sender.begin + earlyEnd - 1) - sender.first;
-                    sender.Post(base, w, txQ, txS, limit);
+                    sender.Post(base, w, txQ, limit);
                     LIQUID_TRACE_MARK(23);
                 }
             }
@@ -1897,7 +1952,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 const int limit = ReturnPrefix(sender.prefix, expertIds, index, sender.first,
                                                sender.begin, sender.peer, w.slots, end);
                 LIQUID_TRACE_MARK(12 + 2 * previous);
-                sender.Post(base, w, txQ, txS, limit);
+                sender.Post(base, w, txQ, limit);
                 LIQUID_TRACE_MARK(13 + 2 * previous);
             }
         }
@@ -1950,6 +2005,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                                   ready, sequence LIQUID_TRACE_ARG, nullptr, linear);
         }
     }
+#ifdef __DAV_C310_VEC__
+    FinishWeights<banks, true>(0, sequence * 2);
+#endif
     CloseRing<banks, true>();
 #ifdef __DAV_C310_VEC__
 #ifdef DEEPEP_LIQUID_TRACE
