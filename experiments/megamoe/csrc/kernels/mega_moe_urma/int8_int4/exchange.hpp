@@ -2262,20 +2262,24 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
     asc_store_dev(act.record + 191, static_cast<int64_t>(12));
 #endif
-    // AIV0 submitted E6..10. AIV1 submits E11..15 before the first return,
-    // then posts E16..20 and E21..23 between return stripes.
+    // The second push uses input slot 0. The weight lane has submitted
+    // the read in slot 1. Post the remaining reads ahead of the matching
+    // FC1 columns, between contiguous return packets on each peer QP.
     if (worker < peerOwners) asc_sync_inter_arrive(PIPE_MTE3, tailReady);
     int nextRead = 1;
     int nextSubmit = 2;
-    constexpr int postAt[readGroups] = {-1, -1, 1, 5, 10};
+    constexpr int postAt[readGroups] = {-1, -1, 1, 4, 8};
+    constexpr int releaseAt[readGroups] = {-1, 2, 6, 11, 14};
     for (int step = 0; step < streamExperts + streamLead; ++step) {
         if (worker < 15 && nextSubmit < readGroups && step == postAt[nextSubmit]) {
             PrefetchGroup(base, w, peer, x, nextSubmit, worker LIQUID_TRACE_ARG);
             sender.window.Open(peer);
             ++nextSubmit;
         }
-        // Release each group before its first FC1 reaches the input gate.
-        if (nextRead < readGroups && step + 3 == readCuts[nextRead]) {
+        // The activation and return lanes progress at different rates.
+        // Retire only the CQEs covering this group, before either lane
+        // must wait for a projection that reads it.
+        if (nextRead < readGroups && step == releaseAt[nextRead]) {
             ReleaseReadGroup(base, peer, worker, nextRead LIQUID_TRACE_ARG);
             ++nextRead;
         }
