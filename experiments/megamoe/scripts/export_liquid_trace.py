@@ -456,6 +456,10 @@ def decode(path, case, bs, rank):
                 # handles earlier runs. Show the scalar wait on that worker.
                 vector = 2 * lane + 1
                 for segment, label in enumerate(("head", "0", "1", "2")):
+                    if segment == 0:
+                        expert = int(raw[STAGES.index("Map"), vector, 8]) - 1
+                        if expert >= 0:
+                            label = f"head expert {expert}"
                     cursor, end = map(int, rec[2 * segment:2 * segment + 2])
                     offset = 8 + segment * 46
                     count = int(rec[offset])

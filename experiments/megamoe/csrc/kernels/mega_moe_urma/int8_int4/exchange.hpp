@@ -1213,6 +1213,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         const int first = base + e ? ends[base + e - 1] : 0;
         const int count = ends[base + e] - first;
         const int sendBase = base ? ends[base - 1] : 0;
+        if constexpr (writers == 25) {
+            // Merged packets leave the standalone prefix region unused.
+            // Store one exact contiguous run per (head expert, source).
+            // The consumer rejects a split head, including split local rows.
+            if (e < 3 && lane == 0) {
+                auto* plan = reinterpret_cast<__gm__ uint64_t*>(wireQ - 16 * experts);
+                const uint32_t from = src == rank ? first : src * slots + first - sendBase;
+                plan[16 * e + src] = (static_cast<uint64_t>(row) << 32) |
+                    (static_cast<uint32_t>(count) << 16) | from;
+            }
+        }
         if (src == 15) {
             if (lane == 0) groupEnds[e] = row + count;
             // One warp per expert already sees all 16 source prefixes.
@@ -2156,6 +2167,84 @@ __aicore__ inline void PublishInput(int flag)
     asc_sync_intra_arrive(PIPE_MTE3, flag);
 }
 
+// Each AIV1 gathers one or two source runs for the expert consumed by
+// its paired Cube. Publish the three independent MTE3 completions before
+// joining the other groups. Flags 12 and 15 belong to return and map.
+constexpr int secondHead = 13;
+constexpr int thirdHead = 14;
+__aicore__ inline void GatherExpertHead(__gm__ uint8_t* base, Wire w, __gm__ int8_t* x,
+    int worker LIQUID_TRACE_PARAM)
+{
+    constexpr int columns = 10;
+    constexpr int words = 3840 / sizeof(uint32_t);
+    constexpr int chunk = 32;
+    static_assert(2 * chunk * words * sizeof(uint32_t) <= 248 * 1024);
+    const int expert = worker / columns;
+    const int group = expert == 0 ? headFlag : (expert == 1 ? secondHead : thirdHead);
+    if (expert != 0) asc_sync_inter_arrive(PIPE_MTE3, headFlag);
+    if (expert != 1) asc_sync_inter_arrive(PIPE_MTE3, secondHead);
+    if (expert != 2) asc_sync_inter_arrive(PIPE_MTE3, thirdHead);
+    const int team = expert == 2 ? 8 : columns;
+    const int lane = worker - expert * columns;
+    auto* plan = reinterpret_cast<__gm__ uint64_t*>(base + 4096) + 16 * expert;
+    GlobalTensor<uint32_t> input, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox()));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(x));
+#ifdef DEEPEP_LIQUID_TRACE
+    auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker)
+                            * TraceSpan::words;
+    int acquired = 0;
+#endif
+    for (int bank = 0; bank < 2; ++bank) SetFlag<HardEvent::MTE3_MTE2>(bank);
+    int bank = 0;
+    for (int peer = lane; peer < 16; peer += team) {
+        const uint64_t run = ReadGmBypassDCache(plan + peer);
+        const int count = (run >> 16) & 65535;
+        if (!count) continue;
+        int from = run & 65535;
+        const int row = run >> 32;
+        if (peer == w.rank) {
+            from += w.rank * w.slots;
+        } else {
+#ifdef DEEPEP_LIQUID_TRACE
+            auto* entry = record + 9 + 3 * acquired++;
+            asc_store_dev(entry, static_cast<int64_t>(peer));
+            asc_store_dev(entry + 1, asc_get_system_cycle());
+#endif
+            WaitSource(base, peer, headSignal);
+#ifdef DEEPEP_LIQUID_TRACE
+            asc_store_dev(entry + 2, asc_get_system_cycle());
+#endif
+        }
+        for (int offset = 0; offset < count; offset += chunk) {
+            const int rows = count - offset < chunk ? count - offset : chunk;
+            LocalTensor<uint32_t> codes(TPosition::VECCALC, bank * chunk * 3840, chunk * words);
+            WaitFlag<HardEvent::MTE3_MTE2>(bank);
+            DataCopy(codes, input[(from + offset) * words], rows * words);
+            SetFlag<HardEvent::MTE2_MTE3>(bank);
+            WaitFlag<HardEvent::MTE2_MTE3>(bank);
+            DataCopy(output[(row + offset) * words], codes, rows * words);
+            SetFlag<HardEvent::MTE3_MTE2>(bank);
+            bank ^= 1;
+        }
+    }
+    for (int b = 0; b < 2; ++b) WaitFlag<HardEvent::MTE3_MTE2>(b);
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(record + 8, static_cast<int64_t>(acquired));
+    auto* map = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1)
+                        * TraceSpan::words;
+    asc_store_dev(map + 8, static_cast<int64_t>(expert + 1));
+#endif
+    asc_sync_inter_arrive(PIPE_MTE3, group);
+    asc_sync_inter_wait(PIPE_MTE3, group);
+    // Cores 0 and 1 own the two remaining columns of expert 2 as well.
+    if (worker < 2) asc_sync_inter_wait(PIPE_MTE3, thirdHead);
+    asc_sync_intra_arrive(PIPE_MTE3, headFlag);
+    if (expert != 0) asc_sync_inter_wait(PIPE_MTE3, headFlag);
+    if (expert != 1) asc_sync_inter_wait(PIPE_MTE3, secondHead);
+    if (expert != 2 && worker >= 2) asc_sync_inter_wait(PIPE_MTE3, thirdHead);
+}
+
 // Projection epilogues read the scales on the scalar pipe and the dot
 // products on MTE2. Both must follow the matching Cube completion.
 template<bool ahead = false>
@@ -2257,6 +2346,12 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     constexpr int packetFlag = sendFlag + parts;  // One additional AIV inter-core event.
     const bool split = experts == 24 && w.slots == 448 * 8 && cuts[1].row == ends[7] && cuts[2].row == ends[13];
     const int splitRow = split ? static_cast<int>(ends[earlyEnd - 1]) : cuts[1].row;
+    const int self = w.rank * w.local;
+    const bool splitHead = inlineMap && ends[0] > 0 && ends[0] <= tile &&
+        ends[1] > ends[0] && ends[1] - ends[0] <= tile &&
+        ends[2] > ends[1] && ends[2] - ends[1] <= tile &&
+        HeadRows(ends, experts) == ends[2] && cuts[1].row >= ends[2] &&
+        prefix[self] - (self ? prefix[self - 1] : 0) <= firstRowsPerSource;
     // A long tail of tiny experts keeps AIV0 busy expanding weights.
     // Share the third return only when the remaining FC2 work is small.
     const int tailExperts = experts - cuts[sharedWave + 1].expert;
@@ -2275,9 +2370,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         int begin = HeadRows(ends, experts);
         {
             LIQUID_TRACE_SCOPE(TraceStage::Gather, worker);
-            GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
-                       prefix, index, w, 0, begin, worker, workers, base, headSignal, 0 LIQUID_TRACE_ARG);
-            PublishInput(headFlag);
+            if (splitHead) {
+                GatherExpertHead(base, w, x, worker LIQUID_TRACE_ARG);
+            } else {
+                GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+                           prefix, index, w, 0, begin, worker, workers, base, headSignal, 0 LIQUID_TRACE_ARG);
+                PublishInput(headFlag);
+            }
         }
         const int owner = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
         const bool queueReads = w.merged && DirectPull(w.rank, owner, w.slots, w.local);
@@ -2426,6 +2525,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // Only a shared third return needs this AIV0 to publish rows.
     // Post the empty contributions now and consume the events after
     // feeding weights. This keeps weight production off the wait path.
+    if (splitHead) {
+        asc_sync_inter_arrive(PIPE_MTE3, secondHead);
+        asc_sync_inter_arrive(PIPE_MTE3, thirdHead);
+    }
     if (split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
     const int emptyEnd = sendFlag + (shareReturn ? sharedWave : parts - 1);
     for (int flag = headFlag; flag < emptyEnd; ++flag)
@@ -2510,6 +2613,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
     for (int flag = headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_wait(PIPE_MTE3, flag);
+    if (splitHead) {
+        asc_sync_inter_wait(PIPE_MTE3, secondHead);
+        asc_sync_inter_wait(PIPE_MTE3, thirdHead);
+    }
     if (split) asc_sync_inter_wait(PIPE_MTE3, packetFlag);
     WaitProjection(downFlag + sharedWave);
     if (shareReturn) {
