@@ -2202,9 +2202,47 @@ __aicore__ inline void ReleaseReadGroup(__gm__ uint8_t* base, int peer, int work
 #endif
 }
 
-// One AIV1 owns all rows for its peer, including the quantization writes.
-// A separate local owner handles this rank. The all-AIV writer barrier
-// is then unnecessary for intermediate return packets.
+// Dispatch has retired inter-core slot 14 by the time the stream starts.
+// E23 uses all 28 finished weight lanes and the 12 activation lanes.
+constexpr int tailReady = 14;
+constexpr int peerOwners = 16;
+constexpr int tailWorkers = blocks - peerOwners;
+__aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
+    __gm__ float* channels, __gm__ float* scales, __gm__ int32_t* expertIds,
+    __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int width LIQUID_TRACE_PARAM)
+{
+    constexpr int last = streamExperts - 1;
+    const int block = get_block_idx();
+    const bool activationLane = get_subblockid() == 1;
+    const int lane = activationLane ? get_block_num() + block - peerOwners : block;
+#ifdef DEEPEP_LIQUID_TRACE
+    // AIV0 and AIV1 have disjoint words within the block's return record.
+    auto* markers = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + block)
+                            * TraceSpan::words + (activationLane ? 104 : 100);
+    asc_store_dev(markers, asc_get_system_cycle());
+#endif
+    WaitProjection(activationLane ? downFlag + last % streamLead : downFlag);
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(markers + 1, asc_get_system_cycle());
+#endif
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    // The activation lanes have no E22 quantization of their own.
+    auto* detail = Detail(trace, block) + returnOffset + (last - activationLane) * returnWords;
+#endif
+    row_quant::ReturnRowsPipelined<false, true>(dot, channels, scales, expertIds, txQ, txS,
+        index, ends[last - 1], ends[last], width, lane, tailWorkers, last LIQUID_SAMPLE_ARG(detail));
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(markers + 2, asc_get_system_cycle());
+#endif
+    asc_sync_inter_arrive(PIPE_MTE3, tailReady);
+    asc_sync_inter_wait(PIPE_S, tailReady);
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(markers + 3, asc_get_system_cycle());
+#endif
+}
+
+// Until E22 each peer owns all of its rows. The final submission also
+// waits for the E23 writers, preserving packed order within each QP.
 __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t* base, __gm__ int8_t* x,
     __gm__ int64_t* ends, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
@@ -2221,6 +2259,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #endif
     // The weight lane posted the first GET. Stagger the next two groups before
     // the first return, then issue E16 and E21 between return stripes.
+    if (worker < peerOwners) asc_sync_inter_arrive(PIPE_MTE3, tailReady);
     int nextRead = 0;
     int nextSubmit = 1;
     constexpr int postAt[readGroups] = {-1, 0, 1, 5, 10};
@@ -2235,6 +2274,11 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             ReleaseReadGroup(base, peer, worker, nextRead LIQUID_TRACE_ARG);
             ++nextRead;
         }
+        // Once activations are assigned to the other 12 lanes, a peer
+        // owner can publish its empty arrival ahead of return processing.
+        const int upcoming = step + 3;
+        if (worker < peerOwners && upcoming >= streamLead && upcoming < streamExperts)
+            asc_sync_inter_arrive(PIPE_MTE3, rowFlag + upcoming % rowDepth);
         if (step >= streamLead && worker < 16) {
             const int e = step - streamLead;
             const int mark = 3 + 4 * e;
@@ -2248,15 +2292,19 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             // Batch adjacent expert payloads while preserving each peer's
             // row order and keeping both the prefix and E22 visible on time.
             const bool flush = (e & 1) == 0 || e == streamExperts - 1;
-            const int pos = 16 * e + peer;
-            const int begin = pos ? ReadGmBypassDCache(rowEnds + pos - 1) : 0;
-            const int end = ReadGmBypassDCache(rowEnds + pos);
-            row_quant::ReturnRowsPipelined<false, true>(dot, downChannels, scales, expertIds, txQ, txS,
-                index, begin, end, w.width, 0, 1, e
-                LIQUID_SAMPLE_ARG(Detail(trace, worker) + returnOffset + e * returnWords));
+            if (e == streamExperts - 1) {
+                asc_sync_inter_wait(PIPE_S, tailReady);
+            } else {
+                const int pos = 16 * e + peer;
+                const int begin = pos ? ReadGmBypassDCache(rowEnds + pos - 1) : 0;
+                const int end = ReadGmBypassDCache(rowEnds + pos);
+                row_quant::ReturnRowsPipelined<false, true>(dot, downChannels, scales, expertIds, txQ, txS,
+                    index, begin, end, w.width, 0, 1, e
+                    LIQUID_SAMPLE_ARG(Detail(trace, worker) + returnOffset + e * returnWords));
+            }
             if (flush) {
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-                Tick(Detail(trace, worker) + returnOffset + e * returnWords + 3);
+                if (e != streamExperts - 1) Tick(Detail(trace, worker) + returnOffset + e * returnWords + 3);
 #endif
                 SetFlag<HardEvent::MTE3_S>(6);
                 WaitFlag<HardEvent::MTE3_S>(6);
@@ -2303,7 +2351,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                     LIQUID_SAMPLE_ARG(Detail(trace, worker) + activationOffset + step * activationWords));
             }
             const int flag = rowFlag + step % rowDepth;
-            asc_sync_inter_arrive(PIPE_MTE3, flag);
+            if (worker >= firstWorker) asc_sync_inter_arrive(PIPE_MTE3, flag);
             asc_sync_inter_wait(PIPE_MTE3, flag);
             if (DownColumn(step, worker) >= 0)
                 asc_sync_intra_arrive(PIPE_MTE3, activationFlag + step % streamLead);
@@ -2312,6 +2360,8 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #endif
         }
     }
+    if (worker >= peerOwners)
+        QuantizeTail(ends, dot, downChannels, scales, expertIds, txQ, txS, index, w.width LIQUID_TRACE_ARG);
 }
 #endif
 
@@ -2377,6 +2427,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             asc_sync_inter_arrive(PIPE_MTE3, mapDone);
         } else {
             asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
+            asc_sync_inter_arrive(PIPE_MTE3, headFlag);
             asc_sync_inter_arrive(PIPE_MTE3, mapDone);
             LIQUID_TRACE_SCOPE(TraceStage::Map, vector);
             constexpr uint32_t ahead = inputBanks<banks, true> - 1;
@@ -2401,6 +2452,12 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         if (get_subblockid() == 1) {
             asc_sync_intra_arrive(PIPE_S, mapDone);
             asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
+            LIQUID_TRACE_SCOPE(TraceStage::Gather, worker);
+            auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
+            auto* s = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
+            GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
+                       prefix, index, w, 0, HeadRows(ends, experts), worker, workers, base, headSignal, 0 LIQUID_TRACE_ARG);
+            PublishInput(headFlag);
         } else {
             // The first four L1 tiles are resident. The matching AIV1 is
             // gathering E0..2. Start E3..5 on this idle weight lane.
@@ -2456,7 +2513,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         auto* q = reinterpret_cast<__gm__ uint32_t*>(inbox);
         auto* s = reinterpret_cast<__gm__ float*>(inbox + 16 * w.slots * w.width);
         int begin = HeadRows(ends, experts);
-        {
+        if (!fusedDispatch) {
             LIQUID_TRACE_SCOPE(TraceStage::Gather, worker);
             GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
                        prefix, index, w, 0, begin, worker, workers, base, headSignal, 0 LIQUID_TRACE_ARG);
@@ -2636,7 +2693,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // feeding weights. This keeps weight production off the wait path.
     if (!stream && split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
     const int emptyEnd = stream ? gatherFlag + readGroups : sendFlag + (shareReturn ? sharedWave : parts - 1);
-    for (int flag = headFlag; flag < emptyEnd; ++flag)
+    for (int flag = fusedDispatch ? headFlag + 1 : headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_arrive(PIPE_MTE3, flag);
 #endif
     // Give activation two waves of FC1 work to hide behind. AIV0 follows
@@ -2660,6 +2717,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_store_dev(record + 176, asc_get_system_cycle());
 #endif
 #ifdef __DAV_C310_VEC__
+        // Finish reading the last weight banks before reusing UB.
+        PipeBarrier<PIPE_ALL>();
+        QuantizeTail(ends, dot, downChannels, scales, expertIds, txQ, txS, index, w.width LIQUID_TRACE_ARG);
         for (int flag = headFlag; flag < emptyEnd; ++flag)
             asc_sync_inter_wait(PIPE_MTE3, flag);
         for (int i = 0; i < rowDepth; ++i)

@@ -267,6 +267,8 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
         events.append((stage, "Vector", vector, f"{dependency} E{expert}", start, ready))
         if skipped:
             events.append((stage, "Vector", vector, f"Release E{expert}", ready, end))
+        elif returning and expert == 23 and rec[100]:
+            events.append((stage, "Vector", vector, "Wait E23 row writers", ready, end))
         elif not returning or worker < 16:
             events.append((stage, "Vector", vector, f"Part E{expert}", ready, end))
         if returning and worker < 15:
@@ -277,6 +279,16 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
             label = f"Submit E{expert}"
             events.append(("Return", "Vector", vector, f"{label} · peer {peer}", end, posted))
             events.append(("Return", "Peer", peer, label, end, posted))
+
+    if returning and rec[100]:
+        for subblock in range(1 + int(worker >= 16)):
+            lane_id = 2 * worker + subblock
+            offset = 100 + subblock * 4
+            ticks = list(map(int, rec[offset:offset + 4]))
+            if not ticks[0] or ticks != sorted(ticks):
+                raise ValueError(f"Invalid E23 writers on AIV {lane_id}")
+            for i, label in enumerate(("Wait FIX E23", "Part E23", "Wait E23 row writers")):
+                events.append((stage, "Vector", lane_id, label, ticks[i], ticks[i + 1]))
 
 
 def issue_pair(word, origin):
@@ -342,7 +354,10 @@ def split_stream_detail(events, records, maps):
         elif index == 23 and records.shape[1] == 4928:
             offset, capacity = 4864 + 8 * (vector % 2), 8
         else:
-            offset, capacity = 1152 + 160 * index, 160
+            # E23 is striped over 28 AIV0s and 12 AIV1s in the shared tail.
+            # The latter use their otherwise free E22 detail slot.
+            slot = 22 if index == 23 and vector % 2 and block >= 16 else index
+            offset, capacity = 1152 + 160 * slot, 160
         rec = records[block, offset:offset + capacity]
         fix, ready, count, drain = map(int, rec[:4])
         if not 0 <= count <= len(rec) - 5:

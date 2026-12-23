@@ -600,7 +600,10 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         // AIV1 handles the preceding FC2 before publishing FC1 activation.
         // This also retires each slot before its next generation is issued.
         if (ready > 0) ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
-        if (ready == streamExperts - 1) ReleaseExpert(downFlag + ready % streamLead, lane < 16);
+        if (ready == streamExperts - 1) {
+            ReleaseExpert(downFlag + ready % streamLead, true);
+            asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, downFlag));
+        }
         if (step > 0 && step <= streamExperts)
             ReleaseExpert(upFlag + (step - 1) % streamLead, step <= streamLead || lane >= 16);
 #endif
