@@ -98,7 +98,7 @@ constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
 constexpr int prefixReady = 112;
 constexpr int notifyEnd = 19;
-constexpr int prefixSlots = 4;
+constexpr int prefixSlots = 3;
 static_assert(prefixReady + sizeof(uint64_t) <= signalStride);
 constexpr int middleSignal = 88;
 constexpr int prefixSignal = 96;
@@ -1855,6 +1855,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     const int laneBegin = owner;
     constexpr int laneStride = blocks;
     int cuts[8];
+    uint32_t pending[8];
     {
         GlobalTensor<int32_t> experts, packed;
         experts.SetGlobalBuffer(ids + laneBegin * 8);
@@ -1866,12 +1867,15 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         WaitFlag<HardEvent::MTE2_S>(7);
         for (int i = 0; i < 8; ++i) {
             bool ready = src.valid == w.slots;
+            uint32_t peers = 0;
 #pragma unroll
-            for (int slot = 0; slot < prefixSlots; ++slot) {
-                const int expert = targets.GetValue(i * 8 + slot);
-                ready &= static_cast<uint32_t>(expert) < 384 &&
-                         (expert % 24 < notifyEnd || expert / 24 == w.rank);
+            for (int slot = 0; slot < 8; ++slot) {
+                const uint32_t expert = targets.GetValue(i * 8 + slot);
+                const bool late = expert < 384 && expert % 24 >= notifyEnd && expert / 24 != w.rank;
+                if (late) peers |= 1U << (expert / 24);
+                if (slot < prefixSlots && late) ready = false;
             }
+            pending[i] = peers;
             cuts[i] = ready ? prefixSlots : 0;
         }
     }
@@ -1888,25 +1892,47 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
 #endif
     LIQUID_TRACE_MARK(2);
-    // Phase 0 consumes the notified prefix. Phase 1 completes each
-    // token in TopK order, reusing the two local DMA buffers.
-    for (int phase = 0; phase < 2; ++phase) {
-        if (owner < 15) {
-            const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
-            const int signal = phase ? returnSignal : prefixReady;
-            MegaMoeUrma::WaitStartAtLeast(base + sender.peer * signalStride + signal, sequence);
-        }
-        SetFlag<HardEvent::S_MTE3>(6);
-        WaitFlag<HardEvent::S_MTE3>(6);
-        asc_sync_inter_arrive(PIPE_MTE3, 1 + phase);
-        asc_sync_inter_wait(PIPE_S, 1 + phase);
-        SetFlag<HardEvent::S_MTE2>(7);
-        WaitFlag<HardEvent::S_MTE2>(7);
-        LIQUID_TRACE_MARK(3 + phase * 2);
-        if (phase) PipeBarrier<PIPE_V>();
+    if (owner < 15) WaitSource(base, sender.peer, prefixReady);
+    SetFlag<HardEvent::S_MTE3>(6);
+    WaitFlag<HardEvent::S_MTE3>(6);
+    asc_sync_inter_arrive(PIPE_MTE3, 1);
+    asc_sync_inter_wait(PIPE_S, 1);
+    SetFlag<HardEvent::S_MTE2>(7);
+    WaitFlag<HardEvent::S_MTE2>(7);
+    LIQUID_TRACE_MARK(3);
+    // Keep the original TopK arithmetic order. Complete rows covered by
+    // the prefix before waiting for the other rows' actual remote writers.
+    uint32_t checked = 0;
+#ifdef DEEPEP_LIQUID_TRACE
+    int waits = 0;
+#endif
+    for (int pass = 0; pass < 3; ++pass) {
+        const bool phase = pass != 0;
+        if (pass == 1) PipeBarrier<PIPE_V>();
         for (int i = 0; i < 8; ++i) {
             const int cut = cuts[i];
             if (!phase && !cut) continue;
+            if (phase && (pass == 2) != (pending[i] != 0)) continue;
+            if (pass == 2 && (pending[i] & ~checked)) {
+                uint32_t missing = pending[i] & ~checked;
+#ifdef DEEPEP_LIQUID_TRACE
+                const int pos = 16 + 3 * waits++;
+                asc_store_dev(timer.record + pos, static_cast<int64_t>(missing));
+                timer.mark(pos + 1);
+#endif
+                while (missing) {
+                    const int peer = GetBitCount<1>((missing & -missing) - 1);
+                    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+                    MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
+                    missing &= missing - 1;
+                }
+                SetFlag<HardEvent::S_MTE2>(0);
+                WaitFlag<HardEvent::S_MTE2>(0);
+                checked |= pending[i];
+#ifdef DEEPEP_LIQUID_TRACE
+                timer.mark(pos + 2);
+#endif
+            }
             const int token = laneBegin + i * laneStride;
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
@@ -1938,13 +1964,21 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             DataCopy(dst[token * w.width], out, width);
             SetFlag<HardEvent::MTE3_V>(bank);
         }
-        LIQUID_TRACE_MARK(4 + phase * 2);
+        LIQUID_TRACE_MARK(4 + pass);
     }
     for (int b = 0; b < banks; ++b) {
         WaitFlag<HardEvent::V_MTE2>(b);
         WaitFlag<HardEvent::MTE3_V>(b);
     }
     LIQUID_TRACE_MARK(7);
+    // A peer with zero late rows must still retire its epoch before the
+    // next graph replay can reuse the shared window.
+    if (owner < 15 && !(checked & (1U << sender.peer))) WaitSource(base, sender.peer, returnSignal);
+#ifdef DEEPEP_LIQUID_TRACE
+    // A new routing pattern may have fewer waits than the previous replay.
+    asc_store_dev(timer.record + 16 + 3 * waits, static_cast<int64_t>(0));
+#endif
+    LIQUID_TRACE_MARK(11);
     if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
     LIQUID_TRACE_MARK(8);
 #endif

@@ -505,9 +505,26 @@ def decode(path, case, bs, rank):
                 prefix = f"TopK prefix · {rows} rows × {slots} slots" if rows else "Empty prefix"
                 labels = ("Read routing", "Wait prefix", prefix, "Wait return", "TopK remainder",
                           "Drain stores", "Quiet" if lane < 15 else "Exit", "Exit")
+                if rec[11]:
+                    ticks.insert(7, int(rec[11]))
+                    if ticks != sorted(ticks):
+                        raise ValueError(f"{path}: invalid return drain on AIV {lane}")
+                    labels = (*labels[:3], "TopK ready rows", "TopK late rows", "Drain stores",
+                              "Wait remaining peer" if lane < 15 else "Exit", *labels[6:])
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    if label == "TopK late rows":
+                        for pos in range(16, 40, 3):
+                            peer_mask, entered, ready = map(int, rec[pos:pos + 3])
+                            if not peer_mask:
+                                break
+                            if not left <= entered <= ready <= right:
+                                raise ValueError(f"{path}: invalid per-row return wait on AIV {lane}")
+                            peers = ",".join(str(p) for p in range(16) if peer_mask & (1 << p))
+                            events.append((stage, "Vector", lane, label, left, entered))
+                            events.append((stage, "Vector", lane, f"Wait return peers {peers}", entered, ready))
+                            left = ready
                     events.append((stage, "Vector", lane, label, left, right))
-                    if lane < 15 and label in ("Wait prefix", "Wait return", "Quiet"):
+                    if lane < 15 and label in ("Wait prefix", "Wait return", "Wait remaining peer", "Quiet"):
                         peer = lane + int(lane >= rank)
                         events.append(("Return", "Peer", peer, label, left, right))
             elif waves and stage == "Map" and rec[8] and not rec[5]:
