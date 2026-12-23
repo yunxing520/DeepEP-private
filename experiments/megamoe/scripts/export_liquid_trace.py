@@ -256,6 +256,8 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
     for expert in range(23 if returning and not inline_return else 24):
         mark = 3 + stride * expert
         start, ready, end = map(int, rec[mark:mark + 3])
+        if returning and rec[108] and expert == 22:
+            continue
         skipped = not returning and rec[191] == 12 and worker < 16 and expert >= 4
         if not start and (skipped or (returning and worker >= 16)):
             continue
@@ -268,7 +270,8 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
         if skipped:
             events.append((stage, "Vector", vector, f"Release E{expert}", ready, end))
         elif returning and expert == 23 and rec[100]:
-            events.append((stage, "Vector", vector, "Wait E23 row writers", ready, end))
+            writers = "E22–23" if rec[108] else "E23"
+            events.append((stage, "Vector", vector, f"Wait {writers} row writers", ready, end))
         elif not returning or worker < 16:
             events.append((stage, "Vector", vector, f"Part E{expert}", ready, end))
         if returning and worker < 15:
@@ -276,7 +279,7 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
             if not posted:
                 continue
             peer = worker + int(worker >= rank)
-            label = f"Submit E{expert}"
+            label = "Submit E22–23" if rec[108] and expert == 23 else f"Submit E{expert}"
             events.append(("Return", "Vector", vector, f"{label} · peer {peer}", end, posted))
             events.append(("Return", "Peer", peer, label, end, posted))
 
@@ -287,7 +290,8 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
             ticks = list(map(int, rec[offset:offset + 4]))
             if not ticks[0] or ticks != sorted(ticks):
                 raise ValueError(f"Invalid E23 writers on AIV {lane_id}")
-            for i, label in enumerate(("Wait FIX E23", "Part E23", "Wait E23 row writers")):
+            expert = 22 if not subblock and worker < rec[108] else 23
+            for i, label in enumerate((f"Wait FIX E{expert}", f"Part E{expert}", f"Wait E{expert} row writers")):
                 events.append((stage, "Vector", lane_id, label, ticks[i], ticks[i + 1]))
 
 
@@ -356,7 +360,11 @@ def split_stream_detail(events, records, maps):
         else:
             # E23 is striped over 28 AIV0s and 12 AIV1s in the shared tail.
             # The latter use their otherwise free E22 detail slot.
-            slot = 22 if index == 23 and vector % 2 and block >= 16 else index
+            slot = index
+            if index == 23 and vector % 2 and block >= 16:
+                slot = 22
+            elif index == 22 and not vector % 2 and records.shape[1] == 5056:
+                slot = 23
             offset, capacity = 1152 + 160 * slot, 160
         rec = records[block, offset:offset + capacity]
         fix, ready, count, drain = map(int, rec[:4])

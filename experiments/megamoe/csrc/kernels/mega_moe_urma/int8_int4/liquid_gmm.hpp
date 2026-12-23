@@ -428,6 +428,10 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
+// Each of the two tail experts gets 20 lanes. The first uses AIV0s only,
+// the second uses the remaining eight AIV0s and twelve activation lanes.
+constexpr int tailLanes = 20;
+constexpr int tailFlag = 12;
 constexpr uint32_t primedHalves = stages * 2;
 // AIV inter-core flags 0..5 belong to dispatch. Keep the activation
 // generation live longer than the four-step FC1 lead.
@@ -600,10 +604,15 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         }
         // AIV1 handles the preceding FC2 before publishing FC1 activation.
         // This also retires each slot before its next generation is issued.
-        if (ready > 0) ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
+        if (ready > 0 && ready < streamExperts - 1)
+            ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
         if (ready == streamExperts - 1) {
-            ReleaseExpert(downFlag + ready % streamLead, true);
-            asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, downFlag));
+            // All columns must retire on FIX, but only the assigned
+            // writers receive an intra-core event for the corresponding row.
+            asc_sync_inter_wait(PIPE_FIX, downFlag + (ready - 1) % streamLead);
+            if (lane < tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
+            ReleaseExpert(downFlag + ready % streamLead, lane >= 16);
+            if (lane >= tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
         }
         if (step > 0 && step <= streamExperts)
             ReleaseExpert(upFlag + (step - 1) % streamLead, step <= streamLead || lane >= 16);

@@ -2206,10 +2206,10 @@ __aicore__ inline void ReleaseReadGroup(__gm__ uint8_t* base, int peer, int work
 }
 
 // Dispatch has retired inter-core slot 14 by the time the stream starts.
-// E23 uses all 28 finished weight lanes and the 12 activation lanes.
+// The final pair uses all 28 finished weight lanes and 12 activation lanes.
 constexpr int tailReady = 14;
 constexpr int peerOwners = 16;
-constexpr int tailWorkers = blocks - peerOwners;
+static_assert(2 * tailLanes == blocks - peerOwners);
 __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     __gm__ float* channels, __gm__ float* scales, __gm__ int32_t* expertIds,
     __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int width LIQUID_TRACE_PARAM)
@@ -2218,13 +2218,14 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     const int block = get_block_idx();
     const bool activationLane = get_subblockid() == 1;
     const int lane = activationLane ? get_block_num() + block - peerOwners : block;
+    const int expert = lane < tailLanes ? last - 1 : last;
 #ifdef DEEPEP_LIQUID_TRACE
     // AIV0 and AIV1 have disjoint words within the block's return record.
     auto* markers = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + block)
                             * TraceSpan::words + (activationLane ? 104 : 100);
     asc_store_dev(markers, asc_get_system_cycle());
 #endif
-    WaitProjection(activationLane ? downFlag + last % streamLead : downFlag);
+    WaitProjection(activationLane ? downFlag + last % streamLead : tailFlag);
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(markers + 1, asc_get_system_cycle());
 #endif
@@ -2233,7 +2234,7 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     auto* detail = Detail(trace, block) + returnOffset + (last - activationLane) * returnWords;
 #endif
     row_quant::ReturnRowsPipelined<false, true>(dot, channels, scales, expertIds, txQ, txS,
-        index, ends[last - 1], ends[last], width, lane, tailWorkers, last LIQUID_SAMPLE_ARG(detail));
+        index, ends[expert - 1], ends[expert], width, lane % tailLanes, tailLanes, expert LIQUID_SAMPLE_ARG(detail));
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(markers + 2, asc_get_system_cycle());
 #endif
@@ -2244,8 +2245,8 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
 #endif
 }
 
-// Until E22 each peer owns all of its rows. The final submission also
-// waits for the E23 writers, preserving packed order within each QP.
+// Peer owners publish through E21 before waiting on the two writer groups.
+// Their next write covers both E22 and E23 in packed order.
 __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t* base, __gm__ int8_t* x,
     __gm__ int64_t* ends, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
@@ -2257,6 +2258,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #ifdef DEEPEP_LIQUID_TRACE
     TraceSpan act(trace, TraceStage::ActivationQuant, worker);
     TraceSpan ret(trace, TraceStage::ReturnQuant, blocks + worker);
+    asc_store_dev(ret.record + 108, static_cast<int64_t>(tailLanes));
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
     asc_store_dev(act.record + 191, static_cast<int64_t>(12));
 #endif
@@ -2284,18 +2286,18 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             asc_sync_inter_arrive(PIPE_MTE3, rowFlag + upcoming % rowDepth);
         if (step >= streamLead && worker < 16) {
             const int e = step - streamLead;
+            if (e == streamExperts - 2) continue;
+            const bool final = e == streamExperts - 1;
             const int mark = 3 + 4 * e;
 #ifdef DEEPEP_LIQUID_TRACE
             ret.mark(mark);
 #endif
-            WaitProjection(downFlag + e % streamLead);
+            if (!final) WaitProjection(downFlag + e % streamLead);
 #ifdef DEEPEP_LIQUID_TRACE
             ret.mark(mark + 1);
 #endif
-            // Batch adjacent expert payloads while preserving each peer's
-            // row order and keeping both the prefix and E22 visible on time.
-            const bool flush = (e & 1) == 0 || e == streamExperts - 1;
-            if (e == streamExperts - 1) {
+            const bool flush = (e & 1) == 0 || e >= streamExperts - 3;
+            if (final) {
                 asc_sync_inter_wait(PIPE_S, tailReady);
             } else {
                 const int pos = 16 * e + peer;
@@ -2307,7 +2309,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             }
             if (flush) {
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-                if (e != streamExperts - 1) Tick(Detail(trace, worker) + returnOffset + e * returnWords + 3);
+                if (!final) Tick(Detail(trace, worker) + returnOffset + e * returnWords + 3);
 #endif
                 SetFlag<HardEvent::MTE3_S>(6);
                 WaitFlag<HardEvent::MTE3_S>(6);
@@ -2317,7 +2319,6 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #endif
             if (worker < 15 && flush) {
                 const int limit = ReadGmBypassDCache(sender.prefix + sender.begin + e) - sender.first;
-                const bool final = e == streamExperts - 1;
                 const bool notify = e + 1 == notifyEnd || final;
                 sender.Post(base, w, txQ, limit, notify);
                 if (notify) {

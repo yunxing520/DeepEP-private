@@ -412,7 +412,8 @@ __aicore__ inline void ReturnRowsPipelined(
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* record = sample ? sample + 4 + (source - first) : nullptr;
-            const bool probe = record && source == first && (oneExpert ? get_block_idx() == 15 : worker == 28);
+            const bool probe = record && source == first &&
+                               (oneExpert ? (workers > 1 ? worker == 0 : get_block_idx() == 15) : worker == 28);
             if (probe) Tick(sample + (oneExpert ? returnWords : tailWords) - 1);
 #endif
             WaitFlag<HardEvent::MTE2_V>(bank);
