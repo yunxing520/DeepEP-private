@@ -1683,7 +1683,8 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
     int total = 0;
     {
         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
-        const int first = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
+        const int first = gmm::EarlyExpert(groups, w.local, w.slots, w.merged)
+            ? groups[gmm::firstTailExpert] : gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
         if (owner < 15) {
             sender.Init(base, w, owner);
             total = ReadGmBypassDCache(sender.prefix + sender.begin + w.local - 1) - sender.first;
@@ -2176,6 +2177,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int workers = get_block_num();
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
+    const bool earlyExpert = EarlyExpert(ends, experts, w.slots, w.merged);
 #ifdef __DAV_C310_VEC__
     // Send the first complete experts of the second wave before quantizing
     // its remaining rows. Empty experts still advance the same event.
@@ -2188,6 +2190,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int tailExperts = experts - cuts[sharedWave + 1].expert;
     const int returnRows = cuts[sharedWave + 1].row - cuts[sharedWave].row;
     const bool shareReturn = experts == 24 && returnRows >= 640 && tailExperts <= experts / 3;
+    // In the balanced path AIV1 covers the first 447 rows (experts
+    // 14..16), AIV0 the remaining 447 (17..19). Only AIV0 needs the
+    // extra FIX notification. Quantize and post exactly one common prefix.
+    const int sharedEnd = earlyExpert ? ends[firstTailExpert] : cuts[sharedWave + 1].row;
     if (get_subblockid() == 1) {
         // The wire splits by expert, the compute waves by actual row count.
         // A hot expert can cover both early waves. Wait for each wire
@@ -2318,7 +2324,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                     LIQUID_TRACE_MARK(23);
                 }
             }
-            const int end = cuts[previous + 1].row;
+            const int end = previous == sharedWave ? sharedEnd : cuts[previous + 1].row;
             const int producers = shareReturn && previous == sharedWave ? 2 * workers : workers;
             if (split && previous == 1) {
                 row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
@@ -2371,7 +2377,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     bool linear = experts == 24 && w.slots == 448 * 8 && cuts[1].expert == 8 &&
                   cuts[2].expert == 14 && cuts[3].expert == 19 &&
                   cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
-    if (linear) {
+    if (linear && !earlyExpert) {
         int previous = 0;
 #pragma unroll 4
         for (int e = 0; e < 24; ++e) {
@@ -2393,7 +2399,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         if (wave >= lead) {
             const int ready = wave - lead;
             RunGmm<banks, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
-                                  ready, sequence LIQUID_TRACE_ARG, nullptr, linear);
+                                  ready, sequence LIQUID_TRACE_ARG, nullptr, linear, earlyExpert);
         }
     }
 #ifdef __DAV_C310_VEC__
@@ -2411,6 +2417,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_sync_inter_wait(PIPE_MTE3, flag);
     if (split) asc_sync_inter_wait(PIPE_MTE3, packetFlag);
     WaitProjection(downFlag + sharedWave);
+    if (earlyExpert) WaitProjection(expertFlag);
     if (shareReturn) {
         // Retire outstanding weight stores before reusing UB for quantization.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
@@ -2419,7 +2426,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_store_dev(helper + 1, asc_get_system_cycle());
 #endif
         row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-            index, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers);
+            index, cuts[sharedWave].row, sharedEnd, k, worker + workers, 2 * workers);
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(helper + 2, asc_get_system_cycle());
 #endif

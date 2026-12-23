@@ -41,6 +41,9 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False, rotatio
             finish = int(rec[3 + i])
             if starts is None:
                 task = (block + rotation) % 28 + 28 * i
+            elif stage == "GMM2" and wave == 3 and rec[190]:
+                # Expert-first tail records each lane's first absolute column.
+                task = int(rec[190]) + 28 * (i - issued)
             else:
                 task = int(starts[block, wave]) + i - issued
             label = f"Issue {task}" if track == "Cube" else f"Dequant {task}"

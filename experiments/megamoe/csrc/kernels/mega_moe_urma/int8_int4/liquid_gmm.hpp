@@ -62,6 +62,21 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     return {e, aligned};
 }
 
+// The balanced case3 route assigns the first eight experts 150 tokens
+// each and the other sixteen 149. MIX and final return must agree on the
+// exact prefix, including when the caller reuses a larger allocation.
+__aicore__ inline bool EarlyExpert(__gm__ int64_t* ends, int experts, int slots, int merged)
+{
+    if (!merged || experts != 24 || slots != 448 * 8) return false;
+    bool balanced = true;
+#pragma unroll 4
+    for (int e = 0; e < 24; ++e) {
+        const int count = e + 1;
+        balanced &= ends[e] == 149 * count + (count < 8 ? count : 8);
+    }
+    return balanced;
+}
+
 __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
     // BuildMap supplies the common prefix, including locally packed rows.
@@ -302,7 +317,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 #endif
 
 // The AIV1-to-Cube inputs use 0..7. The reverse FIX signals use
-// 8..14. Inter-core event IDs are local to the issuing engine type.
+// 8..15. Inter-core event IDs are local to the issuing engine type.
 constexpr int headFlag = 0;
 constexpr int gatherFlag = headFlag + 1;
 constexpr int activationFlag = gatherFlag + 3;
@@ -310,6 +325,8 @@ constexpr int sendFlag = activationFlag + parts;
 constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
 constexpr int sharedWave = parts - 2;
+constexpr int expertFlag = downFlag + parts - 1;
+constexpr int firstTailExpert = 19;
 static_assert(activationFlag + parts <= upFlag && downFlag + parts <= 16);
 
 struct Projection {
@@ -396,7 +413,8 @@ enum class Pass { Standalone, Up, Down };
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
-    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false)
+    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false,
+    bool earlyExpert = false)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -466,6 +484,20 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             task = boundaries[wave][lane];
             stopTask = boundaries[wave][lane + 1];
             taskStride = 1;
+            if (earlyExpert && wave == parts - 1) {
+                // Keep the original 3/2/3 column quotas for lanes 0..15,
+                // 16..24 and 25..27, but issue all of expert 19 in round 0.
+                task = lane < 16 ? lane : (lane < 25 ? lane + 3 : lane - 9);
+                taskStride = 28;
+                stopTask = 75;
+#ifdef DEEPEP_LIQUID_TRACE
+                asc_store_dev(timer.record + 190, static_cast<int64_t>(first.expert * columns + task));
+#endif
+#ifdef __DAV_C310_CUBE__
+                // Non-owners have no writes in this expert's FIX group.
+                if (task >= columns) asc_sync_inter_arrive(PIPE_FIX, expertFlag);
+#endif
+            }
         }
     }
     for (int outer = first.expert; outer < experts && begin < last.row; ++outer) {
@@ -517,6 +549,15 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
                 tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                 asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+            if constexpr (pass == Pass::Down) {
+                if (earlyExpert && wave == parts - 1 && task < 28) {
+                    // All 15 FIX writes must be visible before AIV0 starts
+                    // reading the added rows. No vector credit is needed here.
+                    if (task < columns) asc_sync_inter_arrive(PIPE_FIX, expertFlag);
+                    asc_sync_inter_wait(PIPE_FIX, expertFlag);
+                    asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, expertFlag));
+                }
+            }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
             // At most ceil((256 + 40) * 16 / 28) = 170 tasks per lane.
