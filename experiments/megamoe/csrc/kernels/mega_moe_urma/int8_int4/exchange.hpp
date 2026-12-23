@@ -2438,7 +2438,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             asc_sync_inter_arrive(PIPE_MTE3, mapDone);
             LIQUID_TRACE_SCOPE(TraceStage::Map, vector);
             constexpr uint32_t ahead = inputBanks<banks, true> - 1;
-            const uint32_t first = worker * (3840 / tile);
+            const uint32_t column = (worker + rotation) % 28;
+            const uint32_t first = column * (3840 / tile);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* detail = Detail(trace, worker);
 #endif
@@ -2446,7 +2447,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 LoadWeight<banks, true>(packed, params, first + i / 2, i, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 if (i >= ahead) {
                     Produce<banks, true>(i - ahead LIQUID_SAMPLE_ARG(detail + i - ahead)
-                        LIQUID_SAMPLE_ARG(worker % 10 == 0 && i == ahead));
+                        LIQUID_SAMPLE_ARG(column % 10 == 0 && i == ahead));
                 }
             }
             FinishWeights<banks, true>(0, primedHalves LIQUID_SAMPLE_ARG(detail));

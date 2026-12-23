@@ -439,17 +439,19 @@ constexpr int rowFlag = 6;
 constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
-// The next ten FC1 columns rotate through all 28 cores. Assign each FC2
-// column to a different core, preferring the least work issued so far
-// (FC1 costs 15 K tiles, FC2 costs 5). Break ties by physical core ID.
-// The final four steps have only FC2. Total work is 190 or 195 K tiles.
+// E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
+// A step advances by ten columns. During steady state FC2 takes the
+// preceding ten FC1 lanes plus five other idle lanes, with the last
+// four FC2-only steps balancing each block to 190 or 195 K tiles.
+constexpr int firstUpLane = 18;
+constexpr int rotation = 28 - firstUpLane;
 __aicore__ inline int DownColumn(int expert, int lane)
 {
     constexpr uint32_t owners[streamExperts] = {
-        0xfc001ff, 0x03ffe30, 0xfffc001, 0xf003fce, 0x01fffc0, 0xfff0007,
-        0xc001fff, 0x0efff00, 0xffc003b, 0x000efff, 0x3f7fc00, 0xff000fd,
-        0x00bf3fc, 0x7fff000, 0xfc001ff, 0x007fff0, 0xfffc002, 0xf000eff,
-        0x03bffc0, 0xfff0007, 0xfff000b, 0x8fc0f3c, 0xfff3001, 0x000fffe
+        0xff1f003, 0x7c00ffc, 0x03ff1f0, 0xfc7c00f, 0x8003fff, 0x0ffcec0,
+        0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003ff3b, 0xffc7c00,
+        0x3b003ff, 0x00ffc7c, 0xff2f003, 0x7c00ffc, 0x03ff3b0, 0xfcbc00f,
+        0xf003ff1, 0x0ffc7c0, 0x02fffc0, 0x803bfce, 0x01fffc0, 0xfe0283f
     };
     const uint32_t bit = 1U << lane;
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
@@ -532,13 +534,14 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     TraceSpan second(trace, TraceStage::Gmm2, track);
     first.mark(173);
     asc_store_dev(first.record + 177, static_cast<int64_t>(firstReadExpert));
+    asc_store_dev(first.record + 178, static_cast<int64_t>(firstUpLane));
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
     asc_store_dev(first.record + 190, static_cast<int64_t>(1));
 #endif
 #endif
     for (int step = 0; step < streamExperts + streamLead; ++step) {
         const int ready = step - streamLead;
-        const int upColumn = (lane + 28 - (step * 10) % 28) % 28;
+        const int upColumn = (lane + 28 + rotation - (step * 10) % 28) % 28;
         const int downColumn = ready >= 0 ? DownColumn(ready, lane) : -1;
         const int mark = 3 + step * 5;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL

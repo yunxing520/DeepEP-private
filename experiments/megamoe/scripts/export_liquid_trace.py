@@ -195,6 +195,7 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
         core = lane if cube else (lane - 28) // 2
         track = "Cube" if cube else "Vector"
         number = core if cube else 2 * core
+        logical = (core - int(rec[178])) % 28
         verb = "Issue" if cube else "Dequant"
         cursor = int(rec[0])
         for step in range(28):
@@ -203,7 +204,7 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
                 # The matching Cube carries column ownership. Vector
                 # records only include the bounds of active columns.
                 if not middle:
-                    if encoded or (step < 24 and (core - 10 * step) % 28 < 10):
+                    if encoded or (step < 24 and (logical - 10 * step) % 28 < 10):
                         raise ValueError(f"Missing vector work at step {step} on block {core}")
                     continue
                 start = ready = ready or middle
@@ -230,9 +231,9 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
                 else:
                     label = "Schedule"
                 events.append(("GMM1" if step < 4 else "GMM2", track, number, label, start, ready))
-            column = (core - 10 * step) % 28
+            column = (logical - 10 * step) % 28
             if step < 24 and column < 10:
-                if cube and step == core // 10 and rec[174]:
+                if cube and step == logical // 10 and rec[174]:
                     if not ready <= rec[174] <= issued:
                         raise ValueError(f"Invalid M start tick on core {core}")
                     events.append(("GMM1", track, number, f"Wait first operands E{step}", ready, int(rec[174])))
