@@ -19,13 +19,14 @@ CYCLES_PER_US = 1000
 
 
 def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False, rotation=0, starts=None):
-    # Words 3..172 hold issue ticks. Each of four waves adds start, ready,
-    # end and cumulative count. FC1 can pause inside wave 0 for the gather.
+    # Wave records end before word 189. Each stores start, ready, end
+    # and cumulative issue count. FC1 can pause in wave 0 for gather.
     block = number if track == "Cube" else number // 2
     issued = 0
     previous = 0
-    for wave in range(4):
-        offset = 173 + 4 * wave
+    waves = int(rec[191])
+    for wave in range(waves):
+        offset = 189 - 4 * (waves - wave)
         start, ready, end, count = map(int, rec[offset:offset + 4])
         if not previous <= start <= ready <= end or not issued <= count <= rec[2]:
             raise ValueError(f"Invalid {stage} wave {wave} on {track} {number}")
@@ -77,7 +78,7 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
     expected = len(range((block + rotation) % 28, tasks, 28)) if starts is None else rec[188]
     if count != expected or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
-    if rec[191] == 4:
+    if rec[191] in (4, 5):
         decode_wave_gmm(events, stage, track, number, rec, mix_gather, rotation, starts)
         return
     waits = []
@@ -144,8 +145,8 @@ def decode(path, case, bs, rank):
     parts = 0 if short_mix else int(activation[0, 2])
     if short_mix and not np.all(activation[:28, 2] == 1):
         raise ValueError(f"{path}: inconsistent short MIX markers")
-    waves = parts == 4
-    if parts and (parts not in (4, 8) or not np.all(activation[:28, 2] == parts)):
+    waves = parts in (4, 5)
+    if parts and (parts not in (4, 5, 8) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
@@ -200,10 +201,12 @@ def decode(path, case, bs, rank):
             if np.all(layout == 1):
                 # Contiguous FC2 stripes are assigned in physical block
                 # order. Reconstruct each stripe from the actual wave ends.
-                totals = records[:28, 176:189:4]
+                counters = slice(192 - 4 * parts, 189, 4)
+                totals = records[:28, counters]
                 per_wave = np.diff(totals, axis=1, prepend=0)
-                if (not np.array_equal(totals, records[28::2, 176:189:4]) or
-                        not np.array_equal(per_wave.sum(axis=0), [120, 90, 75, 75])):
+                expected = [75, 75, 75, 75, 60] if parts == 5 else [120, 90, 75, 75]
+                if (not np.array_equal(totals, records[28::2, counters]) or
+                        not np.array_equal(per_wave.sum(axis=0), expected)):
                     raise ValueError(f"{path}: inconsistent FC2 wave counts")
                 prior = totals.sum(axis=0)
                 starts = np.cumsum(per_wave, axis=0) - per_wave + np.r_[0, prior[:-1]]
@@ -240,10 +243,10 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Return":
                 peer = lane + int(lane >= rank)
                 ticks = [start, int(rec[2]), stop] if direct else [start, int(rec[2]), int(rec[3]), stop]
-                names = ("Setup", "Handshake") if direct else ("Submit cut 3", "Quiet", "Wait return")
+                names = ("Setup", "Handshake") if direct else (f"Submit cut {parts - 1}", "Quiet", "Wait return")
                 if fused_return:
                     ticks = [start, int(rec[2]), stop]
-                    names = ("Submit cut 3", "Exit")
+                    names = (f"Submit cut {parts - 1}", "Exit")
                 for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Peer", peer, label, left, right))
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
@@ -353,7 +356,7 @@ def decode(path, case, bs, rank):
                     if not 0 < wait <= ready <= done <= return_quant[:56, 0].min():
                         raise ValueError(f"{path}: invalid shared return on AIV {vector - 1}")
                     events.append((stage, "Vector", vector - 1, "Wait FIX + sync", wait, ready))
-                    events.append((stage, "Vector", vector - 1, "Part 2 (shared)", ready, done))
+                    events.append((stage, "Vector", vector - 1, f"Part {parts - 2} (shared)", ready, done))
                 for wave in range(parts - int(returning)):
                     mark = 3 + 3 * wave
                     wait, ready, end = map(int, rec[mark:mark + 3])
@@ -379,12 +382,13 @@ def decode(path, case, bs, rank):
                     if returning and not direct and lane - 56 < 15:
                         owner = lane - 56
                         peer = owner + int(owner >= rank)
-                        submitted, sent = map(int, rec[12 + 2 * wave:14 + 2 * wave])
+                        pos = (24 if parts == 5 else 12) + 2 * wave
+                        submitted, sent = map(int, rec[pos:pos + 2])
                         events.append((stage, "Vector", vector, "Wait quant", end, submitted))
                         events.append(("Return", "Vector", vector, f"Submit cut {wave} · peer {peer}", submitted, sent))
                         events.append(("Return", "Peer", peer, f"Submit cut {wave}", submitted, sent))
             elif waves and stage == "Return quant":
-                label = "Part + MTE return 3" if direct else "Part 3"
+                label = f"Part + MTE return {parts - 1}" if direct else f"Part {parts - 1}"
                 events.append((stage, "Vector", lane, label, start, int(rec[2])))
                 barrier = "Wait return writers" if raw[STAGES.index("Dispatch"), 0, 30] else "Wait SyncAll"
                 events.append((stage, "Vector", lane, barrier, int(rec[2]), stop))
@@ -505,12 +509,13 @@ def decode(path, case, bs, rank):
     elif waves:
         # Show the interleaved MIX as one window. Individual engine lanes
         # identify each projection and all concurrent epilogues.
-        start = int(raw[STAGES.index("GMM1"), :28, 173].min())
+        first_wave = 189 - 4 * parts
+        start = int(raw[STAGES.index("GMM1"), :28, first_wave].min())
         if mix_gather:
             gather_start = bounds.pop("Gather")[0]
             if not source_waits:
                 gather_start = int(raw[STAGES.index("Dispatch"), :15, 26].min())
-            start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()), gather_start)
+            start = min(start, int(raw[STAGES.index("GMM1"), 28::2, first_wave].min()), gather_start)
         end = int(return_quant[:56, 0].min())
         for stage in (*GMM, "SwiGLU quant"):
             del bounds[stage]

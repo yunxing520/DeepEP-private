@@ -26,6 +26,7 @@ constexpr uint32_t stages = 4;
 constexpr uint32_t emptyFlag = 4;
 // Four row waves. Shrink a heavy peer's head to the first expert.
 constexpr int parts = 4;
+constexpr int pairedParts = 5;
 constexpr int headDivisor = 8;
 // Switch to one expert above twice the balanced stripe size over 16 peers.
 constexpr int headLoadDivisor = 16 * headDivisor / 2;
@@ -39,6 +40,14 @@ struct Boundary {
     int expert;
     int row;
 };
+
+// Compact the first four waves to five experts so each starts with
+// 50 FC1 and 75 FC2 columns on the balanced 448 route.
+__aicore__ inline Boundary PairedWaveEnd(__gm__ int64_t* ends, int wave)
+{
+    const int count = wave + 1 == pairedParts ? 24 : (wave + 1) * 5;
+    return {count, static_cast<int>(ends[count - 1])};
+}
 
 // Round up to an existing M tile boundary. Never insert an extra weight
 // expansion or split a row across waves. Empty waves still signal completion.
@@ -309,8 +318,30 @@ constexpr int activationFlag = gatherFlag + 3;
 constexpr int sendFlag = activationFlag + parts;
 constexpr int upFlag = 8;
 constexpr int downFlag = upFlag + parts;
-constexpr int sharedWave = parts - 2;
+// The last activation can reuse the already consumed head event on
+// the intra-core channel. Keep inter-core barriers distinct for AIV0.
+__aicore__ inline int InputEvent(int interFlag)
+{
+    return interFlag == activationFlag + parts ? headFlag : interFlag;
+}
+
+// Each pair completes both FC2 projections before starting the next
+// pair of FC1s. Their activation publications retire the paired FIX events.
+template<int waves>
+__aicore__ inline int UpEvent(int wave)
+{
+    if constexpr (waves == pairedParts) return upFlag + wave % 2;
+    return upFlag + wave;
+}
+
+template<int waves>
+__aicore__ inline int DownEvent(int wave)
+{
+    if constexpr (waves == pairedParts) return upFlag + 2 + wave;
+    return downFlag + wave;
+}
 static_assert(activationFlag + parts <= upFlag && downFlag + parts <= 16);
+static_assert(upFlag + 2 + pairedParts - 1 <= 16);
 
 struct Projection {
     __gm__ int8_t* input;
@@ -393,7 +424,7 @@ __aicore__ inline void PublishProjection(int flag)
 
 enum class Pass { Standalone, Up, Down };
 
-template <uint32_t banks, Pass pass>
+template <uint32_t banks, Pass pass, int waves = parts>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
     uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false)
@@ -421,7 +452,9 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #else
     LIQUID_TRACE_SCOPE(phase, 28 + get_block_idx() * 2 + get_subblockid());
 #endif
-    const int mark = 173 + 4 * wave;
+    // Words 189..191 hold metadata. The 24-expert 448 path uses at
+    // most ceil((224 + 24) * 15 / 28) = 133 issue ticks per lane.
+    const int mark = 189 - 4 * waves + 4 * wave;
     if constexpr (single) {
         timer.mark(mark);
         if (!wave && pass == Pass::Up) {
@@ -431,7 +464,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     }
 #endif
 #ifdef __DAV_C310_CUBE__
-    if constexpr (pass == Pass::Down) WaitInput(activationFlag + wave);
+    if constexpr (pass == Pass::Down) WaitInput(InputEvent(activationFlag + wave));
     if constexpr (pass == Pass::Up) {
         if (wave == 0) WaitInput(headFlag);
         if (wave == 1 || wave == 2) WaitInput(gatherFlag + wave);
@@ -443,14 +476,32 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     uint32_t begin = first.row;
     uint32_t taskStride = get_block_num();
     uint32_t stopTask = (last.expert - first.expert) * columns;
-    if constexpr (pass == Pass::Up) {
+    if constexpr (pass == Pass::Up && waves == parts) {
         // The final gather has already released both waves. Give two
         // columns of expert 19 to cores 22 and 23 before starting FC2.
         // Leave the row boundaries for SwiGLU and the return path intact.
         if (linear && wave == 2) stopTask += 2;
         if (linear && wave == 3) task += 2;
     }
-    if constexpr (pass == Pass::Down) {
+    if constexpr (pass == Pass::Down && waves == pairedParts) {
+        if (linear) {
+            // The low sixteen lanes have nine FC1 columns, the rest
+            // have eight. Give those groups twelve or fourteen FC2
+            // columns each, for 195 or 190 K tiles across both layers.
+            constexpr uint8_t boundaries[pairedParts][29] = {
+                {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72, 75},
+                {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 29, 31, 33, 35, 37, 39, 41, 44, 47, 50, 53, 56, 59, 62, 65, 67, 69, 72, 75},
+                {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72, 75},
+                {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 29, 31, 33, 35, 37, 39, 41, 44, 47, 50, 53, 56, 59, 62, 65, 68, 71, 73, 75},
+                {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 51, 54, 57, 60}
+            };
+            const int lane = get_block_idx();
+            task = boundaries[wave][lane];
+            stopTask = boundaries[wave][lane + 1];
+            taskStride = 1;
+        }
+    }
+    if constexpr (pass == Pass::Down && waves == parts) {
         if (linear) {
             // One FC1 column consumes fifteen weight tiles, one FC2 column five.
             // Give more FC2 work to the lanes with just eight FC1 columns.
@@ -533,16 +584,16 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     if constexpr (pass == Pass::Up) {
         // A core assigned only head rows still consumes the second event.
         if (gathering) WaitInput(gatherFlag);
-        PublishProjection(upFlag + wave);
+        PublishProjection(UpEvent<waves>(wave));
     }
     if constexpr (pass == Pass::Down) {
-        if (wave + 1 < parts) PublishProjection(downFlag + wave);
-        if (wave == sharedWave) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, downFlag + wave));
+        if (wave + 1 < waves) PublishProjection(DownEvent<waves>(wave));
+        if (wave == waves - 2) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, DownEvent<waves>(wave)));
     }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(timer.record + 2, static_cast<int64_t>(projection.issued));
-    asc_store_dev(timer.record + 191, static_cast<int64_t>(single ? parts : 1));
+    asc_store_dev(timer.record + 191, static_cast<int64_t>(single ? waves : 1));
     if constexpr (single) {
         timer.mark(mark + 2);
         asc_store_dev(timer.record + mark + 3, static_cast<int64_t>(projection.issued));
