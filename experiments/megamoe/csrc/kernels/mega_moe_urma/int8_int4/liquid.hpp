@@ -350,6 +350,7 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
+template <bool ahead = false>
 __aicore__ inline void ReturnRowsPipelined(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
@@ -357,7 +358,10 @@ __aicore__ inline void ReturnRowsPipelined(
 {
     const int first = begin + (end - begin) * worker / workers;
     const int limit = begin + (end - begin) * (worker + 1) / workers;
-    if (first == limit) return;
+    if (first == limit) {
+        if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
+        return;
+    }
     constexpr int banks = 4;
     constexpr int vectorBytes = 4096 * sizeof(int32_t);
     constexpr int bankBytes = 2 * vectorBytes + 4096 + 32;
@@ -376,6 +380,7 @@ __aicore__ inline void ReturnRowsPipelined(
         SetFlag<HardEvent::MTE3_V>(bank);
         SetFlag<HardEvent::V_MTE2>(bank);
     }
+    // Allow the ring's DMA requests to queue behind FIX before blocking scalar work.
     // Prime the ring, then consume each row before refilling the same bank.
     for (int row = first; row < limit + banks; ++row) {
         const int bank = (row - first) % banks;
@@ -383,6 +388,9 @@ __aicore__ inline void ReturnRowsPipelined(
         LocalTensor<float> factors(TPosition::VECCALC, bank * bankBytes + vectorBytes, width);
         if (row >= first + banks) {
             const int source = row - banks;
+            if constexpr (ahead) {
+                if (source == first) WaitFlag<HardEvent::MTE2_S>(7);
+            }
             const int target = destinations[source] & routeMask;
             LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
@@ -416,7 +424,7 @@ __aicore__ inline void ReturnRowsPipelined(
 }
 
 // Split expert-major rows into contiguous stripes to reuse channel multipliers.
-template <int stage>
+template <int stage, bool ahead = false>
 __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
@@ -426,7 +434,10 @@ __aicore__ inline void ProjectRows(
     const int rows = end - begin;
     const int first = begin + rows * worker / workers;
     const int limit = begin + rows * (worker + 1) / workers;
-    if (first == limit) return;
+    if (first == limit) {
+        if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
+        return;
+    }
     const int inputWidth = stage == Activation ? width * 2 : width;
     const int rowStride = dotStride ? dotStride : inputWidth;
     TPipe pipe;
@@ -453,6 +464,7 @@ __aicore__ inline void ProjectRows(
     LoadDots(inputs, gDot, first, inputWidth, rowStride);
     if (first + 1 < limit) LoadDots(inputs, gDot, first + 1, inputWidth, rowStride);
     if (first + 2 < limit) LoadDots(inputs, gDot, first + 2, inputWidth, rowStride);
+    if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
     LocalTensor<float> channel;
     int previous = -1;
     for (int row = first; row < limit; ++row) {

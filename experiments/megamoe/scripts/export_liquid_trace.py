@@ -151,6 +151,7 @@ def decode(path, case, bs, rank):
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
     mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
     direct = waves and not split_dispatch
+    fused_return = waves and bool(raw[STAGES.index("Combine"), 0, 8])
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
     return_parts = raw[STAGES.index("Return"), :15, 5]
@@ -216,10 +217,33 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if waves and stage == "Return":
+            if fused_return and stage == "Combine":
+                ticks = [start, *map(int, rec[2:9]), stop]
+                if ticks != sorted(ticks):
+                    raise ValueError(f"{path}: inconsistent fused reduction on AIV {lane}")
+                slots, rows = map(int, rec[9:11])
+                prefix = f"TopK prefix · {rows} rows × {slots} slots" if rows else "Empty prefix"
+                labels = ("Read routing", "Wait prefix", prefix, "Wait return", "TopK remainder",
+                          "Drain stores", "Quiet" if lane < 15 else "Exit", "Exit")
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    events.append((stage, "Vector", lane, label, left, right))
+                    if lane < 15 and label in ("Wait prefix", "Wait return", "Quiet"):
+                        peer = lane + int(lane >= rank)
+                        events.append(("Return", "Peer", peer, label, left, right))
+            elif waves and stage == "Map" and rec[5]:
+                peer = int(rec[5]) - 1
+                ticks = [start, int(rec[3]), int(rec[4]), stop]
+                for label, left, right in zip(("Read plan", "Wait head", "Submit GET"),
+                                               ticks[:-1], ticks[1:], strict=True):
+                    events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
+                    events.append((stage, "Peer", peer, label, left, right))
+            elif waves and stage == "Return":
                 peer = lane + int(lane >= rank)
                 ticks = [start, int(rec[2]), stop] if direct else [start, int(rec[2]), int(rec[3]), stop]
                 names = ("Setup", "Handshake") if direct else ("Submit cut 3", "Quiet", "Wait return")
+                if fused_return:
+                    ticks = [start, int(rec[2]), stop]
+                    names = ("Submit cut 3", "Exit")
                 for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Peer", peer, label, left, right))
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
@@ -251,6 +275,16 @@ def decode(path, case, bs, rank):
                                 ticks.insert(7, int(rec[24]))
                                 ticks.pop(-2)
                                 names = (*names[:6], "Wait head", *names[6:-2], "Exit")
+                    if rec[32]:
+                        # Payload and epoch share a single write. When the receiver
+                        # pulls a range there is no matching sender-side write.
+                        names = list(names)
+                        names[2:4] = ["Submit prefix + scales", "Wait pack"]
+                        names[8:10] = ["Submit tail + signal", "Exit"]
+                        if rec[33]:
+                            names[8] = "Peer GET"
+                            if rec[33] == 8:
+                                names[7] = "Peer GET"
                     resume, quiet, done = map(int, rec[6:9])
                     if rec[17]:
                         draining, drained = map(int, rec[17:19])
@@ -271,6 +305,10 @@ def decode(path, case, bs, rank):
                             if not stop <= entered <= ready <= tail[0][1]:
                                 raise ValueError(f"{path}: invalid head arrival on peer {peer}")
                             tail = (("Wait head", entered, ready), *tail)
+                    elif rec[32]:
+                        tail = (("Wait pushed rows", resume, done),)
+                        if rec[34]:
+                            events.append((stage, "Peer", peer, "Quiet GET", int(rec[34]), int(rec[35])))
                     else:
                         if not stop <= resume <= quiet <= done:
                             raise ValueError(f"{path}: invalid tail completion on peer {peer}")
@@ -301,7 +339,8 @@ def decode(path, case, bs, rank):
                     # Cut submission interleaves with quantization on the same AIV.
                     # Its coarse peer envelope would double-count those intervals.
                     if label not in ("First cut", "Remaining cuts"):
-                        events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
+                        vector = int(rec[31]) - 1 if stage == "Dispatch" and rec[32] else lane
+                        events.append((stage, "Vector", vector, f"{label} · peer {peer}", left, right))
             elif short_mix and stage == "SwiGLU quant":
                 events.append((stage, "Vector", 2 * lane + 1, "Part 0", start, stop))
             elif stage in GMM:
@@ -422,6 +461,12 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, f"Gather {label}", cursor, entered))
                         events.append((stage, "Vector", vector, f"Wait source {peer} · {label}", entered, ready))
                         cursor = ready
+                    if lane < 15:
+                        wait, ready = map(int, raw[STAGES.index("Dispatch"), lane, 34:36])
+                        if cursor <= wait <= ready <= end:
+                            events.append((stage, "Vector", vector, f"Gather {label}", cursor, wait))
+                            events.append((stage, "Vector", vector, "Quiet GET", wait, ready))
+                            cursor = ready
                     events.append((stage, "Vector", vector, f"Gather {label}", cursor, end))
             else:
                 if stage == "Gather" and mix_gather:
@@ -472,6 +517,11 @@ def decode(path, case, bs, rank):
         tail = int(raw[STAGES.index("Return"), :15, 0].min())
         finish = bounds.pop("Return")[1]
         combine = bounds.pop("Combine")
+        if fused_return:
+            # Charge the shared fence once. The vector lanes retain the actual
+            # routing work performed in parallel with the incoming return.
+            finish = int(raw[STAGES.index("Combine"), :56, 3].min())
+            combine = (finish, combine[1])
         del bounds["Return quant"]
         bounds.update({"GMM waves": (start, end), "Return quant": (end, tail),
                        "Return": (tail, finish), "Combine": combine})
@@ -517,7 +567,8 @@ def decode(path, case, bs, rank):
         dispatch_start, dispatch_end = bounds["Dispatch"]
         if dispatch_start < pack_end:
             owners = raw[STAGES.index("Dispatch"), :15]
-            if (owners[:, 0] < pack[:15, 1]).any() or dispatch_end < pack_end:
+            indices = np.where(owners[:, 32] != 0, owners[:, 31] - 1, np.arange(15))
+            if (owners[:, 0] < pack[indices, 1]).any() or dispatch_end < pack_end:
                 raise ValueError(f"{path}: inconsistent fused dispatch markers")
             bounds["Dispatch"] = (pack_end, dispatch_end)
     windows = {}
@@ -548,7 +599,7 @@ def activity(stage, label):
         return "drain"
     if label.startswith("Dequant") or label == "Weight producer":
         return "dequant"
-    if label.startswith(("Issue", "Part")):
+    if label.startswith(("Issue", "Part", "TopK")):
         return "compute"
     if label.startswith("Submit") or stage == "Gather":
         return "transfer"

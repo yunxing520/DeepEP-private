@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 
 from .int4_native import LiquidKernels
 from .int4_runtime import SMALL_BATCHES
@@ -21,7 +22,7 @@ class UrmaKernels(LiquidKernels):
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
-            (self.lib.liquid_map, 11, 5),
+            (self.lib.liquid_map, 11, 6),
             (self.lib.liquid_move, 9, 6),
         ):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
@@ -29,7 +30,7 @@ class UrmaKernels(LiquidKernels):
         if fused:
             self.lib.liquid_standalone_slots.argtypes = [ctypes.c_int]
             self.lib.liquid_standalone_slots.restype = ctypes.c_int
-            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 5
+            self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 6
             self.lib.liquid_gmm_activation.restype = None
             self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
             self.lib.liquid_route.restype = None
@@ -41,8 +42,10 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_pack_dispatch.restype = None
             self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
             self.lib.liquid_smooth_dispatch.restype = None
-            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
+            self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 6
             self.lib.liquid_return.restype = None
+            self.lib.liquid_combine_return.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 6
+            self.lib.liquid_combine_return.restype = None
             self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
             self.lib.liquid_combine.restype = None
         if trace:
@@ -50,7 +53,7 @@ class UrmaKernels(LiquidKernels):
                 self.lib.liquid_route, self.lib.liquid_route_pack, self.lib.liquid_route_pack_int8,
                 self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
                 self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
-                self.lib.liquid_gmm_activation, self.lib.liquid_combine,
+                self.lib.liquid_gmm_activation, self.lib.liquid_combine, self.lib.liquid_combine_return,
             ):
                 function.argtypes = [*function.argtypes, ctypes.c_void_p]
 
@@ -67,6 +70,9 @@ class UrmaPlan:
         # Active strides within the two regions, fixed boundary across graph replays.
         self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
         self.kernels = buf._runtime.kernels
+        # The grouped GETs need a dedicated send queue per peer.
+        self.hybrid = (self.kernels.fused and bs == 448 and self.local == 24 and
+                       os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic")
         self.small = bs in SMALL_BATCHES
         if self.kernels.fused:
             self.small = bs * 8 <= self.kernels.lib.liquid_standalone_slots(self.local)
@@ -95,8 +101,12 @@ class UrmaPlan:
         ids = buf.topk_idx[:self.bs].flatten()
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
+        # All ranks must use the same wire layout even when callers use
+        # different index widths. Preflight bounds the IDs to [-1, 383].
+        send_in_pack = self.hybrid and not fuse_smooth
+        if send_in_pack:
+            ids = ids.int()
         route_pack = kernels.fused and ids.element_size() == 4
-        send_in_pack = route_pack and not fuse_smooth and local == 24 and self.bs == 448
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
@@ -122,26 +132,34 @@ class UrmaPlan:
         else:
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
-            packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
+            # Own stripe in the symmetric inbox doubles as the GET source.
+            # Each peer's scale slice starts with a 32-word route header.
+            if send_in_pack:
+                dispatch_q = self.base + 4096 + 16 * experts * 4 + rank * slots * width
+                packed = None, scales.new_empty(slots + 16 * 32)
+            else:
+                packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
+                dispatch_q = packed[0].data_ptr()
             if route_pack:
                 pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
                 peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
-                    data.data_ptr(), scales.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                    data.data_ptr(), scales.data_ptr(), dispatch_q, packed[1].data_ptr(),
                     experts, slots, width, *peer_args, *trace_args,
                 )
             else:
                 pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
-                    inverse.data_ptr(), ends.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
+                    inverse.data_ptr(), ends.data_ptr(), dispatch_q, packed[1].data_ptr(),
                     experts, slots, width,
                     *trace_args,
                 )
         else:
             tokens = (permutation // 8).long()
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
+            dispatch_q = packed[0].data_ptr()
 
         def send(pair, returning):
             lib.liquid_send(*context(), ends.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
@@ -180,13 +198,13 @@ class UrmaPlan:
         if gather_in_map or gather_in_mix:
             # Only the short MIX needs a GM counter for activation readiness.
             completion = index.new_empty((1, 32)) if gather_in_map else None
-            rx_q = packed[0].new_empty((rows, width))
+            rx_q = torch.empty((rows, width), dtype=torch.int8, device=self.device)
             rx_s = packed[1].new_empty(rows)
-        if gather_in_map:
+        if gather_in_map or send_in_pack:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
-                       None if stats is None else stats.data_ptr(), packed[0].data_ptr(), packed[1].data_ptr(),
-                       *outputs, *self.wire, *trace_args)
+                       None if stats is None else stats.data_ptr(), dispatch_q, packed[1].data_ptr(),
+                       *outputs, *self.wire, send_in_pack, *trace_args)
         if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
         if gather_in_mix or gather_in_map:
@@ -203,17 +221,25 @@ class UrmaPlan:
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr() if gather_in_map else None, self.base, ends.data_ptr(),
-                packed[0].data_ptr(), packed[1].data_ptr(),
+                dispatch_q, packed[1].data_ptr(),
                 tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(),
-                weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, *trace_args,
+                weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, send_in_pack, *trace_args,
             )
             del completion
             if gather_in_map:
                 send(tx, True)
+            elif send_in_pack:
+                lib.liquid_combine_return(
+                    *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
+                    groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), inverse.data_ptr(),
+                    ends.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), ids.data_ptr(),
+                    *self.wire, send_in_pack, *trace_args,
+                )
+                return
             else:
                 lib.liquid_return(
                     *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                    groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, *trace_args,
+                    groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, send_in_pack, *trace_args,
                 )
         else:
             # The short static path uses vector epilogues and one send.

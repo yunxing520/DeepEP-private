@@ -613,7 +613,8 @@ class SymmBuffer:
                             plan = UrmaPlan(self, bs)
                     except Exception as failure:
                         error = str(failure)
-                    collective_check(self.group, "integer URMA plan", error)
+                    # All peers must agree before using compact headers and GETs.
+                    collective_check(self.group, "integer URMA plan", error, None if error else plan.hybrid)
                     self._plans_by_key[key] = self._plan = plan
                     self._plan_key = key
                 self._plan_bs = bs
