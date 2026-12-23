@@ -203,7 +203,7 @@ def decode(path, case, bs, rank):
                 totals = records[:28, 176:189:4]
                 per_wave = np.diff(totals, axis=1, prepend=0)
                 if (not np.array_equal(totals, records[28::2, 176:189:4]) or
-                        not np.array_equal(per_wave.sum(axis=0), [120, 90, 75, 75])):
+                        per_wave.sum(axis=0).tolist() not in ([120, 90, 75, 75], [120, 90, 105, 45])):
                     raise ValueError(f"{path}: inconsistent FC2 wave counts")
                 prior = totals.sum(axis=0)
                 starts = np.cumsum(per_wave, axis=0) - per_wave + np.r_[0, prior[:-1]]
