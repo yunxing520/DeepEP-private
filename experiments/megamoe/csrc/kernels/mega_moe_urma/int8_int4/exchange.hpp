@@ -1619,6 +1619,32 @@ struct SendWindow {
         next = state->sq_head;
     }
 
+    // Warm at most four pending CQEs per receive barrier. This is only a
+    // D-cache hint. Quiet still checks the owner and status of each CQE
+    // and is the sole consumer of completion credits on the return path.
+    __aicore__ inline void PrefetchCompletions(int peer, int phase) const
+    {
+        constexpr uint32_t batch = 4;
+        constexpr uint32_t mask = shm::UDMA_CQ_DEPTH_DEFAULT - 1U;
+        const uint32_t first = state->cq_tail;
+        const uint32_t pending = state->cqe_cnt - first;
+        const uint32_t begin = phase * batch;
+        if (pending <= begin) return;
+        auto* info = aclshmemi_udma_qp_info_fetch();
+        auto* table = aclshmemi_udma_active_table(info);
+        const uint32_t index = peer * info->qp_num + MegaMoeUrma::kCommunicationQp;
+        auto* cq = reinterpret_cast<__gm__ aclshmemi_udma_cq_ctx_t*>(table->scq_ptr) + index;
+        const uint64_t base = cq->buf_addr;
+        const uint32_t stride = cq->cqe_size;
+#pragma unroll
+        for (uint32_t i = 0; i < batch; ++i) {
+            if (begin + i < pending) {
+                const uint32_t slot = (first + begin + i) & mask;
+                asc_datacache_preload(reinterpret_cast<__gm__ uint64_t*>(base + slot * stride), 0);
+            }
+        }
+    }
+
     __aicore__ inline void Push(__gm__ uint8_t* base, int offset, __gm__ uint8_t* data,
                                 int bytes, int peer, bool defer = false)
     {
@@ -1931,6 +1957,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     int prefixRows = 0;
     for (int i = 0; i < 8; ++i) prefixRows += cuts[i] != 0;
     asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
+    asc_store_dev(timer.record + 11, static_cast<int64_t>(1));  // Quiet precedes store-credit drains.
 #endif
     LIQUID_TRACE_MARK(2);
     // Phase 0 consumes the notified prefix. Phase 1 completes each
@@ -1944,6 +1971,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
         asc_sync_inter_arrive(PIPE_MTE3, 1 + phase);
+        if (owner < 15) sender.window.PrefetchCompletions(sender.peer, phase);
         asc_sync_inter_wait(PIPE_S, 1 + phase);
         SetFlag<HardEvent::S_MTE2>(7);
         WaitFlag<HardEvent::S_MTE2>(7);
@@ -1985,13 +2013,15 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         }
         LIQUID_TRACE_MARK(4 + phase * 2);
     }
+    // All output stores are queued. Retire the outgoing UDMA queue on
+    // the scalar pipe while the vector and MTE3 pipelines finish them.
+    LIQUID_TRACE_MARK(7);
+    if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
+    LIQUID_TRACE_MARK(8);
     for (int b = 0; b < banks; ++b) {
         WaitFlag<HardEvent::V_MTE2>(b);
         WaitFlag<HardEvent::MTE3_V>(b);
     }
-    LIQUID_TRACE_MARK(7);
-    if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
-    LIQUID_TRACE_MARK(8);
 #endif
 }
 

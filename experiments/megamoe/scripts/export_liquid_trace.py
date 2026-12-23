@@ -223,8 +223,9 @@ def decode(path, case, bs, rank):
                     raise ValueError(f"{path}: inconsistent fused reduction on AIV {lane}")
                 slots, rows = map(int, rec[9:11])
                 prefix = f"TopK prefix · {rows} rows × {slots} slots" if rows else "Empty prefix"
+                before, after = ("Exit", "Drain stores") if rec[11] else ("Drain stores", "Exit")
                 labels = ("Read routing", "Wait prefix", prefix, "Wait return", "TopK remainder",
-                          "Drain stores", "Quiet" if lane < 15 else "Exit", "Exit")
+                          before, "Quiet" if lane < 15 else "Exit", after)
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Vector", lane, label, left, right))
                     if lane < 15 and label in ("Wait prefix", "Wait return", "Quiet"):
