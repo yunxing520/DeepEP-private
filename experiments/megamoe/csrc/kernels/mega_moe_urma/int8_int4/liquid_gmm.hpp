@@ -504,16 +504,10 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0) WaitInput(headFlag);
-        if (step == 3) WaitInput(gatherFlag);
-        if (step == 8) WaitInput(gatherFlag + 1);
-        if (step == 14) WaitInput(gatherFlag + 2);
-        if (ready >= 0) {
-            // All AIV1s write disjoint rows. Join the 28 paired releases
-            // on Cube so AIV0 can continue supplying weights uninterrupted.
-            asc_sync_intra_wait(PIPE_S, PeerFlag(1, activationFlag + ready % streamLead));
-            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
-        }
+        if (step == 0 || step == 14) WaitInput(headFlag);
+        if (step == 3 || step == 19) WaitInput(gatherFlag);
+        if (step == 6) WaitInput(gatherFlag + 1);
+        if (step == 9) WaitInput(gatherFlag + 2);
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark + 1);
@@ -527,7 +521,16 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         }
 #ifdef __DAV_C310_CUBE__
         if (step < streamExperts) asc_sync_inter_arrive(PIPE_FIX, upFlag + step % streamLead);
-        if (ready >= 0) asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(144 + step);
+#endif
+        // All independent FC1 columns can issue before FC2 waits on
+        // activation. A core has at most one FC1 or FC2 job per step.
+        if (ready >= 0) {
+            asc_sync_intra_wait(PIPE_S, PeerFlag(1, activationFlag + ready % streamLead));
+            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
+            asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+        }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark + 2);
