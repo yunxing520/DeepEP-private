@@ -350,11 +350,12 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
-template <bool ahead = false>
+template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
-    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum())
+    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum(),
+    int expertIndex = -1)
 {
     const int first = begin + (end - begin) * worker / workers;
     const int limit = begin + (end - begin) * (worker + 1) / workers;
@@ -385,7 +386,10 @@ __aicore__ inline void ReturnRowsPipelined(
     for (int row = first; row < limit + banks; ++row) {
         const int bank = (row - first) % banks;
         LocalTensor<int32_t> dots(TPosition::VECCALC, bank * bankBytes, width);
-        LocalTensor<float> factors(TPosition::VECCALC, bank * bankBytes + vectorBytes, width);
+        // All rows in a single peer/expert slice use the same scale vector.
+        // Load it with the first bank and keep it immutable until all stores drain.
+        const int scaleBank = oneExpert ? 0 : bank;
+        LocalTensor<float> factors(TPosition::VECCALC, scaleBank * bankBytes + vectorBytes, width);
         if (row >= first + banks) {
             const int source = row - banks;
             if constexpr (ahead) {
@@ -407,12 +411,12 @@ __aicore__ inline void ReturnRowsPipelined(
             SetFlag<HardEvent::MTE3_V>(bank);
         }
         if (row < limit) {
-            const int expert = expertIds[row];
+            const int expert = oneExpert ? expertIndex : expertIds[row];
             WaitFlag<HardEvent::V_MTE2>(bank);
             DataCopy(dots, gDot[row * width], width);
-            if (cached[bank] != expert) {
+            if (cached[scaleBank] != expert) {
                 DataCopy(factors, gChannels[expert * width], width);
-                cached[bank] = expert;
+                cached[scaleBank] = expert;
             }
             SetFlag<HardEvent::MTE2_V>(bank);
         }
