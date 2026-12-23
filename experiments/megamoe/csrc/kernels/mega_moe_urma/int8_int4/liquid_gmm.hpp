@@ -407,6 +407,11 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
+// AIV inter-core flags 0..5 belong to dispatch. Keep the activation
+// generation live longer than the four-step FC1 lead.
+constexpr int rowFlag = 6;
+constexpr int rowDepth = 8;
+static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
 // The next ten FC1 columns rotate through all 28 cores. Assign each FC2
 // column to a different core, preferring the least work issued so far
@@ -504,15 +509,23 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0) WaitInput(headFlag);
-        if (step == 3) WaitInput(gatherFlag);
-        if (step == 8) WaitInput(gatherFlag + 1);
-        if (step == 14) WaitInput(gatherFlag + 2);
-        if (ready >= 0) {
-            // All AIV1s write disjoint rows. Join the 28 paired releases
-            // on Cube so AIV0 can continue supplying weights uninterrupted.
-            asc_sync_intra_wait(PIPE_S, PeerFlag(1, activationFlag + ready % streamLead));
-            asc_sync_inter_arrive(PIPE_MTE2, ready % streamLead);
+        // Ten columns per expert rotate over 28 lanes. Every three
+        // consecutive experts cover all lanes. Consume the group event
+        // exactly once, on the first column actually assigned to this lane.
+        if (step < streamExperts && upColumn < 10) {
+            constexpr int starts[] = {0, 3, 6, 9, 14, 19};
+            const int group = step < 9 ? step / 3 : 3 + (step - 9) / 5;
+            const int offset = step - starts[group];
+            if (offset < 2 || (offset == 2 && upColumn < 8))
+                WaitInput(group % 4);
+        }
+#else
+        // Join the paired AIV1 writers from the weight lane. Recycle each
+        // event after eight experts, without stalling the corresponding FC1.
+        if (step < streamExperts) {
+            const int flag = rowFlag + step % rowDepth;
+            if (step >= rowDepth) asc_sync_inter_wait(PIPE_MTE3, flag);
+            asc_sync_inter_arrive(PIPE_MTE3, flag);
         }
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
@@ -527,7 +540,11 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         }
 #ifdef __DAV_C310_CUBE__
         if (step < streamExperts) asc_sync_inter_arrive(PIPE_FIX, upFlag + step % streamLead);
-        if (ready >= 0) asc_sync_inter_wait(PIPE_MTE2, ready % streamLead);
+#ifdef DEEPEP_LIQUID_TRACE
+        first.mark(144 + step);
+#endif
+        // Only the 15 consumers of this expert need its activated rows.
+        if (downColumn >= 0) WaitInput(activationFlag + ready % streamLead);
 #endif
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(mark + 2);
@@ -555,6 +572,8 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     }
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(first.record + 2, static_cast<int64_t>(up.issued));
+    asc_store_dev(first.record + 191, static_cast<int64_t>(rowDepth));
+    asc_store_dev(first.record + 190, static_cast<int64_t>(1));
     asc_store_dev(second.record + 2, static_cast<int64_t>(down.issued));
 #endif
 }
