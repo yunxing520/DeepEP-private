@@ -69,13 +69,15 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     return {e, aligned};
 }
 
+constexpr int singleExpertStreamDisabled = 1 << 30;
+
 __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
     // BuildMap supplies the common prefix, including locally packed rows.
-    const int rows = ends[experts];
+    const int rows = ends[experts] & ~singleExpertStreamDisabled;
     // BuildMap bounds E0 by each sender's published head. Gather up
     // to six M tiles from those packets before waiting for the suffix.
-    const int limit = experts == 24 && rows <= ends[0] ? 6 * static_cast<int>(tile) : 3 * streamMaxRows;
+    const int limit = experts == 24 && rows <= ends[0] ? 6 * static_cast<int>(tile) : 768;
     return rows < limit ? rows : limit;
 }
 
