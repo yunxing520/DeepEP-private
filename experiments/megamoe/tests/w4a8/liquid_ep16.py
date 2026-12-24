@@ -120,7 +120,8 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0):
             stats = torch.ones(local, dtype=torch.int32, device=buf.x.device)
             device_x = x.npu()
             int8_int4_mega_moe(y, weights, buf, x=device_x, cumulative_local_expert_recv_stats=stats)
-            exact_short = (name == 'case3' and bs in (1, 10) and buf.last_launched_backend == 'urma_static'
+            packet_bs = getattr(buf._runtime.kernels, 'packet_batch_sizes', (1, 10))
+            exact_short = (name == 'case3' and bs in packet_bs and buf.last_launched_backend == 'urma_static'
                            and hasattr(buf._runtime.kernels.lib, 'liquid_short_input_quant'))
 
             def expected_for(route, prob, q=None, sf=None):

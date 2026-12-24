@@ -47,14 +47,14 @@ __simt_callee__ inline void SlotMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inbox
         auto* packet = inbox + (item / slots) * stride;
         // Eight bits record all slots of this source token that reach this rank.
         uint32_t peers = 0;
-        if constexpr (bs == 10) {
+        if constexpr (bs > 1) {
             const int id = ids[(item & ~7) + (lane & 7)];
             peers = Simt::WarpBallotSync(lane < 8 && id >= e0 && id < e0 + 24);
         }
         if (!lane) {
             map[row] = item | (peers << 12) | ((key - e0) << 20);
             map[total + item] = row;
-            if constexpr (bs == 10)
+            if constexpr (bs > 1)
                 map[2 * total + row] = reinterpret_cast<__gm__ int32_t*>(packet + bs * w + slots * 4)[item % slots];
             experts[row] = key - e0;
             scales[row] = *reinterpret_cast<__gm__ float*>(packet + bs * w + slots * 8 + 4 * token);
@@ -112,14 +112,14 @@ __simt_callee__ inline void ExpertMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inb
         auto* packet = inbox + (item / slots) * stride;
         // Eight bits record all slots of this source token that reach this rank.
         uint32_t peers = 0;
-        if constexpr (bs == 10) {
+        if constexpr (bs > 1) {
             const int id = ids[(item & ~7) + (lane & 7)];
             peers = Simt::WarpBallotSync(lane < 8 && id >= rank * 24 && id < (rank + 1) * 24);
         }
         if (!lane) {
             map[base + h] = item | (peers << 12) | (e << 20);
             map[total + item] = base + h;
-            if constexpr (bs == 10)
+            if constexpr (bs > 1)
                 map[2 * total + base + h] =
                     reinterpret_cast<__gm__ int32_t*>(packet + bs * w + slots * 4)[item % slots];
             experts[base + h] = e;
@@ -142,7 +142,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ int32
     // A pair of blocks per expert balances ordinary loads. On a hot rank,
     // distribute individual slots over all lanes instead of serializing the hotspot.
     bool dense = false;
-    if constexpr (bs == 10) {
+    if constexpr (bs > 1) {
         int local = 0;
 #pragma unroll
         for (int i = tid; i < 16 * bs * 8; i += threads) local += (ids[i] >= rank * 24 && ids[i] < (rank + 1) * 24);
@@ -228,7 +228,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
             WaitFlag<HardEvent::MTE3_S>(0);
             if (block != w.rank) {
                 LocalTensor<uint64_t> sig(TPosition::VECCALC, stride + slots * 8, 4);
-                if constexpr (bs == 10)
+                if constexpr (bs > 1)
                     DirectEpoch(base, w.rank, block);
                 else
                     PeerHandshake(base, w.rank, block, sig);
@@ -400,11 +400,11 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
         if constexpr (kind == 2) {
             if (!(mask & (mask - 1))) continue;
         }
-        if constexpr (bs == 10)
+        if constexpr (bs > 1)
             if (mask & ((1U << slot) - 1U)) continue;
         auto* ids = reinterpret_cast<__gm__ int32_t*>(base + w.Inbox() + src * stride + bs * width) + (tok % bs) * 8;
         auto* weights = reinterpret_cast<__gm__ float*>(ids + slots);
-        if (bs == 10 && !(mask & (mask - 1))) {
+        if (bs > 1 && !(mask & (mask - 1))) {
             const int e = desc >> 20;
             GlobalTensor<int32_t> gd;
             gd.SetGlobalBuffer(dots + row * width);
@@ -423,7 +423,7 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
         } else {
             int hit[8], order[8], count = 0, leader = -1;
             for (int j = 0; j < 8; ++j) {
-                if constexpr (bs == 10)
+                if constexpr (bs > 1)
                     if (!(mask & (1U << j))) continue;
                 int id = ReadGmBypassDCache(ids + j) - w.rank * 24;
                 if (id < 0 || id >= 24) continue;
@@ -520,7 +520,7 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm
         LIQUID_TRACE_MARK(2);
         LIQUID_TRACE_MARK(3);
         LIQUID_TRACE_MARK(4);
-        if (bs == 10)
+        if (bs > 1)
             DirectEpoch(base, w.rank, notify);
         else
             PeerHandshake(base, w.rank, notify, sig);
@@ -715,7 +715,7 @@ __schedmode__(1) __global__ __aicore__
                    get_block_idx() * 2 + get_subblockid(), w1, p1, weights LIQUID_TRACE_ARG);
 #endif
 #ifdef __DAV_C310_CUBE__
-    if constexpr (bs == 10) {
+    if constexpr (bs > 1) {
         // The activation slice of L1 is unused until the vector ranks have
         // exchanged IDs. Fetch a bounded FC1 prefix within this timed kernel.
         auto* scratch = reinterpret_cast<__cbuf__ uint8_t*>(5 * tileBytes);
@@ -752,7 +752,7 @@ __schedmode__(1) __global__ __aicore__
         OwnerBody<5>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, w2, p2, base, w, map, c2 LIQUID_TRACE_ARG);
         AscendC::SyncAll<false>();
     } else {
-        ShortBody<3840, 1280, (bs == 10 ? 5 : 3), true>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa,
+        ShortBody<3840, 1280, (bs > 1 ? 5 : 3), true>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa,
                                                         completion, w2, p2, c2, rx, sx, map, 24, base,
                                                         w LIQUID_TRACE_ARG);
     }
@@ -782,17 +782,29 @@ extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint
     LiquidRouteShortPeerFold<B, T><<<28, nullptr, stream>>>(                                                         \
         rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, completion, base, input, inputScale, stats, map, w2, \
         p2, c2, reinterpret_cast<T*>(ids), weights, out, w LIQUID_TRACE_ARG)
-    if (slots == 8) {
-        if (bytes == 8)
-            SHORT_LAUNCH(1, int64_t);
-        else
-            SHORT_LAUNCH(1, int32_t);
-    } else {
-        if (bytes == 8)
-            SHORT_LAUNCH(10, int64_t);
-        else
-            SHORT_LAUNCH(10, int32_t);
+    // Each specialization retains its real batch size: padded tokens are
+    // neither communicated nor counted. The public plan validates the bounds.
+#define SHORT_BS(B)                     \
+    case (B) * 8:                       \
+        if (bytes == 8) {               \
+            SHORT_LAUNCH(B, int64_t);   \
+        } else {                        \
+            SHORT_LAUNCH(B, int32_t);   \
+        }                               \
+        break
+    switch (slots) {
+        SHORT_BS(1);
+        SHORT_BS(2);
+        SHORT_BS(3);
+        SHORT_BS(4);
+        SHORT_BS(5);
+        SHORT_BS(6);
+        SHORT_BS(7);
+        SHORT_BS(8);
+        SHORT_BS(9);
+        SHORT_BS(10);
     }
+#undef SHORT_BS
 #undef SHORT_LAUNCH
 }
 

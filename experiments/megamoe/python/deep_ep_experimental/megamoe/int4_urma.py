@@ -20,6 +20,9 @@ def symmetric_bytes(capacity, hidden, experts):
 
 
 class UrmaKernels(LiquidKernels):
+    # Used by cross-checkout benchmark drivers to select the matching reference.
+    packet_batch_sizes = range(1, 11)
+
     def __init__(self, *, fused=False, trace=False, group_k=256):
         super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k)
         for func, pointers, integers in (
@@ -106,8 +109,8 @@ class UrmaPlan:
         ids = buf.topk_idx[:self.bs]
         rows = 16 * slots
         ends = torch.empty(local, dtype=torch.int64, device=self.device)
-        # Forward slot descriptor, inverse row, and (BS10 only) per-hit weight bits.
-        map_words = (3 if self.bs == 10 else 2) * rows
+        # Forward slot descriptor, inverse row and (BS > 1) cached per-hit weight bits.
+        map_words = (3 if self.bs > 1 else 2) * rows
         index = torch.empty(map_words, dtype=torch.int32, device=self.device)
         experts = torch.empty(rows, dtype=torch.int32, device=self.device)
         completion = index.new_empty(32)
@@ -133,7 +136,7 @@ class UrmaPlan:
         rows = 16 * slots
         kernels = self.kernels if timer is None else buf._runtime.trace_kernels
         trace_args = () if timer is None else (timer.data_ptr(),)
-        if kernels.fused and local == 24 and self.bs in (1, 10) and weights.w1.spec.group_k == 64:
+        if kernels.fused and local == 24 and self.bs in kernels.packet_batch_sizes and weights.w1.spec.group_k == 64:
             return self._short_packets(buf, kernels, weights, x, y, stats, trace_args)
         lib = kernels.lib
         # Fetch the stream immediately before every direct launch. torch_npu

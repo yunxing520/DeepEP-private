@@ -107,7 +107,8 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         ids, profile = routes(bs, local, load)
         buf.topk_idx[:bs].copy_(ids[rank])
         inputs = (x, ids[rank], probs, *smooth, *cpu_weights)
-        exact_short = (case == 'case3' and bs in (1, 10) and buf._runtime.kernels.fused and
+        packet_bs = getattr(buf._runtime.kernels, 'packet_batch_sizes', (1, 10))
+        exact_short = (case == 'case3' and bs in packet_bs and buf._runtime.kernels.fused and
                        hasattr(buf._runtime.kernels.lib, 'liquid_short_input_quant'))
         use_npu = GOLDEN_MODE == 'npu' or (exact_short and GOLDEN_MODE != 'legacy')
         if use_npu:

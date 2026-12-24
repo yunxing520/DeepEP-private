@@ -21,9 +21,9 @@ from liquid_ep16 import projection
 from npu_g64_reference import independent_pack, reference_npu
 
 
-def fixture(path):
+def fixture(path, bs=10):
     obj = json.loads(path.read_text())
-    ids = torch.tensor(obj['global_rows'], dtype=torch.int64).reshape(WORLD, 10, 8)
+    ids = torch.tensor(obj['global_rows'], dtype=torch.int64).reshape(WORLD, bs, 8)
     if (digest(ids) != obj['route_sha256'] or ids.min() < 0 or ids.max() >= 384
             or not (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()):
         raise ValueError('Invalid case3 routing fixture')
@@ -72,8 +72,9 @@ def evaluate(args):
             counts = torch.zeros(local, dtype=torch.int32, device=dev)
             balanced, _ = routes(bs, local, 'balanced')
             cases = [('balanced', balanced)]
-            if bs == 10 and args.routes:
-                cases.append(('p99', fixture(args.routes)))
+            if bs > 1:
+                route_path = args.routes if bs == 10 else Path(__file__).with_name('fixtures')/f'case3-p99-bs{bs}.json'
+                cases.append(('p99', fixture(route_path, bs)))
             if args.edge_replay:
                 masked = cases[-1][1].clone()
                 masked[::2, ::2] = -1
@@ -129,7 +130,7 @@ def evaluate(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--bs', type=int, choices=(1,10), nargs='+', default=[1,10])
+    p.add_argument('--bs', type=int, choices=range(1, 11), nargs='+', default=list(range(1, 11)))
     p.add_argument('--input-mode', choices=('int8','bf16'), default='int8')
     p.add_argument('--routes', type=Path, default=Path(__file__).with_name('fixtures')/'case3-p99-bs10.json')
     p.add_argument('--random-weights', action='store_true', help='Use independent bytes and scales for every output channel and expert')
