@@ -1,5 +1,24 @@
 # 性能优化记录
 
+## 2026-12-24 · 28 组同核拉取和 FIX 直达 UB 实验
+
+在 `exchange.hpp` 和 `liquid_gmm.hpp` 中按专家切分最多 14 行的 M 块。每组 AIV1 经 MTE 读取自己的激活，AIC 按该块遍历全部输出列，第一层与第二层结果均通过 FIX 到 UB。激活与中间量化后从 UB 送回 L1，完成量化的回传结果写入发送区。通过 `DEEPEP_LIQUID_PAIRED_ROWS=1` 选择，仅用于实验。
+
+|BS448 路由|基线 P50|候选 P50|差值|基线 P95|候选 P95|
+|---|---:|---:|---:|---:|---:|
+|均衡|281.370|1600.078|+1318.708|285.758|1603.323|
+|P99|572.642|2597.760|+2025.118|577.651|2620.030|
+
+均衡每个专家约 149 行，需要 11 个 M 块重复读取并展开权重。全卡合计从 24 组增加到 264 组，量化和回传的重叠也减少。保留实验分支，后续采用共享拉取。两轮 ABBA 打点开关各 80 个样本，P50 差 +0.014%，P95 差 +0.042%。
+
+运行环境为 Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。私仓基线 `bdd6457`，case3 H/I/E = 3840/1280/384，TopK 8，W4A8 两层 G64，外部 INT8 输入，perToken INT8 回传，8 独立通道重复构造。DC/Mega 范式 SHA256 为 `93f9698bfa8bcb87ba8dc18cd0031d30c722b7abef189a68b053a7e318b84b43`。ACLGraph、StaticKernel，关闭 SuperKernel。每次清 L2、回载激活、执行 64 KiB NOP、设备时钟拉齐。23 次回放逐次取 16 卡最大值，剔除前三次，保留全部 20 个样本。表中为耗时 µs，正差表示变慢。
+
+均衡使用 moe_comm_bench 的 ref-balanced，种子 20261014。P99 为合成路由，种子 20261207 + BS，case3 配额已同步到测试工程。BS448 路由哈希前缀分别为 `2bdf29c2eee4` 和 `3c7a5335747b`。P99 峰均比 1.70006，最忙卡热槽 51.40%，全局前 20% 占 87.50%，卡间 CV 29.73%，最忙卡前 20% 占 90.00%，重卡 18.75%，热槽合计 39.28%，最忙组 31.00%，跨卡去重比例 77.78%，单组跨组最大比例 18.87%。历史 P99 配额不同，采用同场基线。
+
+BS448 两种路由均与 perToken CPU 参考逐元素一致。与 BF16 Golden 比较，均衡和 P99 的全局余弦分别为 0.99998811、0.99998793，SNR 为 46.24、46.17 dB，通过 token_quality。CPU 测试 `tests/w4a8/test_liquid256.py` 9 项通过。
+
+来源为 `ep16-1224-get-rfinal1` 和 `ep16-1224-get-pairedtrace1`。在工作区 `improve/DeepEP-gpt6.3/tmp/ep16-1223pm` 运行 `bash gets24/launch.sh rfinal rfinal1` 和 `bash gets24/tracefinal.sh pairedtrace1`。仓库入口为 `DEEPEP_LIQUID_PAIRED_ROWS=1 bash experiments/megamoe/scripts/run_mega_ep16.sh --bs 448 --skew p99 --input-mode int8 --combine-mode int8 --golden token_quality`。实验仅测 case3 BS448。
+
 ## 2026-12-24 · 恢复全读 Dispatch 与 perToken INT8 回传
 
 以私仓 `b84148e` 的全读分支为基础。使用现有 `--combine-mode int8`，每个专家输出行一个 FP32 scale，case3 每行 3840 B INT8 加 4 B 比例。回传方式从每 64 通道一个比例改回逐行，FC1/FC2 权重仍为 W4A8 GroupSize=64。切换后同时恢复原有的前缀通知、逐行量化和归并顺序。对比包含整条回传路径和调度变化。

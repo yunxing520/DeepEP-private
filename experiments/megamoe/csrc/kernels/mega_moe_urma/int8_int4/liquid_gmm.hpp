@@ -281,7 +281,7 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
 }
 
-template <bool single>
+template <bool single, bool paired = false>
 __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
 {
     const uint32_t slot = sequence % stages;
@@ -290,7 +290,12 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
     auto* a = reinterpret_cast<__cbuf__ int8_t*>((stages + activation) * tileBytes);
     auto* b = reinterpret_cast<__cbuf__ int8_t*>(slot * tileBytes);
     auto* acc = reinterpret_cast<__cc__ int32_t*>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(activation);
+    if constexpr (paired) {
+        // Each 16-row activation tile stays in L1 across all output columns.
+        a = reinterpret_cast<__cbuf__ int8_t*>(stages * tileBytes + group * 16 * tile);
+    } else {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(activation);
+    }
     for (uint32_t part = 0; part < 2; ++part) {
         auto* left = reinterpret_cast<__ca__ int8_t*>(part * halfBytes);
         auto* right = reinterpret_cast<__cb__ int8_t*>(part * halfBytes);
@@ -316,7 +321,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         asc_mmad(acc, left, right, m, 128, tile, flag, true, false, group == 0 && part == 0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(part);
     }
-    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(activation);
+    if constexpr (!paired) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(activation);
 }
 #endif
 
@@ -474,7 +479,7 @@ __aicore__ inline int DownColumn(int expert, int lane)
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
 }
 
-template <uint32_t banks, bool single>
+template <uint32_t banks, bool single, bool paired = false>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
 {
@@ -482,7 +487,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     const uint32_t groups = k / tile;
 #ifdef __DAV_C310_CUBE__
     auto* x = projection.input;
-    LoadActivation(x + row * k, k, m, sequence);
+    if constexpr (!paired) LoadActivation(x + row * k, k, m, sequence);
 #else
     auto* packed = projection.packed;
     auto* params = projection.params;
@@ -514,12 +519,19 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 #endif
 #ifdef __DAV_C310_CUBE__
     for (uint32_t g = 0; g < groups; ++g, ++sequence) {
-        if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
-        Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
+        if (!paired && g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
+        Consume<single, paired>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
     }
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
     const uint32_t stride = projection.stride;
+    if constexpr (paired) {
+        asc_copy_l0c2ub(reinterpret_cast<__ubuf__ int32_t*>(col * tile * sizeof(int32_t)),
+            reinterpret_cast<__cc__ int32_t*>(0), tile, m, stride, 16, 1,
+            asc_dual_dst_mode::DUAL_DST_DISABLE, asc_unit_flag_mode::ENABLE_UPDATE,
+            asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+        return;
+    }
     asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
         tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);

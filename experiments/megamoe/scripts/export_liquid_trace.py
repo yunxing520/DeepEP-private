@@ -407,6 +407,58 @@ def split_stream_detail(events, records, maps):
     return result
 
 
+def decode_paired(raw):
+    """Track software issue intervals, including waits in each paired operation."""
+    events = []
+    windows = {}
+    def lanes(stage):
+        return raw[STAGES.index(stage)]
+
+    for stage in ('Route', 'Pack', 'Dispatch', 'Map', 'Return', 'Combine'):
+        active = []
+        for i, record in enumerate(lanes(stage)):
+            begin, end = map(int, record[:2])
+            if not begin:
+                continue
+            if end < begin:
+                raise ValueError(f'Invalid {stage} duration on lane {i}')
+            lane = int(record[31]) - 1 if stage == 'Dispatch' else i
+            if stage == 'Map' and record[8]:
+                events.append(('Dispatch', 'Vector', lane, 'GET header + scales', int(record[8]), int(record[9])))
+            events.append((stage, 'Vector', lane, 'Scope', begin, end))
+            active.append((begin, end))
+        windows[stage] = min(a for a, _ in active), max(b for _, b in active)
+
+    records = lanes('Gather')
+    labels = (
+        (('GMM1', 'Schedule'), ('GMM1', 'Issue FC1 + input dependencies'), ('GMM2', 'Issue FC2 + input dependencies')),
+        (('GMM1', 'Schedule'), ('GMM1', 'Dequant FC1 + L1 credits'), ('GMM2', 'Dequant FC2 + L1 credits')),
+        (('Gather', 'GET rows + UB to L1'), ('SwiGLU quant', 'Part FIX wait + SwiGLU + UB to L1'),
+         ('Return quant', 'Part FIX wait + per-token quant + pack')),
+    )
+    for block in range(28):
+        counts = records[block, 4:6]
+        for kind, idx in enumerate((block, 28 + 2 * block, 29 + 2 * block)):
+            record = records[idx]
+            if not np.array_equal(record[4:6], counts):
+                raise ValueError(f'Inconsistent paired workload on core {block}')
+            track = 'Vector' if kind else 'Cube'
+            lane = idx - 28 if kind else idx
+            calls, rows = map(int, counts)
+            shown = min(calls, (len(record) - 8) // 4)
+            for step in range(shown):
+                marks = list(map(int, record[8 + 4 * step:12 + 4 * step]))
+                if not record[0] <= marks[0] <= marks[1] <= marks[2] <= marks[3] <= record[1]:
+                    raise ValueError(f'Invalid timestamps for core {block}, task {step}')
+                for (stage, label), begin, end in zip(labels[kind], marks, marks[1:]):
+                    events.append((stage, track, lane, f'{label} · tile {step}', begin, end))
+            start = int(record[7 + 4 * shown]) if shown else int(record[0])
+            label = f'Finish · {calls} tiles · {rows} rows' if calls == shown else f'Unmarked · {calls - shown} more tiles'
+            events.append(('Paired', track, lane, label, start, int(record[1])))
+    windows['Paired'] = int(records[:, 0].min()), int(records[:, 1].max())
+    return dict(sorted(windows.items(), key=lambda item: item[1][0])), events
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     size = len(STAGES) * 84 * 192
@@ -414,6 +466,8 @@ def decode(path, case, bs, rank):
         raise ValueError(f"{path}: unexpected timer buffer size")
     words = np.fromfile(path, dtype="<i8")
     raw = words[:size].reshape(len(STAGES), 84, 192)
+    if np.all(raw[STAGES.index("Gather"), :, 3] == 14):
+        return decode_paired(raw)
     if case is not None:
         local, first, second = {"case3": (24, 10, 15), "case4": (40, 12, 16)}[case]
         tasks = {"GMM1": first * min(local, bs * 8), "GMM2": second * min(local, bs * 8)}
