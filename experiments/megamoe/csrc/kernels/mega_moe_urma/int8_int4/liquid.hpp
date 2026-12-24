@@ -1,6 +1,7 @@
 #pragma once
 
 #include <kernel_operator.h>
+#include <c_api/asc_simd.h>
 #include <simt_api/device_functions.h>
 #include "liquid_trace.hpp"
 
@@ -454,17 +455,20 @@ __aicore__ inline void ReturnRowsPipelined(
 }
 
 // A balanced expert has at most 150 rows, split across at least 12 lanes.
-// Four rows per strided DMA let the next run arrive during the current VF.
+// Prefetch the next channel vector on the same MTE2 pipe as this
+// expert's dot rows. The first MTE2_V of its successor covers both.
 __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channels,
     __gm__ float* rowScales, __gm__ float* smooth, __gm__ int8_t* codes,
-    __gm__ float* scales, int begin, int end, int worker, int workers, int expert LIQUID_SAMPLE_PARAM)
+    __gm__ float* scales, int begin, int end, int worker, int workers, int expert,
+    int flag, bool prefetchNext LIQUID_SAMPLE_PARAM)
 {
-    constexpr int rowsPerLoad = 4;
+    constexpr int rowsPerLoad = 5;
     constexpr int width = 1280;
     constexpr int stride = 3840;
     constexpr int inputBytes = 2 * width * sizeof(int32_t);
     constexpr int maximum = (150 + 11) / 12;
     constexpr int coeff = maximum * inputBytes;
+    constexpr int channelStride = 64 * 1024;
     constexpr int scratch = coeff + inputBytes;
     constexpr int multiplier = scratch + width * sizeof(float);
     const int first = begin + (end - begin) * worker / workers;
@@ -477,17 +481,22 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
     factors.SetGlobalBuffer(smooth);
     ratio.SetGlobalBuffer(scales);
     dst.SetGlobalBuffer(codes);
-    LocalTensor<float> channel(TPosition::VECCALC, coeff, 2 * width);
+    LocalTensor<float> channel(TPosition::VECCALC, coeff + (expert % 2) * channelStride, 2 * width);
     LocalTensor<float> smoothRow(TPosition::VECCALC, multiplier, width);
-    DataCopy(channel, coeffs[expert * 2 * width], 2 * width);
-    DataCopy(smoothRow, factors, width);
+    if (expert == 0) {
+        DataCopy(channel, coeffs[0], 2 * width);
+        DataCopy(smoothRow, factors, width);
+    }
 
     constexpr int packed = multiplier + width * sizeof(float);
     constexpr int meta = packed + maximum * width;
-    static_assert(meta + maximum * 32 <= 248 * 1024);
+    static_assert(meta + maximum * 32 <= coeff + channelStride);
+    static_assert(coeff + channelStride + inputBytes <= 248 * 1024);
     LocalTensor<int32_t> dots(TPosition::VECCALC, 0, maximum * width * 2);
     LocalTensor<int8_t> out(TPosition::VECCALC, packed, maximum * width);
     LocalTensor<float> ratios(TPosition::VECCALC, meta, maximum * 8);
+    asc_sync_intra_wait(PIPE_MTE2, flag);
+    SetFlag<HardEvent::MTE2_S>(7);
     const int chunks = (rows + rowsPerLoad - 1) / rowsPerLoad;
     for (int b = 0; b < chunks; ++b) {
         const int row = b * rowsPerLoad;
@@ -496,6 +505,10 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
                  DataCopyParams{static_cast<uint16_t>(count), inputBytes / 32,
                                 (stride - 2 * width) * sizeof(int32_t) / 32, 0});
         SetFlag<HardEvent::MTE2_V>(b);
+    }
+    if (prefetchNext) {
+        LocalTensor<float> later(TPosition::VECCALC, coeff + ((expert + 1) % 2) * channelStride, 2 * width);
+        DataCopy(later, coeffs[(expert + 1) * 2 * width], 2 * width);
     }
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
     asc_store_dev(sample + 2, static_cast<int64_t>(rows));

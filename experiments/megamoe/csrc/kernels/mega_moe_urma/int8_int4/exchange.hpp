@@ -1744,6 +1744,8 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
         GlobalTensor<float> scale;
         data.SetGlobalBuffer((local ? src.localQ : src.remoteQ) + row * src.width + src.column);
         scale.SetGlobalBuffer((local ? src.localScale : src.remoteScale) + row);
+        // Packed return codes are consumed once per slot.
+        if (rows) data.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopy(codes[s * src.length], data, src.length);
         DataCopyPad(meta[s * 8], scale, {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
         active |= 1 << s;
@@ -2424,13 +2426,14 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             // their QPs as soon as the matching FC2 expert has finished.
             const int firstWorker = step < streamLead ? 0 : 16;
             if (worker >= firstWorker) {
-                WaitProjection<true>(upFlag + step % streamLead);
 #ifdef DEEPEP_LIQUID_TRACE
                 act.mark(mark + 1);
 #endif
                 const int begin = step ? ends[step - 1] : 0;
                 row_quant::ActivateStripe(dot, channels, rowScales, smooth, codes, scales,
-                    begin, ends[step], worker - firstWorker, get_block_num() - firstWorker, step
+                    begin, ends[step], worker - firstWorker, get_block_num() - firstWorker, step,
+                    upFlag + step % streamLead,
+                    step + 1 < streamExperts && (step + 1 < streamLead || worker >= peerOwners)
                     LIQUID_SAMPLE_ARG(Detail(trace, worker) + activationOffset + step * activationWords));
             }
             const int flag = rowFlag + step % rowDepth;

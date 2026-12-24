@@ -447,9 +447,10 @@ constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
 // E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
-// A step advances by ten columns. During steady state FC2 takes the
-// preceding ten FC1 lanes plus five other idle lanes, with the last
-// four FC2-only steps balancing each block to 190 or 195 K tiles.
+// FC1 advances by ten lanes per step. For the first twelve FC2 experts
+// favor the previous FC1 lanes. Then assign the least loaded idle lanes
+// first, charging peer owners one extra column for the FC2-only steps.
+// Each block still handles 190 or 195 K tiles.
 constexpr int firstUpLane = 18;
 constexpr int rotation = 28 - firstUpLane;
 __aicore__ inline int DownColumn(int expert, int lane)
@@ -457,8 +458,8 @@ __aicore__ inline int DownColumn(int expert, int lane)
     constexpr uint32_t owners[streamExperts] = {
         0xff1f003, 0x7c00ffc, 0x03ff1f0, 0xfc7c00f, 0x8003fff, 0x0ffcec0,
         0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003ff3b, 0xffc7c00,
-        0x3b003ff, 0x00ffc7c, 0xff2f003, 0x7c00ffc, 0x03ff3b0, 0xfcbc00f,
-        0xf003ff1, 0x0ffc7c0, 0x02fffc0, 0x803bfce, 0x01fffc0, 0xfe0283f
+        0x3b003ff, 0x003fdfc, 0xfeff000, 0x1c00fff, 0x00bfff0, 0xe3fc00f,
+        0xf003ff1, 0x01fffc0, 0xfe3a3c0, 0x0fffe00, 0x003ffce, 0xffe000f
     };
     const uint32_t bit = 1U << lane;
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
