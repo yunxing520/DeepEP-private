@@ -50,6 +50,15 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256, bf16_return=F
             flags.append("-DDEEPEP_LIQUID_TRACE_DETAIL=1")
     if fused:
         flags.append("-DDEEPEP_LIQUID_STATIC=1")
+        metadata = os.getenv("DEEPEP_LIQUID_METADATA", "mte")
+        if metadata not in ("mte", "udma"):
+            raise ValueError("DEEPEP_LIQUID_METADATA must be mte or udma")
+        if metadata == "udma":
+            flags.append("-DDEEPEP_LIQUID_META_UDMA=1")
+        if os.getenv("DEEPEP_LIQUID_TOKEN_URMA") == "1":
+            flags.append("-DDEEPEP_LIQUID_TOKEN_URMA=1")
+        if os.getenv("DEEPEP_LIQUID_META_PROBE") == "1" and not trace:
+            flags.append("-DDEEPEP_LIQUID_META_PROBE=1")
         source_headers.append(header.with_name("liquid_gmm.hpp"))
         inputs.append(source_headers[-1])
     if urma:

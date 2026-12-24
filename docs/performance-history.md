@@ -1,5 +1,85 @@
 # 性能优化记录
 
+## 2026-12-24 · case3 BS448 的 Dispatch 元数据与 Token 读取
+
+### MTE 发布 TopK 和 scale，URMA 读取 Token
+
+在实验分支 `perf/ep16-g64-earlymap` 保留 MTE 默认路径。开启 `DEEPEP_LIQUID_TOKEN_URMA=1` 时，15 个远端各用一个 AIV1 操作该对端的 QP0，本地行由一个 AIV1 搬运。首批远端行在 Map 中逐行提交 URMA GET，收到后从暂存区放入 GMM1 行位置。后续每组使用每个源卡的读取计划，远端行直接读入目标位置，完成后再在本卡复制多命中行。Return 复用 QP0 前刷新队头。
+
+|路由|MTE 读 P50|URMA 读 P50|URMA 增量|MTE 读 P95|URMA 读 P95|
+|---|---:|---:|---:|---:|---:|
+|均衡|364.651|528.666|+164.015|366.429|531.973|
+|合成 P99|569.970|894.087|+324.117|577.515|895.345|
+
+MTE 的 28 个 AIV1 共享行计划，URMA 按源卡分工，二者的提交、首批暂存和完成机制也不同。上表比较两套实现，分配设备的时间不同。URMA 最终普通库 SHA256 前缀为 `c9bce1a6f0ad`，取自 `ep16-1224-get-mufinal3`。先期原型 `mutry2` 为 524.320 / 882.227 µs。更早的 `treng1` 错过对齐截止时间，整批排除。
+
+### 均衡流水与 Cube 等待
+
+每种实现各取一帧 16 卡流水。按卡取首次矩阵指令再取中位数，按核累加显式等待再取 448 个核的中位数。单核等待可以和已提交的矩阵指令重叠，表内各项不能相加推导总时延。
+
+|计时项（µs）|MTE 读|URMA 读|
+|---|---:|---:|
+|首次 GMM1 相对 Route 起点|38.39|53.35|
+|GMM1 单核累计 Wait input|30.66|63.47|
+|首个操作数就绪等待，含 L1 到 L0|1.12|0.83|
+|GMM2 单核累计 Wait MTE2 + SwiGLU|113.02|219.22|
+|单核 GMM1 Issue|96.04|95.02|
+|单核 GMM2 Issue|38.18|33.15|
+
+GMM1 的 Wait input 等本轮输入行的写入者汇合和 MTE2 放行。GMM2 等 AIV1 处理完之前的搬运、GMM1 FIX、SwiGLU 和激活量化写回后发布就绪信号。权重通过 AIV0 写 L1，Cube 在 MTE1 上等对应半块到位。除首个操作数采样外，这些等待可落入 Issue 内，无法单独量出总反量化等待。
+
+以 URMA 版 rank 0 的 10 号 Cube 为例，GMM2 E1 在 130.15～197.53 µs 等输入。配对 AIV1 在 120.15～189.60 µs 执行 E7～12 的 GET，之后才进入 E1 的激活处理。两者交叠 59.45 µs，包含读计划、提交和完成等待。原因是 `StreamEpilogue` 先执行后续专家的 `ReadRows`，再执行当前专家的 `ActivateStripe`。共享写入同步会把慢核的延迟传给多个 Cube。
+
+两轮 ABBA，打点开关各 80 个有效样本。URMA 关/开 P50 为 517.597 / 519.334 µs，P50 偏差 +0.336%，P95 偏差 +0.379%。MTE 关/开 P50 为 364.363 / 365.016 µs，偏差 +0.179%，P95 偏差 +0.167%。本地流水图分别在 `ep16-1224-get-mutrace3/pipeline.html` 和 `ep16-1224-get-earlymetadata/pipeline.html`。解码按实际消费输入标志的 Cube 标记 Wait input，区分首批权重提交与等待前缀、Map 写回的时间。
+
+### 单独比较元数据传输
+
+固定 28 个 AIV1 的 MTE 读取方案。每卡向 15 个远端各发送 14 KiB TopK ID 和 1.75 KiB FP32 scale，另做一次本卡复制。独立核只测元数据，含启动与完成确认，UDMA 每个远端提交两次 Put 后做一次 Quiet。融合发布还包含本地 INT8 暂存、同步和发布标志。端到端使用融合发布，计至 Combine 结束。
+
+|范围|路由|MTE P50|UDMA P50|MTE 节省|MTE P95|UDMA P95|
+|---|---|---:|---:|---:|---:|---:|
+|元数据独立核|均衡|11.301|15.697|4.396|12.885|17.715|
+|元数据独立核|合成 P99|11.435|15.941|4.506|13.135|17.925|
+|融合发布|均衡|12.789|17.249|4.460|14.719|18.853|
+|融合发布|合成 P99|12.523|17.143|4.620|13.996|18.683|
+|端到端|均衡|364.651|370.238|5.587|366.429|372.815|
+|端到端|合成 P99|569.970|574.571|4.602|577.515|581.311|
+
+`ep16-1224-get-metaonly1` 和 `metaonly2` 交换顺序执行，每组共 40 个有效样本。对齐后从各卡 kernel_details.csv 取 LiquidRouteMetadata 或 LiquidRoutePack 的时长，逐次取最慢卡。融合路径默认使用 MTE，保留 `DEEPEP_LIQUID_METADATA=udma` 和独立测量开关 `DEEPEP_LIQUID_META_PROBE=1`。
+
+### Map 首批预取
+
+`exchange.hpp` 在各源卡前缀提交后，将前 16 行中的单命中 token 预取到 UB，同时构造行位置。多命中 token 走共享读取和本地复制路径。12 个 AIV1 并行处理 Combine 逆映射，提前贡献 Map 同步信号。来源为 `ep16-1224-get-ubh3`。
+
+|路由|原 Map P50|预取 P50|差值|原 Map P95|预取 P95|
+|---|---:|---:|---:|---:|---:|
+|均衡|375.529|364.505|−11.024|377.568|367.478|
+|合成 P99|586.980|570.119|−16.861|593.320|574.346|
+
+`ubh2` 的 8、16、24 行预取均衡 P50 为 369.809、364.624、368.555 µs，P99 路由为 570.894、570.930、572.882 µs。`ubh1` 的 32 行实验出现 AICore 异常，排除该组。实验分支的均衡性能仍落后于历史最优版本，未合入 main。
+
+### 验收与复现
+
+运行环境为 Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。私仓基线 `843ee57`，case3 H/I/E = 3840/1280/384，TopK 8，W4A8 两层 G64，外部 INT8 输入，perToken INT8 回传，8 独立通道重复构造。DC/Mega 范式 SHA256 为 `93f9698bfa8bcb87ba8dc18cd0031d30c722b7abef189a68b053a7e318b84b43`。ACLGraph、StaticKernel，关闭 SuperKernel。先做 20 次矩阵乘拉频和 5 次算子预热。每次清 L2、回载激活、执行 64 KiB NOP、设备时钟拉齐。23 次回放逐次取 16 卡最大值，剔除前三次，保留全部 20 个样本。表中为耗时 µs，正差表示变慢。
+
+均衡使用 moe_comm_bench 的 ref-balanced，种子 20261014。P99 为合成路由，种子 20261207 + BS，case3 配额已同步到测试工程。BS448 路由哈希前缀分别为 `2bdf29c2eee4` 和 `3c7a5335747b`。P99 峰均比 1.70006，最忙卡热槽 51.40%，全局前 20% 占 87.50%，卡间 CV 29.73%，最忙卡前 20% 占 90.00%，重卡 18.75%，热槽合计 39.28%，最忙组 31.00%，跨卡去重比例 77.78%，单组跨组最大比例 18.87%。历史 P99 配额不同，采用同场基线。
+
+BS448 两种路由均与 perToken CPU 参考逐元素一致。与 BF16 Golden 比较，均衡和 P99 的全局余弦分别为 0.99998811、0.99998793，SNR 为 46.24、46.17 dB，通过 token_quality。CPU 测试 `tests/w4a8/test_liquid256.py` 9 项通过。
+
+本轮按指定范围覆盖 case3 BS448 均衡和合成 P99，流水仅采均衡。没有覆盖其他 BS 和 case4。在 `improve/DeepEP-gpt6.3/tmp/ep16-1223pm` 加载实验环境后运行以下命令，复测时使用新的输出目录名。
+
+```bash
+bash gets24/last448.sh skips ubh3
+bash gets24/last448.sh metatest metaonly1
+bash gets24/last448.sh metarev metaonly2
+python3.11 gets24/meta_stats.py
+bash gets24/earlyfinal.sh earlymetadata
+DEEPEP_LIQUID_TOKEN_URMA=1 DEEPEP_LIQUID_METADATA=mte bash gets24/last448.sh realmeta mufinal3
+DEEPEP_LIQUID_TOKEN_URMA=1 DEEPEP_LIQUID_METADATA=mte bash gets24/earlyfinal.sh mutrace3
+```
+
+仓库可在 `experiments/megamoe` 运行 `DEEPEP_LIQUID_METADATA=mte DEEPEP_LIQUID_TOKEN_URMA=1 bash scripts/run_mega_ep16.sh --bs 448 --skew p99 --input-mode int8 --combine-mode int8 --golden token_quality`。
+
 ## 2026-12-24 · 接收端 Map、28 个 AIV1 共享 MTE 读和 28 Cube 分工
 
 针对 case3 外部 INT8 和 perToken 回传，BS≥128 时采用融合路径。源卡用 MTE3 直发原始 TopK 和 scale，按 token 在对称区保存一份激活。接收卡在 Map 读取发布代次，按源卡做直方图、前缀、稳定槽位排序和本卡归并逆映射。小批量按原来的分段 MTE 读取。
