@@ -13,7 +13,7 @@ static_assert(groupK == 64 || groupK == 256);
 constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
-constexpr int firstReadExpert = 6;
+constexpr int firstReadExpert = 3;
 #ifdef DEEPEP_LIQUID_BF16_RETURN
 constexpr bool bf16Return = true;
 #else

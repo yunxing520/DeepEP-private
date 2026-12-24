@@ -536,7 +536,7 @@ __aicore__ inline void ReleaseExpert(int flag, bool consumer)
 
 template <uint32_t banks>
 __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_t* ends,
-    __gm__ int32_t* dot, uint32_t& sequence LIQUID_TRACE_PARAM)
+    __gm__ int32_t* dot, uint32_t& sequence, int localHead LIQUID_TRACE_PARAM)
 {
     const int lane = get_block_idx();
 #ifdef DEEPEP_LIQUID_TRACE
@@ -548,6 +548,8 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     TraceSpan first(trace, TraceStage::Gmm1, track);
     TraceSpan second(trace, TraceStage::Gmm2, track);
     first.mark(173);
+    asc_store_dev(first.record + 180, static_cast<int64_t>(7));
+    asc_store_dev(first.record + 179, static_cast<int64_t>(1));
     asc_store_dev(first.record + 177, static_cast<int64_t>(firstReadExpert));
     asc_store_dev(first.record + 178, static_cast<int64_t>(firstUpLane));
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
@@ -570,10 +572,10 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0 || step == 16) WaitInput(headFlag);
-        if (step == 3 || step == 21) WaitInput(gatherFlag);
+        if (step == 0 || step == 13) WaitInput(headFlag);
+        if (step == 1 || step == 19) WaitInput(gatherFlag);
         if (step == firstReadExpert) WaitInput(gatherFlag + 1);
-        if (step == 11) WaitInput(gatherFlag + 2);
+        if (step == 7) WaitInput(gatherFlag + 2);
 #else
         // Join the paired AIV1 writers from the weight lane. Recycle each
         // event after eight experts, without stalling the corresponding FC1.
@@ -589,7 +591,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark + 1);
 #endif
         if (step < streamExperts && upColumn < 10) {
-            const int row = step ? ends[step - 1] : 0;
+            const int row = step ? ends[step - 1] : localHead;
             IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++up.issued;

@@ -8,11 +8,14 @@ import os
 from .int4_native import LiquidKernels
 from .int4_runtime import SMALL_BATCHES
 
+# Fixed source directory shared by every captured batch size (Wire::SourceMeta).
+SOURCE_WORDS = 16 * (512 * 8 + 32)
+
 
 def symmetric_bytes(capacity, hidden, experts, *, bf16_return=False):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     return_bytes = 2 * hidden if bf16_return else hidden + 4
-    size = 4096 + 16 * experts * 4 + capacity * 8 * (16 * (hidden + 4) + return_bytes)
+    size = 4096 + (16 * experts + SOURCE_WORDS) * 4 + capacity * 8 * (16 * (hidden + 4) + return_bytes)
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
@@ -104,9 +107,9 @@ class UrmaPlan:
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
         # All ranks must use the same wire layout even when callers use
-        # different index widths. Preflight bounds the IDs to [-1, 383].
-        send_in_pack = self.hybrid and not fuse_smooth
-        if send_in_pack or kernels.bf16_return:
+        # different index widths. Preflight validates the global expert IDs.
+        merged = self.hybrid and not fuse_smooth
+        if merged or kernels.bf16_return:
             ids = ids.int()
         route_pack = kernels.fused and ids.element_size() == 4
         if kernels.fused:
@@ -136,32 +139,33 @@ class UrmaPlan:
         if kernels.fused:
             # Own stripe in the symmetric inbox doubles as the GET source.
             # Each peer's scale slice starts with a 32-word route header.
-            if send_in_pack:
-                dispatch_q = self.base + 4096 + 16 * experts * 4 + rank * slots * width
-                packed = None, scales.new_empty(slots + 16 * 32)
+            if merged:
+                dispatch_s = self.base + 4096 + 16 * experts * 4
+                inbox = dispatch_s + SOURCE_WORDS * 4
+                dispatch_q = inbox + rank * slots * width
             else:
                 packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
-                dispatch_q = packed[0].data_ptr()
+                dispatch_q, dispatch_s = packed[0].data_ptr(), packed[1].data_ptr()
             if route_pack:
                 pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
-                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
+                peer_args = () if fuse_smooth else (self.base if merged else None, rank)
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
-                    data.data_ptr(), scales.data_ptr(), dispatch_q, packed[1].data_ptr(),
+                    data.data_ptr(), scales.data_ptr(), dispatch_q, dispatch_s,
                     experts, slots, width, *peer_args, *trace_args,
                 )
             else:
                 pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, data.data_ptr(), scales.data_ptr(),
-                    inverse.data_ptr(), ends.data_ptr(), dispatch_q, packed[1].data_ptr(),
+                    inverse.data_ptr(), ends.data_ptr(), dispatch_q, dispatch_s,
                     experts, slots, width,
                     *trace_args,
                 )
         else:
             tokens = (permutation // 8).long()
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
-            dispatch_q = packed[0].data_ptr()
+            dispatch_q, dispatch_s = packed[0].data_ptr(), packed[1].data_ptr()
 
         def payload(pair):
             data, scale = pair
@@ -185,10 +189,10 @@ class UrmaPlan:
             )
             return data, scales
 
-        # Retain the packed tensors through the last peer Quiet in the fused kernel.
+        # The grouped path reuses the symmetric inbox across launches.
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
-        if not send_in_pack:
+        if not merged:
             send(packed, False)
         # The fused large-batch map appends the common dispatch boundary.
         group_count = local + int(kernels.fused and not self.small)
@@ -204,13 +208,13 @@ class UrmaPlan:
             # Only the short MIX needs a GM counter for activation readiness.
             completion = index.new_empty((1, 32)) if gather_in_map else None
             rx_q = torch.empty((rows, width), dtype=torch.int8, device=self.device)
-            rx_s = packed[1].new_empty(rows)
+            rx_s = scales.new_empty(rows)
         if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         stats_ptr = None if stats is None else stats.data_ptr()
-        if not send_in_pack:
+        if not merged:
             lib.liquid_map(*context(), ends.data_ptr(), groups.data_ptr(), index.data_ptr(), row_experts.data_ptr(),
-                           stats_ptr, dispatch_q, packed[1].data_ptr(), *outputs, *self.wire, False, *trace_args)
+                           stats_ptr, dispatch_q, dispatch_s, *outputs, *self.wire, False, *trace_args)
         if not (gather_in_map or gather_in_mix):
             rx_q, rx_s = move(packed, index, 0)
         if gather_in_mix or gather_in_map:
@@ -230,25 +234,25 @@ class UrmaPlan:
                 weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr() if gather_in_map else stats_ptr, self.base, ends.data_ptr(),
-                dispatch_q, packed[1].data_ptr(),
+                dispatch_q, dispatch_s,
                 *payload(tx), index.data_ptr(), weights.w2.tiles.data_ptr(),
-                weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, send_in_pack, *trace_args,
+                weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, merged, *trace_args,
             )
             del completion
             if gather_in_map:
                 send(tx, True)
-            elif send_in_pack:
+            elif merged:
                 lib.liquid_combine_return(
                     *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
                     groups.data_ptr(), index.data_ptr(), *payload(tx), inverse.data_ptr(),
                     ends.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), ids.data_ptr(),
-                    *self.wire, send_in_pack, *trace_args,
+                    *self.wire, merged, *trace_args,
                 )
                 return
             else:
                 lib.liquid_return(
                     *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                    groups.data_ptr(), index.data_ptr(), *payload(tx), *self.wire, send_in_pack, *trace_args,
+                    groups.data_ptr(), index.data_ptr(), *payload(tx), *self.wire, merged, *trace_args,
                 )
         else:
             # The short static path uses vector epilogues and one send.

@@ -216,7 +216,9 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
                 issued = int(rec[144 + step])
                 if not ready <= issued <= middle:
                     raise ValueError(f"Invalid stream wait E{step} on core {core}")
-                gates = (0, 3, int(rec[177]) or 6, 11, 16, 21) if inline_return else (0, 3, 6, 9, 14, 19)
+                gates = (0, int(rec[179]) or 3, int(rec[177]) or 6, 11, 16, 21) if inline_return else (0, 3, 6, 9, 14, 19)
+                if rec[179] == 1 and rec[180] == 7:
+                    gates = (0, 1, 3, 7, 13, 19)
                 label = f"Wait input E{step}" if step in gates else "Schedule"
                 events.append(("GMM1", track, number, label, start, ready))
                 if step >= 4 and (encoded or rec[191] != 8):
@@ -267,6 +269,10 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
         if not 0 < start <= ready <= end <= rec[1]:
             raise ValueError(f"Invalid {stage} E{expert} on AIV {vector}")
         dependency = "Wait FIX" if returning or skipped else "Queue FIX dependency"
+        if returning and expert == 23 and rec[108]:
+            # The peer owner joins the two writer groups instead of
+            # consuming a FIX event for the final expert.
+            dependency = "Prepare tail join"
         events.append((stage, "Vector", vector, f"{dependency} E{expert}", start, ready))
         if skipped:
             events.append((stage, "Vector", vector, f"Release E{expert}", ready, end))
@@ -427,6 +433,8 @@ def decode(path, case, bs, rank):
     waves = parts == 4 or stream
     if parts and (parts not in (4, 8, 24) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
+    read_only = int(raw[STAGES.index("Dispatch"), 0, 40]) in (1, 2)
+    short_get = read_only and raw[STAGES.index("GMM1"), 0, 180] == 7 and stream
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
     mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
@@ -505,7 +513,20 @@ def decode(path, case, bs, rank):
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: invalid BF16 reduction on AIV {lane}")
                 labels = ("Setup", "Wait return", "TopK BF16 peer fold", "Quiet" if lane < 15 else "Exit", "Exit")
+                if rec[49]:
+                    labels = ("Setup", "TopK BF16 peer fold", "Wait return" if lane < 15 else "Exit", *labels[3:])
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    if rec[49] and label == "TopK BF16 peer fold":
+                        for pos in range(16, 46, 3):
+                            mask_bits, entered, ready = map(int, rec[pos:pos + 3])
+                            if not mask_bits:
+                                break
+                            if not left <= entered <= ready <= right:
+                                raise ValueError(f"{path}: invalid BF16 peer wait on AIV {lane}")
+                            peers = ",".join(str(p) for p in range(16) if mask_bits & (1 << p))
+                            events.append((stage, "Vector", lane, label, left, entered))
+                            events.append((stage, "Vector", lane, f"Wait return peers {peers}", entered, ready))
+                            left = ready
                     events.append((stage, "Vector", lane, label, left, right))
                     if lane < 15 and label in ("Wait return", "Quiet"):
                         events.append(("Return", "Peer", lane + int(lane >= rank), label, left, right))
@@ -541,8 +562,14 @@ def decode(path, case, bs, rank):
                         events.append(("Return", "Peer", peer, label, left, right))
             elif waves and stage == "Map" and rec[8] and not rec[5]:
                 peer = lane // 2 + int(lane // 2 >= rank)
-                events.append(("Dispatch", "Vector", lane, f"Wait prefix · peer {peer}", int(rec[8]), int(rec[9])))
-                events.append((stage, "Vector", lane, "Build row map", start, stop))
+                label = "Wait source + GET header + submit GET E0–2" if read_only else "Wait prefix"
+                events.append(("Dispatch", "Vector", lane, f"{label} · peer {peer}", int(rec[8]), int(rec[9])))
+                if read_only and rec[20]:
+                    events.append((stage, "Vector", lane, "Enqueue row map", start, int(rec[20])))
+                    events.append(("Dispatch", "Vector", lane, "Wait GET E0–2", int(rec[20]), int(rec[21])))
+                    events.append((stage, "Vector", lane, "Map fence", int(rec[21]), stop))
+                else:
+                    events.append((stage, "Vector", lane, "Build row map", start, stop))
             elif waves and stage == "Map" and rec[6] and not rec[5]:
                 if len(words) == size or not stream:
                     events.append(("GMM1", "Vector", lane, "Dequant preload to L1", start, int(rec[10]) or stop))
@@ -584,7 +611,13 @@ def decode(path, case, bs, rank):
                     names = (names[0], "MTE copy", "Wait MTE3", "Handshake")
                 if rec[19] == 2:
                     names = ("Setup", "Submit prefix", "Wait MTE3", "Handshake")
-                if stage == "Dispatch" and split_dispatch:
+                if stage == "Dispatch" and read_only:
+                    if rec[40] == 2:
+                        ticks = [start, stop]
+                        names = ("Publish local epoch",)
+                    else:
+                        names = ("Stage local rows", "Wait source", "GET row bounds", "GET data + scales")
+                elif stage == "Dispatch" and split_dispatch:
                     names = ("Reuse", "Submit", "Wait head", "Exit")
                     if rec[9]:
                         head_rows, tail_rows = map(int, rec[15:17])
@@ -793,7 +826,9 @@ def decode(path, case, bs, rank):
                 if lane < 15 and rec[82] and (read_start or rec[80] or raw[STAGES.index("Map"), 41, 6]) and not raw[STAGES.index("Map"), 41, 10]:
                     peer = lane + int(lane >= rank)
                     groups = ("E3–5", f"E{read_start or 6}–10", "E11–15", "E16–20", "E21–23")
-                    if not inline_return:
+                    if short_get:
+                        groups = ("E1–2", "E3–6", "E7–12", "E13–18", "E19–23")
+                    elif not inline_return:
                         groups = ("E3–5", "E6–8", "E9–13", "E14–18", "E19–23")
                     first = 0 if rec[80] else 1
                     for group, name in enumerate(groups[first:], start=first):
@@ -808,6 +843,8 @@ def decode(path, case, bs, rank):
                 if rolling:
                     events.append((stage, "Vector", vector, "Copy local tail", int(rec[2]), int(rec[3])))
                     cuts = (3, read_start or 6, 11, 16, 21) if inline_return else (3, 6, 9, 14, 19)
+                    if short_get:
+                        cuts = (1, 3, 7, 13, 19)
                     for group, first in enumerate(cuts):
                         if read_start and group == 0:
                             continue
@@ -817,9 +854,10 @@ def decode(path, case, bs, rank):
                             peer = lane + int(lane >= rank)
                             events.append((stage, "Peer", peer, label, left, right))
                         events.append((stage, "Vector", vector, label, left, right))
-                segments = [(0, "head")] if rolling else list(enumerate(("head", "0", "1", "2")))
+                head = "staged GET E0" if read_only and rolling else "head"
+                segments = [(0, head)] if rolling else list(enumerate(("head", "0", "1", "2")))
                 if read_start:
-                    segments.append((3, f"E3–{read_start - 1}"))
+                    segments.append((3, f"staged GET E1–{read_start - 1}" if read_only else f"E3–{read_start - 1}"))
                 for segment, label in segments:
                     timing = 4 if read_start and segment == 3 else 2 * segment
                     cursor, end = map(int, rec[timing:timing + 2])
@@ -836,10 +874,11 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, f"Wait source {peer} · {label}", entered, ready))
                         cursor = ready
                     if lane < 15:
-                        wait, ready = map(int, raw[STAGES.index("Dispatch"), lane, 34:36])
+                        offset = 34 + 2 * (segment - 1) if read_only and not rolling and segment else 34
+                        wait, ready = map(int, raw[STAGES.index("Dispatch"), lane, offset:offset + 2])
                         if cursor <= wait <= ready <= end:
                             events.append((stage, "Vector", vector, f"Gather {label}", cursor, wait))
-                            events.append((stage, "Vector", vector, "Quiet GET", wait, ready))
+                            events.append((stage, "Vector", vector, "Wait GET" if read_only else "Quiet GET", wait, ready))
                             cursor = ready
                     events.append((stage, "Vector", vector, f"Gather {label}", cursor, end))
             else:
@@ -894,7 +933,8 @@ def decode(path, case, bs, rank):
         if fused_return:
             # Charge the shared fence once. The vector lanes retain the actual
             # routing work performed in parallel with the incoming return.
-            finish = int(raw[STAGES.index("Combine"), :56, 3].min())
+            stage_begin = 2 if raw[STAGES.index("Combine"), 0, 49] else 3
+            finish = int(raw[STAGES.index("Combine"), :56, stage_begin].min())
             combine = (finish, combine[1])
         del bounds["Return quant"]
         bounds.update({"GMM waves": (start, end), "Return quant": (end, tail),
@@ -964,6 +1004,18 @@ def decode(path, case, bs, rank):
             events = split_stream_detail(events, details, raw[STAGES.index("Map")])
         else:
             events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
+    if read_only and waves:
+        for block in range(28):
+            record = raw[STAGES.index("Map"), 2 * block]
+            if not record[15]:
+                continue
+            begin, first, finish, rows, expand, _, done, vector_rows = map(int, record[12:20])
+            if rows != vector_rows or not (begin <= (first or begin) <= finish and expand <= done):
+                raise ValueError(f"Invalid local E0 work on core {block}")
+            events.append(("GMM1", "Vector", 2 * block, "Local E0 weight expansion + DMA", expand, done))
+            if first:
+                events.append(("GMM1", "Cube", block, "Wait local E0 operands", begin, first))
+            events.append(("GMM1", "Cube", block, f"Issue local E0 · {rows} rows + FIX", first or begin, finish))
     if bf16_return:
         # Keep the old stage index in the binary trace, but display the
         # operations actually executed by this kernel.
@@ -1001,13 +1053,13 @@ def activity(stage, label):
         return "transfer"
     if label.startswith("Drain"):
         return "drain"
-    if label.startswith("Dequant") or label == "Weight producer":
+    if label.startswith(("Dequant", "Local E0 weight")) or label == "Weight producer":
         return "mixed"
     if stage in ("SwiGLU quant", "Return quant") and label.startswith("Part"):
         return "mixed"
     if label.startswith(("Issue", "Part", "TopK")):
         return "compute"
-    if label.startswith("Submit") or stage == "Gather":
+    if label.startswith(("Submit", "GET ")) or stage == "Gather":
         return "transfer"
     return "scope"
 
