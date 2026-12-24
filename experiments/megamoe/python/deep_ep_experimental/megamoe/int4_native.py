@@ -38,6 +38,8 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256, bf16_return=F
         if bf16_return or not (urma and fused):
             raise ValueError("Grouped INT8 return requires fused URMA and a single return format")
         flags.append("-DDEEPEP_LIQUID_GROUP_RETURN=1")
+        if os.getenv("DEEPEP_EP16_BLOCK_PIPELINE") == "1":
+            flags.append("-DDEEPEP_EP16_BLOCK_PIPELINE=1")
     if bf16_return:
         if not (urma and fused):
             raise ValueError("BF16 return requires fused URMA")

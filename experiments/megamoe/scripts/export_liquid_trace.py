@@ -407,6 +407,45 @@ def split_stream_detail(events, records, maps):
     return result
 
 
+def decode_blocks(events, stage, lane, rec, routes, count, rank, details):
+    """Decode per-block issue intervals. Block IDs can span the same expert."""
+    worker = lane - 56 if stage == "Return quant" else lane
+    vector = 2 * worker + 1
+    for block in range(min(count, 42)):
+        offset = 3 + 4 * block
+        start, ready, finish, posted = map(int, rec[offset:offset + 4])
+        if not start and stage in GMM:
+            continue
+        label = f"B{block} · E{int(routes[offset + 2])}"
+        if not rec[0] <= start <= ready <= rec[1]:
+            raise ValueError(f"Invalid {stage} {label} on lane {lane}")
+        if stage == "Gather":
+            events.append((stage, "Vector", vector, f"GET {label}", start, ready))
+        elif stage == "SwiGLU quant":
+            if details is not None and block < 24:
+                slot = 512 + 24 * block
+                queued, release = map(int, details[worker, slot:slot + 2])
+                if not start <= queued <= release <= ready:
+                    raise ValueError(f"Invalid activation wait {label}")
+                events.append((stage, "Vector", vector, f"Prefetch {label}", start, queued))
+                events.append((stage, "Vector", vector, f"Wait FIX {label}", queued, release))
+                start = release
+            events.append((stage, "Vector", vector, f"Part + DMA {label}", start, ready))
+        elif stage == "Return quant":
+            events.append((stage, "Vector", vector, f"Wait FIX {label}", start, ready))
+            events.append((stage, "Vector", vector, f"Part + DMA + join {label}", ready, finish))
+            if posted:
+                peer = worker + int(worker >= rank)
+                events.append(("Return", "Vector", vector, f"Submit {label} · peer {peer}", finish, posted))
+                events.append(("Return", "Peer", peer, f"Submit {label}", finish, posted))
+        elif lane < 28:
+            dependency = "input" if stage == "GMM1" else "SwiGLU"
+            events.append((stage, "Cube", lane, f"Wait {dependency} {label}", start, ready))
+            events.append((stage, "Cube", lane, f"Issue {label}", ready, finish))
+        else:
+            events.append((stage, "Vector", lane - 28, f"Dequant + DMA {label}", start, finish))
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     size = len(STAGES) * 84 * 192
@@ -425,13 +464,17 @@ def decode(path, case, bs, rank):
     activation = raw[STAGES.index("SwiGLU quant")]
     # One short MIX uses both lanes for weights. Only AIV1 runs SwiGLU,
     # concurrently with AIV0 priming the next projection.
-    short_mix = activation[0, 2] == 1
+    blocked = activation[0, 191] == 1
+    details = None
+    if blocked and len(words) > size:
+        details = words[size:size + 28 * 5824].reshape(28, 5824)
+    short_mix = not blocked and activation[0, 2] == 1
     parts = 0 if short_mix else int(activation[0, 2])
     if short_mix and not np.all(activation[:28, 2] == 1):
         raise ValueError(f"{path}: inconsistent short MIX markers")
-    stream = parts == 24
+    stream = blocked or parts == 24
     waves = parts == 4 or stream
-    if parts and (parts not in (4, 8, 24) or not np.all(activation[:28, 2] == parts)):
+    if parts and ((not blocked and parts not in (4, 8, 24)) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     read_only = int(raw[STAGES.index("Dispatch"), 0, 40]) in (1, 2)
     short_get = read_only and raw[STAGES.index("GMM1"), 0, 180] == 7 and stream
@@ -445,7 +488,7 @@ def decode(path, case, bs, rank):
     fold_label = "TopK G64 decode + peer fold" if return_mode == 2 else "TopK BF16 peer fold"
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
-    inline_return = stream and bool(return_quant[56, 95])
+    inline_return = blocked or (stream and bool(return_quant[56, 95]))
     read_start = int(raw[STAGES.index("GMM1"), 0, 177]) if inline_return else 0
     return_parts = raw[STAGES.index("Return"), :15, 5]
     early_return = bool(return_quant[56:, 0].any())
@@ -510,7 +553,10 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if return_mode in (1, 2) and fused_return and stage == "Combine":
+            if blocked and (stage in GMM or stage in ("Gather", "SwiGLU quant") or
+                            (stage == "Return quant" and lane >= 56)):
+                decode_blocks(events, stage, lane, rec, raw[STAGES.index("Gather"), 0], parts, rank, details)
+            elif return_mode in (1, 2) and fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[[2, 3, 7, 8]]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: invalid ordered reduction on AIV {lane}")
@@ -565,6 +611,8 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Map" and rec[8] and not rec[5]:
                 peer = lane // 2 + int(lane // 2 >= rank)
                 label = "Wait source + GET header + submit GET E0–2" if read_only else "Wait prefix"
+                if blocked:
+                    label = "Wait source + GET header, token IDs and scales"
                 events.append(("Dispatch", "Vector", lane, f"{label} · peer {peer}", int(rec[8]), int(rec[9])))
                 if read_only and rec[20]:
                     events.append((stage, "Vector", lane, "Enqueue row map", start, int(rec[20])))
@@ -573,7 +621,7 @@ def decode(path, case, bs, rank):
                 else:
                     events.append((stage, "Vector", lane, "Build row map", start, stop))
             elif waves and stage == "Map" and rec[6] and not rec[5]:
-                if len(words) == size or not stream:
+                if blocked or len(words) == size or not stream:
                     events.append(("GMM1", "Vector", lane, "Dequant preload to L1", start, int(rec[10]) or stop))
                 if rec[10]:
                     peer = lane // 2 + int(lane // 2 >= rank)
@@ -601,7 +649,7 @@ def decode(path, case, bs, rank):
                     ticks = [start, int(rec[2]), stop]
                     names = ("Setup" if inline_return else "Submit E23" if stream else "Submit cut 3", "Exit")
                     if inline_return:
-                        names = ("After E23", "Exit")
+                        names = ("After last block" if blocked else "After E23", "Exit")
                 for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Peer", peer, label, left, right))
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
