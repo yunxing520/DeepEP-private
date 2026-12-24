@@ -71,6 +71,28 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 
 constexpr int singleExpertStreamDisabled = 1 << 30;
 
+// Cut the last FC2 wave at an existing M tile boundary. Limit this to
+// skewed ranks with enough work on both sides of the cut to overlap.
+__aicore__ inline int TailFrontier(__gm__ int64_t* ends, int experts, int begin, bool merged)
+{
+    const int rows = ends[experts - 1];
+    if (!merged || experts != 24 || rows - begin < 3 * tile ||
+        begin >= ends[18] || ends[0] * 3 < rows) return 0;
+    const int target = begin + (rows - begin) * 43 / 100;
+    int first = begin;
+    for (int e = 0; e < experts; ++e) {
+        const int end = ends[e];
+        if (end <= begin) continue;
+        if (end > target) {
+            const int point = first + (target - first + tile - 1) / tile * tile;
+            const int cut = point < end ? point : end;
+            return cut < rows && cut > begin ? cut : 0;
+        }
+        first = end;
+    }
+    return 0;
+}
+
 __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
     // BuildMap supplies the common prefix, including locally packed rows.
@@ -715,7 +737,7 @@ template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
     uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false,
-    __gm__ int32_t* localPrefix = nullptr)
+    __gm__ int32_t* localPrefix = nullptr, int tailFrontier = 0)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -809,7 +831,11 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     for (int outer = first.expert; outer < experts && begin < last.row; ++outer) {
         // Short projections can jump directly to the next nonempty expert.
         if (activeExperts) outer = activeExperts[begin];
-        const uint32_t end = linear || ends[outer] >= last.row ? last.row : ends[outer];
+        const uint32_t stop = linear || ends[outer] >= last.row ? last.row : ends[outer];
+        uint32_t end = stop;
+        if constexpr (pass == Pass::Down) {
+            if (begin < tailFrontier && tailFrontier < end) end = tailFrontier;
+        }
         const uint32_t rowTiles = (end - begin + tile - 1) / tile;
         const uint32_t tasks = linear ? stopTask : rowTiles * columns;
         for (; task < tasks; task += taskStride) {
@@ -844,6 +870,13 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #endif
         }
         task -= tasks;
+        if constexpr (pass == Pass::Down) {
+#ifdef __DAV_C310_CUBE__
+            if (tailFrontier && end == tailFrontier) PublishProjection(downFlag + parts - 1);
+#endif
+            // Continue the same expert after the published M tiles.
+            if (end < stop) --outer;
+        }
         begin = end;
     }
 #ifdef __DAV_C310_VEC__

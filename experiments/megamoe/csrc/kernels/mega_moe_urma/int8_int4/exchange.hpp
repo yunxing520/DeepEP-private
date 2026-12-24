@@ -169,12 +169,13 @@ __aicore__ inline int RequiredSignal(Wire w, int peer, int signal)
     return signal == headSignal ? headSignal : middleSignal;
 }
 
-// A wide E1/E2 does not make the E0 fragment useful. Keep those
-// experts in the first packet when E0 cannot fill a meaningful tile.
-__aicore__ inline bool TrimFirstPacket(int stripe, int e0, int slots)
+// Keep lightly loaded packets contiguous. A heavy expert in the
+// launch group releases the bounded E0 head before the rest is posted.
+__aicore__ inline bool TrimFirstPacket(int stripe, int e0, int e1, int e2, int slots)
 {
-    return stripe > minHeadRows && stripe > slots / gmm::headLoadDivisor &&
-           (e0 > firstRowsPerSource || (e0 > slots / gmm::headLoadDivisor));
+    const int limit = slots / gmm::headLoadDivisor;
+    return stripe > minHeadRows && stripe > limit &&
+           (e0 > firstRowsPerSource || e0 > limit || e1 > limit || e2 > limit);
 }
 
 // A merged prefix is published only after all SIMT writers have retired.
@@ -220,7 +221,9 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     const int stripe = ReadGmBypassDCache(ends + begin + prefixExperts - 1) - first;
     int head = stripe;
     const int e0 = ReadGmBypassDCache(ends + begin) - first;
-    const bool hot = pull ? TrimFirstPacket(stripe, e0, w.slots) : stripe > w.slots / gmm::headLoadDivisor;
+    const int e1 = pull ? ReadGmBypassDCache(ends + begin + 1) - first - e0 : 0;
+    const bool hot = pull ? TrimFirstPacket(stripe, e0, e1, stripe - e0 - e1, w.slots)
+                          : stripe > w.slots / gmm::headLoadDivisor;
     if (hot) head = e0 < firstRowsPerSource ? e0 : firstRowsPerSource;
     const int target = w.Inbox() + w.rank * w.slots * w.width;
     if (packing) asc_sync_inter_wait(PIPE_S, 1);
@@ -1235,12 +1238,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         if (slots > StandaloneSlots(local) && slot == 0 && e == local / gmm::headDivisor) {
             const bool wasTrimmed = part > slots / gmm::headLoadDivisor &&
                                     (merged ? part > minHeadRows : lane != rank);
-            int e0 = 0;
+            int e0 = 0, e1 = 0;
             if (lane < 16) {
                 auto* source = lane == rank ? selfEnds : summaries + (lane - (merged && lane > rank)) * stride;
                 e0 = source[base] - (base ? source[base - 1] : 0);
+                if (merged) e1 = source[base + 1] - source[base];
             }
-            const bool trimmed = merged ? (wasTrimmed && (e0 > firstRowsPerSource || (e0 > slots / gmm::headLoadDivisor))) : wasTrimmed;
+            const int limit = slots / gmm::headLoadDivisor;
+            const bool trimmed = wasTrimmed && (!merged || e0 > firstRowsPerSource || e0 > limit ||
+                                                e1 > limit || part - e0 - e1 > limit);
             const int anyTrimmed = Simt::WarpReduceAddSync(static_cast<int>(trimmed));
             const auto hasLocalPrologue = Simt::WarpReduceAddSync(static_cast<int>(merged && wasTrimmed));
             const int firstExpert = e0 < firstRowsPerSource ? e0 : firstRowsPerSource;
@@ -1713,7 +1719,9 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
             LIQUID_TRACE_MARK(2);
             return 0;
         }
-        const int first = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
+        const int third = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row;
+        const int front = gmm::TailFrontier(groups, w.local, third, w.merged);
+        const int first = front ? front : third;
         if (owner < 15) {
             sender.Init(base, w, owner);
             total = ReadGmBypassDCache(sender.prefix + sender.begin + w.local - 1) - sender.first;
@@ -2826,7 +2834,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 const int start = ReadGmBypassDCache(prefix + peerBase + launchExperts - 1);
                 const int stripe = start - peerBegin;
                 const int e0 = ReadGmBypassDCache(prefix + peerBase) - peerBegin;
-                if (!TrimFirstPacket(stripe, e0, w.slots)) {
+                const int e1 = ReadGmBypassDCache(prefix + peerBase + 1) - peerBegin - e0;
+                if (!TrimFirstPacket(stripe, e0, e1, stripe - e0 - e1, w.slots)) {
                     const int stop = ReadGmBypassDCache(prefix + peerBase + pushedExperts - 1);
                     const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
                     const int target = w.Inbox() + (w.rank * w.slots + start - peerBegin) * w.width;
@@ -2899,6 +2908,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
     const bool stream = ExpertStream(ends, experts, w.merged);
+    const int tailFrontier = !stream ? TailFrontier(ends, experts, cuts[parts - 1].row, w.merged) : 0;
 #ifdef __DAV_C310_CUBE__
     // The fallback discards the speculative column and returns its
     // five L1 credits. The weight producer also reclaims the UB inputs.
@@ -3173,11 +3183,42 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 LIQUID_TRACE_MARK(13 + 2 * previous);
             }
         }
+        if (tailFrontier) {
+#ifdef DEEPEP_LIQUID_TRACE
+            auto* last = trace + (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker)
+                              * TraceSpan::words;
+            asc_store_dev(last + 24, asc_get_system_cycle());
+#endif
+            WaitProjection<true>(downFlag + parts - 1);
+#ifdef DEEPEP_LIQUID_TRACE
+            asc_store_dev(last + 25, asc_get_system_cycle());
+#endif
+            row_quant::ReturnRowsPipelined<true>(dot, downChannels, scales, expertIds, txQ, txS,
+                index, cuts[parts - 1].row, tailFrontier, k, worker, workers);
+#ifdef DEEPEP_LIQUID_TRACE
+            asc_store_dev(last + 26, asc_get_system_cycle());
+#endif
+            asc_sync_inter_arrive(PIPE_MTE3, sendFlag + parts - 1);
+            asc_sync_inter_wait(PIPE_S, sendFlag + parts - 1);
+            if (worker < 15) {
+                const int limit = ReturnPrefix(sender.prefix, expertIds, index, sender.first,
+                    sender.begin, sender.peer, w.slots, tailFrontier, w.merged);
+#ifdef DEEPEP_LIQUID_TRACE
+                asc_store_dev(last + 27, asc_get_system_cycle());
+#endif
+                sender.Post(base, w, txQ, limit);
+                sender.PostProgress(base, w, txS, limit);
+#ifdef DEEPEP_LIQUID_TRACE
+                asc_store_dev(last + 28, asc_get_system_cycle());
+#endif
+            }
+        }
         return;
     }
     // Only a shared third return needs this AIV0 to publish rows.
     // Post the empty contributions now and consume the events after
     // feeding weights. This keeps weight production off the wait path.
+    if (tailFrontier) asc_sync_inter_arrive(PIPE_MTE3, sendFlag + parts - 1);
     if (!stream && split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
     const int emptyEnd = stream ? gatherFlag + readGroups : sendFlag + (shareReturn ? sharedWave : parts - 1);
     for (int flag = fusedDispatch ? headFlag + 1 : headFlag; flag < emptyEnd; ++flag)
@@ -3252,7 +3293,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         if (wave >= lead) {
             const int ready = wave - lead;
             RunGmm<banks, Pass::Down>(reduce, ends, dot, experts, cuts[ready], cuts[ready + 1],
-                                  ready, sequence LIQUID_TRACE_ARG, nullptr, linear);
+                                  ready, sequence LIQUID_TRACE_ARG, nullptr, linear, nullptr,
+                                  ready == parts - 1 ? tailFrontier : 0);
         }
     }
 #ifdef __DAV_C310_VEC__
@@ -3268,6 +3310,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
     for (int flag = headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_wait(PIPE_MTE3, flag);
+    if (tailFrontier) asc_sync_inter_wait(PIPE_MTE3, sendFlag + parts - 1);
     if (split) asc_sync_inter_wait(PIPE_MTE3, packetFlag);
     WaitProjection(downFlag + sharedWave);
     if (shareReturn) {

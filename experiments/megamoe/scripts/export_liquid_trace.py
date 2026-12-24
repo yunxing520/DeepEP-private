@@ -776,6 +776,21 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, "Wait quant", end, submitted))
                         events.append(("Return", "Vector", vector, f"Submit cut {wave} · peer {peer}", submitted, sent))
                         events.append(("Return", "Peer", peer, f"Submit cut {wave}", submitted, sent))
+                if returning and rec[24]:
+                    # The final FC2 prefix can finish while the Cube runs the suffix.
+                    wait, ready, end, submit, sent = map(int, rec[24:29])
+                    if not 0 < wait <= ready <= end:
+                        raise ValueError(f"{path}: invalid early last-wave return on AIV {vector}")
+                    events.append((stage, "Vector", vector, "Wait FIX, final-wave prefix", wait, ready))
+                    events.append((stage, "Vector", vector, "Part 3a", ready, end))
+                    if submit:
+                        owner = lane - 56
+                        peer = owner + int(owner >= rank)
+                        if not end <= submit <= sent:
+                            raise ValueError(f"{path}: invalid early last-wave submit on AIV {vector}")
+                        events.append((stage, "Vector", vector, "Wait quant", end, submit))
+                        events.append(("Return", "Vector", vector, f"Submit cut 3a · peer {peer}", submit, sent))
+                        events.append(("Return", "Peer", peer, "Submit cut 3a", submit, sent))
             elif waves and stage == "Return quant":
                 label = "Part E23" if stream else ("Part + MTE return 3" if direct else "Part 3")
                 if inline_return:
@@ -1024,7 +1039,8 @@ def decode(path, case, bs, rank):
             stride = (5824 if return_quant[56, 110] == 5824 else 5056) if inline_return else 4928
             details = words[size:size + 28 * stride].reshape(28, stride)
             events = split_stream_detail(events, details, raw[STAGES.index("Map")])
-        else:
+        elif not return_quant[56, 108]:
+            # Old in-band samples predate tail-lane metadata in words 108–110.
             events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
     if waves and raw[STAGES.index("Map"), 1, 22]:
         for block in range(28):
