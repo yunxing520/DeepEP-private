@@ -232,8 +232,15 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
                 target + head * w.width, codes + (first + head) * w.width, (e0 - head) * w.width);
         }
         const int stop = ReadGmBypassDCache(ends + begin + pushedExperts - 1) - first;
-        PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, middleSignal, sequence,
-            target + e0 * w.width, codes + (first + e0) * w.width, (stop - e0) * w.width);
+        // Order the middle packet behind a separate E0 suffix. A peer
+        // with little E0 traffic can retain the original relaxed posting.
+        if (e0 > head || e0 > w.slots / gmm::headLoadDivisor) {
+            PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, middleSignal, sequence,
+                target + e0 * w.width, codes + (first + e0) * w.width, (stop - e0) * w.width);
+        } else {
+            PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
+                target + e0 * w.width, codes + (first + e0) * w.width, (stop - e0) * w.width);
+        }
     } else if (!pull) {
         const int middleEnd = gmm::MiddleExperts(w.local);
         const int middle = ReadGmBypassDCache(ends + begin + middleEnd - 1) - first;
