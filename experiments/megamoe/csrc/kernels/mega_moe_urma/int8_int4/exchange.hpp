@@ -240,7 +240,7 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
 #endif
     LIQUID_TRACE_MARK(3);
     // In merged mode the MIX prefix owners acquire this header while
-    // AIV0 feeds the first four L1 slots. Standalone Map still needs it.
+    // AIV0 feeds the first five L1 slots. Standalone Map still needs it.
     if (!packing) MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + prefixSignal, sequence);
     LIQUID_TRACE_MARK(4);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2470,7 +2470,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     const int workers = get_block_num();
     // In the merged path the preceding RoutePack kernel has published the
     // complete INT8 stripe and the source headers. Overlap dispatch and the
-    // first four L1 weight tiles in parallel on the two vector subblocks.
+    // first five L1 weight tiles in parallel on the two vector subblocks.
     const bool fusedDispatch = w.merged && experts == 24 && w.slots == 448 * 8;
 #ifdef __DAV_C310_VEC__
     if (get_subblockid() == 0) OpenRing<banks, true>();
@@ -2522,14 +2522,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* detail = Detail(trace, worker);
 #endif
-            for (uint32_t i = 0; i < primedHalves; ++i) {
+            for (uint32_t i = 0; i < primedHalves + ahead; ++i) {
                 LoadWeight<banks, true>(packed, params, first + i / 2, i, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 if (i >= ahead) {
                     Produce<banks, true>(i - ahead LIQUID_SAMPLE_ARG(detail + i - ahead)
                         LIQUID_SAMPLE_ARG(column % 10 == 0 && i == ahead));
                 }
             }
-            FinishWeights<banks, true>(0, primedHalves LIQUID_SAMPLE_ARG(detail));
 #ifdef DEEPEP_LIQUID_TRACE
             asc_store_dev(timer.record + 6, static_cast<int64_t>(primedHalves));
 #endif
@@ -2561,7 +2560,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                        prefix, index, w, 0, HeadRows(ends, experts), worker, workers, base, headSignal, 0 LIQUID_TRACE_ARG);
             PublishInput(headFlag);
         } else {
-            // The first four L1 tiles are resident. The matching AIV1 is
+            // The first five L1 tiles are resident. The matching AIV1 is
             // gathering E0..2. Start E6..10 on this idle weight lane.
             if (worker < 15) {
                 AscendC::InitSocState();
@@ -2582,8 +2581,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
     const bool stream = ExpertStream(ends, experts, w.slots, w.merged);
 #ifdef __DAV_C310_CUBE__
-    // On a different expert layout the speculative columns cannot be
-    // consumed. Return all four credits before running the generic path.
+    // The fallback discards the speculative column and returns its
+    // five L1 credits. The weight producer also reclaims the UB inputs.
     if (fusedDispatch && !stream) {
         for (uint32_t slot = 0; slot < primedHalves / 2; ++slot) {
             asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, slot));
@@ -2593,6 +2592,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     }
 #endif
 #ifdef __DAV_C310_VEC__
+    if (fusedDispatch && !stream && get_subblockid() == 0) {
+        for (uint32_t i = 0; i < primedReads; ++i) {
+            const uint32_t bank = (primedHalves + i) % inputBanks<banks, true>;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
+        }
+    }
     // Send the first complete experts of the second wave before quantizing
     // its remaining rows. Empty experts still advance the same event.
     constexpr int earlyEnd = 12;

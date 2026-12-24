@@ -147,23 +147,14 @@ __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* out
         for (uint16_t j = 0; j < groups; ++j) {
             LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta[j], params + j * tile, metadata);
             LoadAlign<uint8_t, LoadDist::DIST_NORM>(packed[j], input + j * planeBytes, row);
-        }
-#pragma unroll
-        for (uint16_t j = 0; j < groups; ++j) {
             And(step[j], meta[j], byteMask, pairs);
             AscendC::Reg::Gather(reinterpret_cast<RegTensor<uint8_t>&>(first[j]),
                 reinterpret_cast<RegTensor<uint8_t>&>(meta[j]), reinterpret_cast<RegTensor<uint8_t>&>(permutation));
             second[j] = first[j];
             And(low[j], packed[j], nibbles, bytes);
             ShiftRights(high[j], packed[j], int16_t(4), bytes);
-        }
-#pragma unroll
-        for (uint16_t j = 0; j < groups; ++j) {
             MulAddDst(first[j], reinterpret_cast<RegTensor<uint16_t>&>(low[j]), step[j], pairs);
             MulAddDst(second[j], reinterpret_cast<RegTensor<uint16_t>&>(high[j]), step[j], pairs);
-        }
-#pragma unroll
-        for (uint16_t j = 0; j < groups; ++j) {
             Xor(first[j], first[j], signBits, pairs);
             Xor(second[j], second[j], signBits, pairs);
             auto* dst = output + j * 2 * planeBytes;
@@ -437,7 +428,12 @@ constexpr int streamExperts = 24;
 // the second uses the remaining eight AIV0s and twelve activation lanes.
 constexpr int tailLanes = 20;
 constexpr int tailFlag = 15;
-constexpr uint32_t primedHalves = 8;
+constexpr uint32_t primedHalves = 2 * stages;
+// After the last L1 write, the next three K128 reads are pending in UB.
+// Their original MTE2_V events carry over into the first FC1 column.
+constexpr uint32_t primedReads = inputBanks<3, true> - 1;
+static_assert(inputBanks<2, true> == inputBanks<3, true>);
+static_assert(primedHalves + primedReads < 2 * (3840 / tile));
 static_assert(3 * stages <= tailFlag && tailFlag < 16);
 static_assert(primedHalves % 2 == 0 && primedHalves <= 2 * stages);
 // AIV inter-core flags 0..5 belong to dispatch. Keep the activation
@@ -447,9 +443,9 @@ constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
 // E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
-// FC1 advances by ten lanes per step. For the first twelve FC2 experts
-// favor the previous FC1 lanes. Then assign the least loaded idle lanes
-// first, charging peer owners one extra column for the FC2-only steps.
+// FC1 advances by ten lanes per step. Retain the existing FC2 schedule
+// through expert 13. Then assign the least loaded idle lanes first,
+// charging peer owners one extra column for the FC2-only steps.
 // Each block still handles 190 or 195 K tiles.
 constexpr int firstUpLane = 18;
 constexpr int rotation = 28 - firstUpLane;
@@ -458,8 +454,8 @@ __aicore__ inline int DownColumn(int expert, int lane)
     constexpr uint32_t owners[streamExperts] = {
         0xff1f003, 0x7c00ffc, 0x03ff1f0, 0xfc7c00f, 0x8003fff, 0x0ffcec0,
         0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003ff3b, 0xffc7c00,
-        0x3b003ff, 0x003fdfc, 0xfeff000, 0x1c00fff, 0x00bfff0, 0xe3fc00f,
-        0xf003ff1, 0x01fffc0, 0xfe3a3c0, 0x0fffe00, 0x003ffce, 0xffe000f
+        0x3b003ff, 0x003fdfc, 0xfeff000, 0x1c00fff, 0x01fffc0, 0xeebc00f,
+        0xf003ff1, 0x01fffc0, 0xf23afc0, 0x0fff206, 0x003fff8, 0xffe000f
     };
     const uint32_t bit = 1U << lane;
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
@@ -490,7 +486,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // only needs its sequence number to complete the UB-to-L1 copy.
     const uint32_t firstHalf = sequence * halves;
     // A primed input is already in L1, with its original slot and sequence.
-    const uint32_t skip = single && firstHalf == 0 ? firstPending : 0;
+    const uint32_t skip = single && firstHalf == 0 && firstPending ? firstPending + ahead : 0;
 #pragma unroll 2
     for (uint32_t p = skip; p < groups * halves; ++p) {
         const uint32_t current = firstHalf + p;

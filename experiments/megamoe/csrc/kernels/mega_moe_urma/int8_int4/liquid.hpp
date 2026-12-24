@@ -236,7 +236,7 @@ __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* 
 
 // Preserve compensated scale calculation for every row. Only the return
 // projection guarantees BF16-rounded inputs to the encoding step.
-template <bool bf16 = false>
+template <bool bf16 = false, bool projection = false>
 __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                   RegTensor<float>& maximum, MaskReg& mask, uint16_t vectors)
 {
@@ -292,15 +292,21 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
             MulAddDst(v, ratio, negative, mask);
             MulAddDst(ratio, v, reciprocal, mask);
         }
-        Maxs(ratio, ratio, -127.0f, mask);
-        Mins(ratio, ratio, 127.0f, mask);
+        // Projection peaks are computed over the same FP32 values being
+        // encoded, with a 1e-12 floor. For finite rows |v / scale| <= 127
+        // up to FP32 rounding and the 2^-21 tie correction above. Both
+        // are far below the half-unit margin to the next integer.
+        if constexpr (!projection) {
+            Maxs(ratio, ratio, -127.0f, mask);
+            Mins(ratio, ratio, 127.0f, mask);
+        }
         Cast<int32_t, float, toInteger>(code, ratio, mask);
-        // Each clamped int32 lane already has the wanted signed byte at offset zero.
+        // Each rounded int32 lane has the wanted signed byte at offset zero.
         StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(codes + i * 64, reinterpret_cast<RegTensor<int8_t>&>(code), mask);
     }
 }
 
-template <int stage>
+template <int stage, bool expertStream = false>
 __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* channels, __ubuf__ float* smooth,
                                    __ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                    float rowScale, uint16_t vectors)
@@ -337,7 +343,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
         Abs(magnitude, v, mask);
         Max(maximum, maximum, magnitude, mask);
     }
-    Encode<stage == Return>(values, codes, scales, maximum, mask, vectors);
+    Encode<stage == Return, expertStream>(values, codes, scales, maximum, mask, vectors);
 }
 #endif
 
@@ -423,7 +429,7 @@ __aicore__ inline void ReturnRowsPipelined(
             if (probe) FinishVector();
             const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
-            ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
+            ProjectRow<Return, oneExpert>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
                 reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
@@ -529,7 +535,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
             if (probe) FinishVector();
             const int64_t issuedAt = asc_get_system_cycle();
 #endif
-            ProjectRow<Activation>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
+            ProjectRow<Activation, true>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
                 reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(smoothRow.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(scratch),

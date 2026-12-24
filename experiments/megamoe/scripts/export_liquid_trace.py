@@ -345,7 +345,7 @@ def split_stream_detail(events, records, maps):
             jobs = pending[block]
             count = 30 if stage == "GMM1" else 10
             jobs.extend((stage, expert, half) for half in range(count))
-            if not offsets[block] and maps[vector, 6] == 8 and not maps[vector, 5]:
+            if not offsets[block] and maps[vector, 6] in (8, 10) and not maps[vector, 5]:
                 warm = int(maps[vector, 6])
                 left, right = map(int, maps[vector, :2])
                 weights(block, jobs[:warm], left, int(maps[vector, 10]) or right)
