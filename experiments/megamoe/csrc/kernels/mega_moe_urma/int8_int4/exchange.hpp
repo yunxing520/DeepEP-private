@@ -15,7 +15,8 @@ constexpr int firstRowsPerSource = 112;
 // Only the static path switches to the four-wave protocol.
 __host__ __aicore__ constexpr inline int StandaloneSlots(int local)
 {
-    return (local == 24 ? 24 : 80) * 8;
+    if (local != 24) return 80 * 8;
+    return (groupK == 64 ? 16 : 24) * 8;
 }
 
 extern "C" int liquid_standalone_slots(int local)

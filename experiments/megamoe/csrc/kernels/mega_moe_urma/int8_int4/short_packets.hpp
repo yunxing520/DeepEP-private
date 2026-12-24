@@ -3,6 +3,7 @@
 // Short EP16 G64: distribute INT8 inputs, IDs and weights, perform both
 // projections, reduce in local expert order, send one weighted INT8 packet
 // per source token and destination rank, then fold peers in rank order.
+#include <type_traits>
 #include "liquid.hpp"
 #include "liquid_gmm.hpp"
 #include "exchange.hpp"
@@ -16,8 +17,24 @@ extern "C" void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smo
 }
 
 #ifdef __DAV_C310_VEC__
+// Keep SIMT indices, counters and hit lists within the first 8 KiB of UB.
+// Valid expert IDs (0..383) and the mask (-1) fit in a signed halfword.
 template <int bs>
-__simt_callee__ inline void SlotMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inbox, __gm__ int64_t* ends,
+using MapId = std::conditional_t<(bs > 10), int16_t, int32_t>;
+
+__simd_vf__ inline void PackMapIds(__ubuf__ int32_t* src, __ubuf__ int16_t* dst, uint16_t vectors)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<int32_t, MaskPattern::ALL>();
+    for (uint16_t v = 0; v < vectors; ++v) {
+        RegTensor<int32_t> words;
+        LoadAlign(words, src + 64 * v);
+        StoreAlign<int16_t, StoreDist::DIST_PACK_B32>(dst + 64 * v, reinterpret_cast<RegTensor<int16_t>&>(words), mask);
+    }
+}
+
+template <int bs>
+__simt_callee__ inline void SlotMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inbox, __gm__ int64_t* ends,
                                     __gm__ int32_t* map, __gm__ int32_t* experts, __gm__ int32_t* stats,
                                     __gm__ int8_t* q, __gm__ float* scales, int rank, int physical)
 {
@@ -66,7 +83,7 @@ __simt_callee__ inline void SlotMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inbox
 }
 
 template <int bs>
-__simt_callee__ inline void ExpertMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inbox, __gm__ int64_t* ends,
+__simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inbox, __gm__ int64_t* ends,
                                       __gm__ int32_t* map, __gm__ int32_t* experts, __gm__ int32_t* stats,
                                       __gm__ int8_t* q, __gm__ float* scales, int rank, int physical)
 {
@@ -74,9 +91,10 @@ __simt_callee__ inline void ExpertMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inb
     constexpr int chunks = (total + 255) / 256;
     const int tid = Simt::GetThreadIdx<0>(), lane = tid % 32, warp = tid / 32, block = physical;
     const int e = block % 24, key = rank * 24 + e;
-    auto* partial = ids + total;
+    auto* partial = reinterpret_cast<__ubuf__ int32_t*>(ids + total);
     auto* hits = reinterpret_cast<__ubuf__ uint16_t*>(partial + 16);
-    static_assert(total * 6 + 64 <= 8192);
+    // ExpertMap runs only for ranks with at most slots * 5 / 4 hits.
+    static_assert(total * sizeof(MapId<bs>) + 64 + slots * 5 / 4 * sizeof(uint16_t) <= 8192);
     uint32_t masks[chunks];
     int lower = 0, count = 0;
 #pragma unroll
@@ -132,7 +150,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inb
 }
 
 template <int bs>
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ int32_t* ids, __gm__ uint8_t* inbox,
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inbox,
                                                                   __gm__ int64_t* ends, __gm__ int32_t* map,
                                                                   __gm__ int32_t* experts, __gm__ int32_t* stats,
                                                                   __gm__ int8_t* q, __gm__ float* scales, int rank,
@@ -147,7 +165,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ int32
 #pragma unroll
         for (int i = tid; i < 16 * bs * 8; i += threads) local += (ids[i] >= rank * 24 && ids[i] < (rank + 1) * 24);
         int partial = Simt::WarpReduceAddSync(local);
-        auto* count = ids + 16 * bs * 8;
+        auto* count = reinterpret_cast<__ubuf__ int32_t*>(ids + 16 * bs * 8);
         if (!lane) count[warp] = partial;
         Simt::ThreadBarrier();
         int rows = Simt::WarpReduceAddSync(lane < 8 ? count[lane] : 0);
@@ -264,14 +282,20 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
     asc_store_dev(timer.record + 2, static_cast<int64_t>(1));  // gather happens during row compaction
 #endif
     if (bs > 1 || block < 19) {
-        LocalTensor<int32_t> table(TPosition::VECCALC, 0, 16 * slots);
+        constexpr int total = 16 * slots;
+        LocalTensor<int32_t> table(TPosition::VECCALC, bs > 10 ? 8192 : 0, total);
         GlobalTensor<int32_t> ids;
         ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base + w.Inbox() + dataSize));
         DataCopyPad(table, ids, {16U, idSize, stride - idSize, 0U, 0U}, {false, 0U, 0U, 0});
         SetFlag<HardEvent::MTE2_V>(0);
         WaitFlag<HardEvent::MTE2_V>(0);
 
-        Simt::VF_CALL<TokenMap<bs>>(Simt::Dim3{threads}, reinterpret_cast<__ubuf__ int32_t*>(table.GetPhyAddr()),
+        auto* compact = reinterpret_cast<__ubuf__ MapId<bs>*>(0);
+        if constexpr (bs > 10) {
+            PackMapIds(reinterpret_cast<__ubuf__ int32_t*>(table.GetPhyAddr()), compact, total / 64);
+            PipeBarrier<PIPE_V>();
+        }
+        Simt::VF_CALL<TokenMap<bs>>(Simt::Dim3{threads}, compact,
                                     base + w.Inbox(), ends, map, expert, stats, q, scales, w.rank, block);
     }
 #endif
@@ -527,7 +551,9 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm
     }
     SyncAll<true>();
     LIQUID_TRACE_SCOPE(TraceStage::Combine, block);
-    const int shards = bs == 1 ? 8 : 5, token = block / shards, shard = block % shards;
+    // Cover every token with the 56 AIVs, including the last partial group.
+    const int shards = bs == 1 ? 8 : (bs <= blocks / 5 ? 5 : blocks / bs);
+    const int token = block / shards, shard = block % shards;
 
     if (token < bs) {
         const int vectors = w.width / 64, col = shard * vectors / shards * 64;
@@ -625,7 +651,7 @@ __aicore__ inline void OwnerActivation(__gm__ int32_t* dot, __gm__ float* channe
 }
 #endif
 
-template <int banks>
+template <int bs, int banks>
 __aicore__ inline void OwnerBody(__gm__ int8_t* x, __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ int64_t* ends,
                                  __gm__ int32_t* dot, __gm__ float* c1, __gm__ float* sx, __gm__ int32_t* experts,
                                  __gm__ float* smooth, __gm__ int8_t* qa, __gm__ float* sa, __gm__ uint8_t* w2,
@@ -688,7 +714,7 @@ __aicore__ inline void OwnerBody(__gm__ int8_t* x, __gm__ uint8_t* w1, __gm__ ui
     asc_sync_intra_wait(PIPE_MTE2, 14);
     SetFlag<HardEvent::MTE2_S>(6);
     WaitFlag<HardEvent::MTE2_S>(6);
-    SendPeerRows<10, 1>(base, w, map, dot, c2, sa, end, get_subblockid(), begin, 2, e);
+    SendPeerRows<bs, 1>(base, w, map, dot, c2, sa, end, get_subblockid(), begin, 2, e);
     SetFlag<HardEvent::MTE3_S>(6);
     WaitFlag<HardEvent::MTE3_S>(6);
 #endif
@@ -733,7 +759,7 @@ __schedmode__(1) __global__ __aicore__
     // Use the current launch's completed local histogram. All local lanes
     // choose the same projection/return protocol even when peer ranks differ.
     bool owned = false;
-    if constexpr (bs == 10) {
+    if constexpr (bs >= 10) {
         int begin = 0, active = 0, peak = 0;
 #pragma unroll 4
         for (int e = 0; e < 24; ++e) {
@@ -748,7 +774,7 @@ __schedmode__(1) __global__ __aicore__
         owned = active >= 22 && peak <= 8 && peak * 24 <= 2 * begin;
     }
     if (owned) {
-        OwnerBody<5>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, w2, p2, base, w, map, c2 LIQUID_TRACE_ARG);
+        OwnerBody<bs, 5>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, w2, p2, base, w, map, c2 LIQUID_TRACE_ARG);
         AscendC::SyncAll<false>();
     } else {
         ShortBody<3840, 1280, (bs > 1 ? 5 : 3), true>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa,
@@ -801,6 +827,12 @@ extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint
         SHORT_BS(8);
         SHORT_BS(9);
         SHORT_BS(10);
+        SHORT_BS(11);
+        SHORT_BS(12);
+        SHORT_BS(13);
+        SHORT_BS(14);
+        SHORT_BS(15);
+        SHORT_BS(16);
     }
 #undef SHORT_BS
 #undef SHORT_LAUNCH

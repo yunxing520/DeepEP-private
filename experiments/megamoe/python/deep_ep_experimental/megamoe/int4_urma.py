@@ -8,20 +8,22 @@ import os
 from .int4_native import LiquidKernels
 from .int4_runtime import SMALL_BATCHES
 
+PACKET_MAX_BS = 16
+
 
 def symmetric_bytes(capacity, hidden, experts):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     size = 4096 + 16 * experts * 4 + 17 * capacity * 8 * (hidden + 4)
     # Direct short returns align the FP32 scale and next W4A8 packet independently.
     if hidden == 3840 and experts == 384:
-        size += 28 * min(capacity, 10) * 8
+        size += 28 * min(capacity, PACKET_MAX_BS) * 8
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
 
 class UrmaKernels(LiquidKernels):
     # Used by cross-checkout benchmark drivers to select the matching reference.
-    packet_batch_sizes = SMALL_BATCHES
+    packet_batch_sizes = range(1, PACKET_MAX_BS + 1)
 
     def __init__(self, *, fused=False, trace=False, group_k=256):
         super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k)

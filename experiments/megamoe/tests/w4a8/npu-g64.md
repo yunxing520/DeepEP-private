@@ -15,13 +15,15 @@ same caller-owned codes and FP32 scales. The BF16 run includes dispatch
 quantization in the comparison. Results include the native library, route
 and golden script fingerprints.
 
-The built-in cases cover BS1 through BS10 balanced and the pinned BS2 through
+The built-in cases cover BS1 through BS16 balanced and the pinned BS2 through
 BS10 P99 routes from the 2026-12-24 ten-metric spec. The --bs argument selects
-a subset; --routes overrides only the BS10 fixture. BS1 P99 cannot satisfy all ten synthetic windows.
+a subset. The --routes option overrides only the BS10 fixture. BS1 P99 cannot
+satisfy all ten synthetic windows. BS11 through BS16 include a synthetic skew
+case for correctness. The performance runs use separately validated P99 routes.
 Add --random-weights --edge-replay to check independent raw expert weights,
 masked and empty tokens, and changing routes on the same graph.
 
-## Live routing in the BS10 short kernel
+## Live routing at BS10 through BS16
 
 Each rank chooses its local projection schedule from the 24 cumulative expert
 counts produced by the current replay's map. When at least 22 experts are
@@ -34,7 +36,9 @@ rank, and participate in the same peer handshakes, including empty edges.
 
 The edge-replay checks include two routes with *identical per-rank totals*:
 one rank-local hotspot per rank, and a mixed case in which eight ranks have
-light experts and eight have one hotspot each. The graph subsequently replays
+light experts and eight have one hotspot each. Another route sends every token to the same
+eight experts on eight different ranks. At BS16 each active expert receives
+256 rows, filling a complete tile. The graph subsequently replays
 the original balanced IDs to catch stale choices or directory entries.
 
-For case3 static G64, BS1–10 dispatch directly to symmetric peer memory via MTE and return each destination-weighted INT8 packet by MTE. The public backend label remains urma_static. BS2–9 use the same exact peer-fold semantics as the endpoint batch sizes; timing this change includes fusion and a different packet layout.
+For case3 static G64, BS1–16 dispatch directly to symmetric peer memory via MTE and return each destination-weighted INT8 packet by MTE. The public backend label remains urma_static.

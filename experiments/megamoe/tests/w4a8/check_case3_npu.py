@@ -16,6 +16,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 
 import deep_ep_experimental.megamoe as api
+from deep_ep_experimental.megamoe.int4_urma import UrmaKernels
 from ep16_reference import G64_PATH, WORLD, digest, load_g64, routes
 from liquid_ep16 import projection
 from npu_g64_reference import independent_pack, reference_npu
@@ -72,7 +73,9 @@ def evaluate(args):
             counts = torch.zeros(local, dtype=torch.int32, device=dev)
             balanced, _ = routes(bs, local, 'balanced')
             cases = [('balanced', balanced)]
-            if bs > 1:
+            if bs > 10:
+                cases.append(('skew', routes(bs, local, 'p99')[0]))
+            elif bs > 1:
                 route_path = args.routes if bs == 10 else Path(__file__).with_name('fixtures')/f'case3-p99-bs{bs}.json'
                 cases.append(('p99', fixture(route_path, bs)))
             if args.edge_replay:
@@ -80,9 +83,9 @@ def evaluate(args):
                 masked[::2, ::2] = -1
                 masked[1::2, :, 1::2] = -1
                 cases.extend([('masked', masked), ('all_empty', torch.full_like(masked, -1))])
-                if bs == 10:
-                    # Keep 80 hits per rank. Only the local expert histogram changes:
-                    # half use 24 light experts and half have one 80-row expert.
+                if bs >= 10:
+                    # Keep BS * 8 hits per rank. Only the local expert histogram changes:
+                    # half use 24 light experts and half have one hot expert.
                     token = torch.arange(WORLD * bs)[:, None]
                     slot = torch.arange(8)[None, :]
                     peer = (token + slot) % WORLD
@@ -90,6 +93,9 @@ def evaluate(args):
                     mixed = (peer*local + torch.where(peer < WORLD//2, light, 0)).reshape(WORLD, bs, 8)
                     concentrated = (peer*local).reshape_as(mixed)
                     cases.extend([('mixed_ranks', mixed), ('equal_rank_totals_hot_expert', concentrated)])
+                    # Each active expert gets 16 * BS rows, up to a full 256-row tile.
+                    hot = (torch.arange(8) * local).expand(WORLD, bs, 8).contiguous()
+                    cases.append(('full_expert', hot))
                 cases.append(('balanced_again', balanced))
             buf.topk_idx[:bs].copy_(balanced[rank])
             kwargs = dict(cumulative_local_expert_recv_stats=counts, x=x if args.input_mode=='bf16' else None)
@@ -130,7 +136,8 @@ def evaluate(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--bs', type=int, choices=range(1, 11), nargs='+', default=list(range(1, 11)))
+    batches = UrmaKernels.packet_batch_sizes
+    p.add_argument('--bs', type=int, choices=batches, nargs='+', default=list(batches))
     p.add_argument('--input-mode', choices=('int8','bf16'), default='int8')
     p.add_argument('--routes', type=Path, default=Path(__file__).with_name('fixtures')/'case3-p99-bs10.json')
     p.add_argument('--random-weights', action='store_true', help='Use independent bytes and scales for every output channel and expert')
