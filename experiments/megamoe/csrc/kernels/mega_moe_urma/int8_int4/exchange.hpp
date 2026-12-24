@@ -2323,7 +2323,6 @@ __aicore__ inline void ReleaseReadGroup(__gm__ uint8_t* base, ReadLane reader, i
 // Dispatch has retired inter-core slot 14 by the time the stream starts.
 // The final pair uses all 28 finished weight lanes and 12 activation lanes.
 constexpr int tailReady = 14;
-constexpr int peerOwners = 16;
 static_assert(tailLanes <= 28);
 __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     __gm__ float* channels, __gm__ float* scales, __gm__ int32_t* expertIds,
@@ -2380,6 +2379,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, ReadLane reader, Wire 
     asc_store_dev(ret.record + 110, static_cast<int64_t>(detailStride));
 #endif
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
+    asc_store_dev(act.record + 190, static_cast<int64_t>(FirstActivationLane(0)));
     asc_store_dev(act.record + 191, static_cast<int64_t>(12));
 #endif
     // The second push uses input slot 0. The weight lane has submitted
@@ -2461,25 +2461,22 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, ReadLane reader, Wire 
         }
         if (step < streamExperts) {
             const int mark = 3 + step * 3;
-#ifdef DEEPEP_LIQUID_TRACE
-            if (step < streamLead || worker >= 16) act.mark(mark);
-#endif
-            // The 15 remote owners plus the local return owner can advance
-            // their QPs as soon as the matching FC2 expert has finished.
-            const int firstWorker = step < streamLead ? 0 : 16;
+            const int firstWorker = FirstActivationLane(step);
             if (worker >= firstWorker) {
 #ifdef DEEPEP_LIQUID_TRACE
+                act.mark(mark);
                 act.mark(mark + 1);
 #endif
                 const int begin = step ? ends[step - 1] : 0;
                 row_quant::ActivateStripe(dot, channels, rowScales, smooth, codes, scales,
                     begin, ends[step], worker - firstWorker, get_block_num() - firstWorker, step,
                     upFlag + step % streamLead,
-                    step + 1 < streamExperts && (step + 1 < streamLead || worker >= peerOwners)
+                    step + 1 < streamExperts && worker >= FirstActivationLane(step + 1)
                     LIQUID_SAMPLE_ARG(Detail(trace, worker) + activationOffset + step * activationWords));
             }
             const int flag = rowFlag + step % rowDepth;
-            if (worker >= firstWorker) asc_sync_inter_arrive(PIPE_MTE3, flag);
+            // Only E4 and later have early arrivals from the return owners.
+            if (step < streamLead || worker >= firstWorker) asc_sync_inter_arrive(PIPE_MTE3, flag);
             asc_sync_inter_wait(PIPE_MTE3, flag);
             if (DownColumn(step, worker) >= 0)
                 asc_sync_intra_arrive(PIPE_MTE3, activationFlag + step % streamLead);

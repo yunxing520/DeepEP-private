@@ -259,7 +259,8 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
         start, ready, end = map(int, rec[mark:mark + 3])
         if returning and rec[108] and expert == 22:
             continue
-        skipped = not returning and rec[191] == 12 and worker < 16 and expert >= 4
+        first_activation = int(rec[190]) if expert < 4 else 16
+        skipped = not returning and rec[191] == 12 and worker < first_activation
         if not start and (skipped or (returning and worker >= 16)):
             continue
         if not end and (skipped or (returning and worker >= 16)):

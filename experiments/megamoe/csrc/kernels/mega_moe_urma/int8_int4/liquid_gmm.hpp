@@ -429,6 +429,14 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merge
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
+constexpr int peerOwners = 16;
+// Keep the 15 remote owners free to submit GETs. The local return owner
+// helps with SwiGLU until the first FC2 result needs quantization.
+__aicore__ inline int FirstActivationLane(int expert)
+{
+    return expert < streamLead ? peerOwners - 1 : peerOwners;
+}
+
 // AIV0 workers 4..16 have no E23 column. Pair them with worker 17
 // while E23 uses the other 14 weight lanes and 12 activation lanes.
 constexpr int tailLanes = 14;
@@ -632,7 +640,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
             if (TailOrder(lane) >= tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
         }
         if (step > 0 && step <= streamExperts)
-            ReleaseExpert(upFlag + (step - 1) % streamLead, step <= streamLead || lane >= 16);
+            ReleaseExpert(upFlag + (step - 1) % streamLead, lane >= FirstActivationLane(step - 1));
 #endif
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
         if (downColumn >= 0) first.mark(mark + 4);
