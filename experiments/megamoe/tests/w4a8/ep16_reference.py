@@ -49,6 +49,14 @@ def routes(bs, local, load):
     experts = WORLD * local
     if load == 'balanced':
         ids = make_ref_balanced_expert_ids(bs, WORLD, experts, TOPK, seed=20261014)
+    elif load == 'p99' and local == 24 and 2 <= bs <= 10:
+        # Official short-batch skew fixtures fix the joint expert and wire
+        # distribution; rerolling TopK from marginal counts changes traffic.
+        import json
+        fixture = json.loads((Path(__file__).with_name('fixtures') / f'case3-p99-bs{bs}.json').read_text())
+        ids = torch.tensor(fixture['global_rows'], dtype=torch.int64).reshape(WORLD, bs, TOPK)
+        if digest(ids) != fixture['route_sha256']:
+            raise ValueError(f'Invalid pinned route for case3 BS{bs} P99')
     else:
         quotas = quotas_for_load(bs, local, load)
         config = RouteConfig(world_size=WORLD, num_logical_experts=experts, slots_per_rank=local,

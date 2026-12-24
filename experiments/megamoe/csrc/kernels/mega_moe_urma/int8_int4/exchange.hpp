@@ -14,7 +14,8 @@ constexpr int shortSlots = 16 * 8;
 // Only the static path switches to the four-wave protocol.
 __host__ __aicore__ constexpr inline int StandaloneSlots(int local)
 {
-    return (local == 24 ? 24 : 80) * 8;
+    if (local != 24) return 80 * 8;
+    return (groupK == 64 ? 16 : 24) * 8;
 }
 
 extern "C" int liquid_standalone_slots(int local)
@@ -2128,15 +2129,14 @@ namespace liquid256::gmm {
 // Short batches already have expert-ordered activations from BuildMap.
 // Both vector lanes expand each weight tile. Between projections AIV1
 // quantizes the activation while AIV0 primes its half of the FC2 ring.
-template <uint32_t width, uint32_t hidden, uint32_t banks>
-__schedmode__(1) __global__ __aicore__ void LiquidShortMix(
-    __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
-    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
-    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
-    __gm__ uint8_t* down, __gm__ uint8_t* downParams, __gm__ float* downChannels,
-    __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int experts LIQUID_TRACE_PARAM)
+template <uint32_t width, uint32_t hidden, uint32_t banks, bool packets = false>
+__aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+                                 __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+                                 __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes,
+                                 __gm__ float* scales, __gm__ int32_t* completion, __gm__ uint8_t* down,
+                                 __gm__ uint8_t* downParams, __gm__ float* downChannels, __gm__ int8_t* txQ,
+                                 __gm__ float* txS, __gm__ int32_t* index, int experts LIQUID_TRACE_PARAM)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
     asc_init();
     const uint32_t worker = get_block_idx();
@@ -2144,6 +2144,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidShortMix(
     const Boundary last{experts, rows};
     Projection up{x, packed, params, 2 * hidden, width, width, worker};
     Projection reduce{codes, down, downParams, width, hidden, width, worker};
+    up.shortPrime = packets;
+    up.smallRank = reduce.smallRank = packets && banks == 5;
     uint32_t sequence = 0;
 #ifdef __DAV_C310_VEC__
     if (worker == 0 && get_subblockid() == 1) AscendC::WriteGmBypassDCache(completion, 0);
@@ -2159,8 +2161,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidShortMix(
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(timer.record + 2, static_cast<int64_t>(1));
 #endif
-        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes,
-            scales, nullptr, 0, rows, hidden, worker, get_block_num(), width);
+        row_quant::ProjectRows<Activation, false, packets>(
+            dot, channels, rowScales, expertIds, smooth, codes, scales, nullptr, 0, rows, hidden, worker,
+            get_block_num(), width);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
         AscendC::AtomicAdd(completion, 1);
@@ -2184,10 +2187,25 @@ __schedmode__(1) __global__ __aicore__ void LiquidShortMix(
 #ifdef __DAV_C310_VEC__
     const int lane = 2 * worker + get_subblockid();
     LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, lane);
-    row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS,
-        index, 0, rows, width, lane, 2 * get_block_num());
+    if constexpr (!packets) {
+        row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS, index, 0, rows, width,
+                                       lane, 2 * get_block_num());
+    }
 #endif
 #endif
+}
+template <uint32_t width, uint32_t hidden, uint32_t banks>
+__schedmode__(1) __global__ __aicore__
+    void LiquidShortMix(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+                        __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+                        __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
+                        __gm__ uint8_t* down, __gm__ uint8_t* downParams, __gm__ float* downChannels,
+                        __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int experts LIQUID_TRACE_PARAM)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    ShortBody<width, hidden, banks>(
+        x, packed, params, ends, dot, channels, rowScales, expertIds, smooth, codes, scales, completion, down,
+        downParams, downChannels, txQ, txS, index, experts LIQUID_TRACE_ARG);
 }
 
 #ifdef __DAV_C310_VEC__

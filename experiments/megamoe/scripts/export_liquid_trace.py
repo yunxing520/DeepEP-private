@@ -448,7 +448,18 @@ def decode(path, case, bs, rank):
     fused_gather = bool(map_flags.any())
     if fused_gather and (not np.all(map_flags == 1) or waves or raw[STAGES.index("Gather")].any()):
         raise ValueError(f"{path}: inconsistent fused map and gather markers")
-    for stage, records in zip(STAGES, raw, strict=True):
+    packet_route = bool(raw[STAGES.index("Route"), 0, 191] == 261224)
+    if packet_route and not np.all(raw[STAGES.index("Route"), :56, 191] == 261224):
+        raise ValueError(f"{path}: inconsistent short packet trace markers")
+    order = ("Input quant", "Route", *STAGES[2:]) if packet_route else STAGES
+    for stage in order:
+        records = raw[STAGES.index(stage)]
+        if packet_route and stage in ("Pack", "Dispatch"):
+            if records.any():
+                raise ValueError(f"{path}: unexpected standalone {stage} in short packet trace")
+            continue
+        if packet_route and stage == "Route":
+            stage = "Route + Dispatch"
         if fused_gather:
             if stage == "Gather":
                 continue
@@ -580,6 +591,10 @@ def decode(path, case, bs, rank):
                 for label, left, right in zip(names, ticks[:-1], ticks[1:], strict=True):
                     events.append((stage, "Peer", peer, label, left, right))
                     events.append((stage, "Vector", lane, f"{label} · peer {peer}", left, right))
+            elif packet_route and stage == "Return":
+                peer = lane + int(lane >= rank)
+                events.append((stage, "Peer", peer, "Return-slot handshake", start, stop))
+                events.append((stage, "Vector", lane, f"Return-slot handshake · peer {peer}", start, stop))
             elif stage in TRANSFERS:
                 peer = lane + int(lane >= rank)
                 ticks = [start, *map(int, rec[2:5]), stop]
