@@ -77,7 +77,7 @@ class UrmaPlan:
         # Active strides within the two regions, fixed boundary across graph replays.
         self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
         self.kernels = buf._runtime.kernels
-        # The grouped GETs need a dedicated send queue per peer.
+        # MTE reads use peer mappings. The return path owns each peer queue.
         # Fifteen peer headers (32 words each) share the sixteenth scale stripe.
         # On sparse per-token returns the fused prefix protocol can diverge
         # on a fresh launch. Use the staged reader below one 128-token
@@ -121,8 +121,14 @@ class UrmaPlan:
             ids = ids.int()
         route_pack = kernels.fused and ids.element_size() == 4
         if kernels.fused:
-            inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
-            ends = inverse.new_empty(experts)
+            if merged and not (kernels.bf16_return or kernels.group_return):
+                # Map writes the inverse after the prefix. Keep this private
+                # through Combine even if a peer publishes a different BS.
+                routing = torch.empty(experts + slots, dtype=torch.int32, device=self.device)
+                ends, inverse = routing[:experts], routing[experts:]
+            else:
+                inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
+                ends = inverse.new_empty(experts)
             if not route_pack:
                 lib.liquid_route(
                     torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(),
@@ -145,8 +151,8 @@ class UrmaPlan:
         else:
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
-            # Own stripe in the symmetric inbox doubles as the GET source.
-            # Each peer's scale slice starts with a 32-word route header.
+            # The per-token path publishes raw tokens in its symmetric stripe.
+            # Receivers build their own row boundaries and inverse in Map.
             if merged:
                 dispatch_s = self.base + 4096 + 16 * experts * 4
                 inbox = dispatch_s + SOURCE_WORDS * 4

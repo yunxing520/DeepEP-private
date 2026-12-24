@@ -21,7 +21,26 @@ def spread(rows, slots):
     return [count + (i < extra) for i in range(slots)]
 
 
+def case3_p99_quotas(bs, local):
+    """Match DC/Mega rank skew, hot experts and group totals before TopK allocation."""
+    weights = (1.70, 1.06, .64, .60, 1.32, 1.30, 1.20, 1.14, 1.12, 1.02, .78, .65, 1.10, .95, .79, .63)
+    rows = [round(bs * TOPK * weight) for weight in weights]
+    total = WORLD * bs * TOPK
+    rows[-1] = total - sum(rows[:-1])
+    sizes = spread(round(.2 * WORLD * local), WORLD)
+    hot_fractions = [.514, .35, .35, .35, .505, .505] + [.35] * 10
+    top = [round(n * (.90 if rank == 0 else .872)) for rank, n in enumerate(rows)]
+    top[-1] += round(total * .875) - sum(top)
+    quotas = []
+    for n, size, fraction, head in zip(rows, sizes, hot_fractions, top, strict=True):
+        hot = round(n * fraction)
+        quotas.extend([hot, *spread(head - hot, size - 1), *spread(n - head, local - size)])
+    return quotas
+
+
 def quotas_for_load(bs, local, load):
+    if load == 'p99' and local == 24:
+        return case3_p99_quotas(bs, local)
     peak_ratio, hot_share, top_share = TARGETS[load]
     total = WORLD * bs * TOPK
     peak = round(peak_ratio * bs * TOPK)
@@ -65,6 +84,22 @@ def routes(bs, local, load):
                    hot_share=(counts.amax(1).double() / rows).max().item(),
                    top_fifth_share=counts.flatten().topk(round(experts * 0.2)).values.sum().item() / ids.numel(),
                    route_sha256=digest(ids))
+    if load == 'p99' and local == 24:
+        # Group four consecutive ranks. One link per source token and destination.
+        links = torch.zeros((WORLD, bs, WORLD), dtype=torch.bool).scatter_(2, ids // local, True).sum(1)
+        groups = links.reshape(4, 4, 4, 4).sum((1, 3))
+        busiest = rows.argmax()
+        hot = counts.amax(1)
+        profile.update(
+            hot_share=float(hot[busiest] / rows[busiest]),
+            rank_cv=float(rows.double().std(correction=0) / rows.double().mean()),
+            hot_rank_top=float(counts[busiest].topk(round(.2 * local)).values.sum() / rows[busiest]),
+            heavy_fraction=float((hot * 2 >= rows).double().mean()),
+            sum_hot=hot.sum().item() / ids.numel(),
+            group_share=rows.view(4, 4).sum(1).max().item() / ids.numel(),
+            remote_dedup=(links.sum() - links.trace()).item() / ids.numel(),
+            remote_group=(groups.sum(0) - groups.diag()).max().item() / ids.numel(),
+        )
     return ids, profile
 
 

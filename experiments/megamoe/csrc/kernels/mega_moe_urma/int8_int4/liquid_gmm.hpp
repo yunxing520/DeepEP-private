@@ -123,10 +123,11 @@ __simd_callee__ inline void LoadParams(__ubuf__ uint16_t* params, AddrReg& metad
 
 // One byte pairs the same column of two K32 planes. Eight channels now
 // fill a single 256-byte load and share a broadcast of their G64 parameters.
+template <uint16_t width>
 __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
     constexpr uint16_t groups = tile / 2 / 64;
-    constexpr uint32_t planeBytes = tile * 32;
+    constexpr uint32_t planeBytes = width * 32;
     auto* params = reinterpret_cast<__ubuf__ uint16_t*>(input + packedBytes);
     auto bytes = CreateMask<uint8_t, MaskPattern::ALL>();
     auto pairs = CreateMask<uint16_t, MaskPattern::ALL>();
@@ -141,14 +142,14 @@ __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* out
     Arange(permutation, int16_t(0));
     Muls(permutation, permutation, int16_t(514), pairs);
     Adds(permutation, permutation, int16_t(257), pairs);
-    for (uint16_t i = 0; i < tile / 8; ++i) {
+    for (uint16_t i = 0; i < width / 8; ++i) {
         auto metadata = CreateAddrReg<uint16_t>(i, 8);
         auto row = CreateAddrReg<uint8_t>(i, 256);
         RegTensor<uint8_t> packed[groups], low[groups], high[groups];
         RegTensor<uint16_t> meta[groups], step[groups], first[groups], second[groups];
 #pragma unroll
         for (uint16_t j = 0; j < groups; ++j) {
-            LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta[j], params + j * tile, metadata);
+            LoadAlign<uint16_t, LoadDist::DIST_E2B_B16>(meta[j], params + j * width, metadata);
             LoadAlign<uint8_t, LoadDist::DIST_NORM>(packed[j], input + j * planeBytes, row);
             And(step[j], meta[j], byteMask, pairs);
             AscendC::Reg::Gather(reinterpret_cast<RegTensor<uint8_t>&>(first[j]),
@@ -198,22 +199,30 @@ __simd_vf__ inline void ExpandG256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
 
 template <uint32_t banks, bool single>
 __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params,
-                                  uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy)
+                                  uint32_t weightTile, uint32_t sequence, asc_load_l2_cache_mode policy,
+                                  uint32_t width = tile, uint32_t offset = 0)
 {
     const uint32_t producer = single ? sequence % 2 : get_subblockid();
     const uint32_t bank = sequence % inputBanks<banks, single>;
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(bank * WeightLayout::inputBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
-    asc_copy_gm2ub_align(input, packed + (2 * weightTile + producer) * packedBytes,
-                         1, packedBytes, 0, 0, false, policy, 0, 0);
     const uint32_t paramOffset = weightTile * metaBytes + (groupK == 64 ? producer * WeightLayout::paramBytes : 0);
-    asc_copy_gm2ub_align(input + packedBytes, params + paramOffset,
-                         1, WeightLayout::paramBytes, 0, 0, false, policy, 0, 0);
+    auto* planes = packed + (2 * weightTile + producer) * packedBytes;
+    if (width == tile) {
+        asc_copy_gm2ub_align(input, planes, 1, packedBytes, 0, 0, false, policy, 0, 0);
+        asc_copy_gm2ub_align(input + packedBytes, params + paramOffset,
+                             1, WeightLayout::paramBytes, 0, 0, false, policy, 0, 0);
+    } else {
+        // Merge two strided K64 planes into a compact N128 slice in UB.
+        asc_copy_gm2ub_align(input, planes + offset * 32, 2, 128 * 32, 0, 0, false, policy, tile * 32, 128 * 32);
+        asc_copy_gm2ub_align(input + packedBytes, params + paramOffset + offset * 2,
+                             2, 128 * 2, 0, 0, false, policy, tile * 2, 128 * 2);
+    }
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
 }
 
 template <uint32_t banks, bool single>
-__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
+__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM, uint32_t width = tile)
 {
     const uint32_t producer = single ? sequence % 2 : get_subblockid();
     constexpr uint32_t outputs = outputBanks<banks, single>;
@@ -224,11 +233,11 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
     const uint32_t slot = (single ? sequence / 2 : sequence) % stages;
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * WeightLayout::inputBytes);
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
-    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
+    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * width * 128);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
     // The first half of column zero has sequence divisible by ten.
-    // Its input wait uses a separate word after the 390 packed issues.
-    if (probe) Tick(sample - sequence + 400 + sequence / 10);
+    // Its input wait uses a separate word after the 460 packed issues.
+    if (probe) Tick(sample - sequence + 464 + sequence / 10);
 #endif
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
@@ -237,7 +246,8 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
     const int64_t issuedAt = sample ? asc_get_system_cycle() : 0;
 #endif
     if constexpr (groupK == 64) {
-        ExpandG64(input, output);
+        if (width == tile) ExpandG64<tile>(input, output);
+        else ExpandG64<128>(input, output);
     } else {
         ExpandG256(input, output);
     }
@@ -251,7 +261,7 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
     // One credit protects the whole L1 tile. Both copies on AIV0 share
     // the same MTE3 queue and Cube returns the credit after the second read.
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
-    copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+    copy_ubuf_to_cbuf(l1, output, 0, 1, width * 4, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     const uint32_t ready = single ? PeerFlag(0, producer * 2 * stages + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
@@ -259,11 +269,11 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
 // Only the last inputBanks-1 reads can still be pending. Consume those
 // banks before CloseRing reclaims the UB and waits on Cube's credits.
 template <uint32_t banks, bool single>
-__aicore__ inline void FinishWeights(uint32_t first, uint32_t end LIQUID_SAMPLE_PARAM)
+__aicore__ inline void FinishWeights(uint32_t first, uint32_t end LIQUID_SAMPLE_PARAM, uint32_t width = tile)
 {
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     for (uint32_t p = end - first < ahead ? first : end - ahead; p < end; ++p) {
-        Produce<banks, single>(p LIQUID_SAMPLE_ARG(sample ? sample + p : nullptr));
+        Produce<banks, single>(p LIQUID_SAMPLE_ARG(sample ? sample + p : nullptr) LIQUID_SAMPLE_ARG(false), width);
     }
 }
 
@@ -282,7 +292,7 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
 }
 
 template <bool single>
-__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
+__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM, uint32_t width = tile)
 {
     const uint32_t slot = sequence % stages;
     const uint32_t activation = sequence % actBanks;
@@ -298,7 +308,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         asc_copy_l12l0a(left, a, 0, part * 4, mBlocks, 4, mBlocks, mBlocks);
         const uint32_t ready = single ? PeerFlag(0, part * 2 * stages + slot) : PeerFlag(part, slot);
         asc_sync_intra_wait(PIPE_MTE1, ready);
-        asc_copy_l12l0b(right, b, 0, part * 4, 16, 4, 16, 16);
+        asc_copy_l12l0b(right, b, 0, part * 4, width / 16, 4, width / 16, width / 16);
         if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(part);
@@ -313,7 +323,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
             asc_store_dev(sample, asc_get_system_cycle());
         }
 #endif
-        asc_mmad(acc, left, right, m, 128, tile, flag, true, false, group == 0 && part == 0);
+        asc_mmad(acc, left, right, m, 128, width, flag, true, false, group == 0 && part == 0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(part);
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(activation);
@@ -339,6 +349,7 @@ struct Projection {
     uint32_t k;
     uint32_t stride;
     uint32_t task;
+    uint32_t pendingWidth = tile;
 #ifdef DEEPEP_LIQUID_TRACE
     int issued = 0;
 #endif
@@ -415,7 +426,7 @@ __aicore__ inline void PublishProjection(int flag)
 // schedule from the local map. The wire protocol is unchanged on other ranks.
 __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merged)
 {
-    if (!merged || experts != 24 || ends[24] != ends[2]) return false;
+    if (groupK != 64 || !merged || experts != 24 || ends[24] != ends[2]) return false;
     // Keep each of the twelve persistent activation lanes supplied.
     // Very sparse experts share a wave to avoid empty channel prefetches.
     bool fits = true;
@@ -455,28 +466,43 @@ constexpr int rowFlag = 6;
 constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
-// E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
-// FC1 advances by ten lanes per step. Retain the existing FC2 schedule
-// through expert 9. Then assign the least loaded idle lanes first,
-// charging peer owners one extra column for the FC2-only steps.
-// Each block still handles 190 or 195 K tiles.
+// In the overlap window FC1 owns ten consecutive lanes. Use the
+// other 18 for FC2, then all 28 after the last FC1 is issued.
+// Three FC2 columns (13 in the drain) divide their output channels
+// between two Cubes. Each output element still has exactly one writer.
 constexpr int firstUpLane = 18;
 constexpr int rotation = 28 - firstUpLane;
+constexpr int overlapDown = 28 - 10;
+constexpr int downTiles = 15;
 __aicore__ inline int DownColumn(int expert, int lane)
 {
-    constexpr uint32_t owners[streamExperts] = {
-        0xff1f003, 0x7c00ffc, 0x03ff1f0, 0xfc7c00f, 0x8003fff, 0x0ffcec0,
-        0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003fff8, 0x3bffc00,
-        0x3e003ff, 0x00fffc4, 0xdf3f003, 0xe000fff, 0x01fffc0, 0xfebc00b,
-        0x7003ffc, 0x07fff00, 0xf822ff0, 0x8fff003, 0x001fffc, 0xffe000f
+    // The 6 or 26 marked lanes handle half-columns. Match more
+    // half-columns to lanes carrying a ninth FC1 task so every
+    // lane expands 385 or 390 K128-equivalent tiles in total.
+    constexpr uint32_t halfOwners[streamExperts] = {
+        0xd800003, 0x380080c, 0x03c4010, 0x6300003, 0x1002c06, 0x0fc0000,
+        0x8b00012, 0xc00002d, 0x39c0000, 0x54c0002, 0x003a810, 0xfc00000,
+        0x26002a0, 0x00c003c, 0xf000003, 0x24000a5, 0x03c0030, 0xc40000b,
+        0x8001a09, 0x0fc0000, 0xffffd7f, 0xffff77f, 0xffff5ff, 0xfffd7ff
     };
+    const int step = expert + streamLead;
+    const int position = (lane + 28 + rotation - (step * 10) % 28) % 28;
+    if (step < streamExperts && position < 10) return -1;
+    const int split = (step < streamExperts ? overlapDown : 28) - downTiles;
+    const uint32_t mask = halfOwners[expert];
     const uint32_t bit = 1U << lane;
-    return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
+    const int n = AscendC::GetBitCount<1>(mask & (bit - 1));
+    if (mask & bit) return n < split ? n : n + downTiles - split;
+    const int start = (step * 10) % 28;
+    const uint32_t free = step >= streamExperts ? 0x0fffffffu :
+        0x0fffffffu ^ (((1023u << ((start + 18) % 28)) | (1023u >> (28 - (start + 18) % 28))) & 0x0fffffffu);
+    return split + AscendC::GetBitCount<1>((free & ~mask) & (bit - 1));
 }
 
 template <uint32_t banks, bool single>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
-    int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
+    int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM,
+    uint32_t width = tile, uint32_t offset = 0, uint32_t pendingWidth = tile)
 {
     const uint32_t k = projection.k;
     const uint32_t groups = k / tile;
@@ -503,11 +529,12 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 #pragma unroll 2
     for (uint32_t p = skip; p < groups * halves; ++p) {
         const uint32_t current = firstHalf + p;
-        LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
+        LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy, width, offset);
         if (current >= firstPending + ahead) {
             Produce<banks, single>(current - ahead
                 LIQUID_SAMPLE_ARG(sample ? sample + (current - ahead) : nullptr)
-                LIQUID_SAMPLE_ARG(sample && col == 0 && p == ahead));
+                LIQUID_SAMPLE_ARG(sample && col == 0 && p == ahead),
+                p < ahead ? pendingWidth : width);
         }
     }
     sequence += groups;
@@ -515,13 +542,13 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 #ifdef __DAV_C310_CUBE__
     for (uint32_t g = 0; g < groups; ++g, ++sequence) {
         if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
-        Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
+        Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample), width);
     }
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
     const uint32_t stride = projection.stride;
-    asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
-        tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+    asc_copy_l0c2gm(dot + row * stride + col * tile + offset, reinterpret_cast<__cc__ int32_t*>(0),
+        width, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
 #endif
 }
@@ -551,6 +578,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     TraceSpan second(trace, TraceStage::Gmm2, track);
     first.mark(173);
     asc_store_dev(first.record + 180, static_cast<int64_t>(7));
+    asc_store_dev(first.record + 181, static_cast<int64_t>(28));
     asc_store_dev(first.record + 179, static_cast<int64_t>(1));
     asc_store_dev(first.record + 177, static_cast<int64_t>(firstReadExpert));
     asc_store_dev(first.record + 178, static_cast<int64_t>(firstUpLane));
@@ -558,6 +586,8 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     asc_store_dev(first.record + 190, static_cast<int64_t>(1));
 #endif
 #endif
+    int nextInput = 0;
+    constexpr int starts[] = {0, 1, firstReadExpert, 7, 13, 19};
     for (int step = 0; step < streamExperts + streamLead; ++step) {
         const int ready = step - streamLead;
         const int upColumn = (lane + 28 + rotation - (step * 10) % 28) % 28;
@@ -574,10 +604,12 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0 || step == 13) WaitInput(headFlag);
-        if (step == 1 || step == 19) WaitInput(gatherFlag);
-        if (step == firstReadExpert) WaitInput(gatherFlag + 1);
-        if (step == 7) WaitInput(gatherFlag + 2);
+        if (upColumn < 10 && step < streamExperts) {
+            while (nextInput < 6 && starts[nextInput] <= step) {
+                WaitInput(nextInput % 4);
+                ++nextInput;
+            }
+        }
 #else
         // Join the paired AIV1 writers from the weight lane. Recycle each
         // event after eight experts, without stalling the corresponding FC1.
@@ -594,7 +626,8 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (step < streamExperts && upColumn < 10) {
             const int row = step ? ends[step - 1] : localHead;
-            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
+            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample), tile, 0, down.pendingWidth);
+            down.pendingWidth = tile;
 #ifdef DEEPEP_LIQUID_TRACE
             ++up.issued;
 #endif
@@ -614,8 +647,16 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         asc_store_dev(first.record + mark + 3, static_cast<int64_t>(downColumn + 1));
 #endif
         if (downColumn >= 0) {
-            const int row = ready ? ends[ready - 1] : 0;
-            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
+            const int begin = ready ? ends[ready - 1] : 0;
+            const int rows = ends[ready] - begin;
+            const int split = (step < streamExperts ? overlapDown : 28) - downTiles;
+            const int column = downColumn % downTiles;
+            const int width = column < split ? tile / 2 : tile;
+            const int offset = downColumn >= downTiles ? tile / 2 : 0;
+            IssueColumn<banks, true>(down, ends, dot, ready, column, begin, rows,
+                                     sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample),
+                                     width, offset, down.pendingWidth);
+            down.pendingWidth = width;
 #ifdef DEEPEP_LIQUID_TRACE
             ++down.issued;
 #endif

@@ -37,7 +37,7 @@ enum class TraceStage {
 // Keep in sync with int4_urma.py. The AIC task count is bounded by
 // ceil((65536 / 256 + 40) * 16 / 28) for the two supported EP16 shapes.
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
-// Per block: AIV0 issues at most 390 K128 halves. AIV1 processes
+// Per block: AIV0 issues at most 440 K128 halves. AIV1 processes
 // at most 15 activation rows and 180 return rows for each of 24 experts.
 constexpr int detailStride = 5824;
 constexpr int activationOffset = 512;
@@ -46,7 +46,7 @@ constexpr int returnOffset = 1152;
 constexpr int returnWords = 192;
 constexpr int tailOffset = 5760;
 constexpr int tailWords = 8;
-static_assert(400 + 390 / 10 < activationOffset);
+static_assert(464 + 440 / 10 < activationOffset);
 static_assert(activationWords >= 4 + streamMaxRows / 12 + 1 && returnWords >= 4 + streamMaxRows + 1 && tailWords >= 4 + 3 + 1);
 static_assert(28 * detailStride <= 12 * 84 * 192);
 static_assert(activationOffset + 24 * activationWords <= returnOffset);

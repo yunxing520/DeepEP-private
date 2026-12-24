@@ -243,10 +243,12 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
                 events.append(("GMM1", track, number, f"{verb} {10 * step + column} · E{step}", ready, issued))
             if encoded:
                 expert = step - 4
-                if expert < 0 or encoded > 15 or (step < 24 and column < 10):
+                split = (3 if step < 24 else 13) if rec[181] == 28 else 0
+                if expert < 0 or encoded > 15 + split or (step < 24 and column < 10):
                     raise ValueError(f"Invalid FC2 ownership on core {core}, step {step}")
-                task = 15 * expert + encoded - 1
-                events.append(("GMM2", track, number, f"{verb} {task} · E{expert}", middle, end))
+                task = 15 * expert + (encoded - 1) % 15
+                suffix = " second half" if encoded > 15 else " first half" if encoded <= split else ""
+                events.append(("GMM2", track, number, f"{verb} {task}{suffix} · E{expert}", middle, end))
             cursor = end
         if cube and rec[175]:
             events.append(("GMM2", track, number, "Drain M", cursor, int(rec[175])))
@@ -311,7 +313,7 @@ def issue_pair(word, origin):
     return first, last
 
 
-def split_stream_detail(events, records, maps):
+def split_stream_detail(events, records, maps, split_columns=False):
     """Split scalar issue, queue dependencies and blocking completion events."""
     result = []
     pending = [[] for _ in range(28)]
@@ -330,7 +332,7 @@ def split_stream_detail(events, records, maps):
             pos = offsets[block]
             begin, end = issue_pair(records[block, pos], start)
             label = f"{expert} · K{half}"
-            queued = int(records[block, 400 + pos // 10]) if half == 0 else 0
+            queued = int(records[block, (464 if split_columns else 400) + pos // 10]) if half == 0 else 0
             span(layer, vector, f"Weight DMA / dependencies {label}", cursor, queued or begin)
             if queued:
                 span(layer, vector, f"Wait weight inputs / prior vector {label}", queued, begin)
@@ -399,7 +401,8 @@ def split_stream_detail(events, records, maps):
             span(stage, vector, f"{name} {expert}", drain, stop)
     for block, jobs in enumerate(pending):
         offset = offsets[block]
-        if len(jobs) != 3 or offset + 3 not in (380, 390):
+        expected = (410, 430, 440) if split_columns else (380, 390)
+        if len(jobs) != 3 or offset + 3 not in expected:
             raise ValueError(f"Incomplete weight queue for block {block}")
         finish = int(records[block, offset + 3])
         first, _ = issue_pair(records[block, offset], finish - (1 << 31))
@@ -433,7 +436,9 @@ def decode(path, case, bs, rank):
     waves = parts == 4 or stream
     if parts and (parts not in (4, 8, 24) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
-    read_only = int(raw[STAGES.index("Dispatch"), 0, 40]) in (1, 2)
+    protocol = int(raw[STAGES.index("Dispatch"), 0, 40])
+    mte = protocol == 3
+    read_only = protocol in (1, 2, 3)
     short_get = read_only and raw[STAGES.index("GMM1"), 0, 180] == 7 and stream
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
@@ -562,9 +567,41 @@ def decode(path, case, bs, rank):
                     if lane < 15 and label in ("Wait prefix", "Wait return", "Wait remaining peer", "Quiet"):
                         peer = lane + int(lane >= rank)
                         events.append(("Return", "Peer", peer, label, left, right))
+            elif mte and stage == "Route":
+                if lane < 16:
+                    events.append(("Dispatch", "Vector", lane, f"Copy TopK + scales MTE · peer {lane}", start, stop))
+            elif mte and stage == "Pack":
+                events.append(("Dispatch", "Vector", lane, "Copy token rows + publication fence", start, stop))
+            elif mte and stage == "Map" and lane % 2:
+                peer = lane // 2
+                entered, prepared, acquired, ready = map(int, rec[[8, 9, 10, 22]])
+                if acquired and peer != rank:
+                    events.append(("Dispatch", "Vector", lane, f"Wait source · peer {peer}", entered, acquired))
+                mapped = int(rec[11])
+                if peer < 16:
+                    label = f"Histogram + prefix + slot map · peer {peer}"
+                    events.append((stage, "Vector", lane, label, acquired or entered, mapped or prepared))
+                if peer >= 16 or (mapped and not rec[12]):
+                    events.append((stage, "Vector", lane, "Local inverse", mapped or entered, prepared))
+                if rec[12] and peer < 16:
+                    prepared = mapped
+                events.append((stage, "Vector", lane, "Wait prefix writers", prepared, start))
+                events.append((stage, "Vector", lane, "Enqueue row map", start, stop))
+                events.append((stage, "Vector", lane, "Wait map stores + sync", stop, ready))
+            elif mte and stage == "Gather":
+                groups = ("E0", "E1–2", "E3–6", "E7–12", "E13–18", "E19–23") if stream else (
+                    "head", "cut 1", "cut 2", "cut 3")
+                for group, name in enumerate(groups):
+                    pos = 100 + 4 * group
+                    left, right, remote, local = map(int, rec[pos:pos + 4])
+                    if left:
+                        label = f"GET MTE {name} · {remote} remote + {local} local"
+                        events.append(("Dispatch", "Vector", 2 * lane + 1, label, left, right))
             elif waves and stage == "Map" and rec[8] and not rec[5]:
                 peer = lane // 2 + int(lane // 2 >= rank)
                 label = "Wait source + GET header + submit GET E0–2" if read_only else "Wait prefix"
+                if rec[22]:
+                    label = "Wait source + MTE header and scales"
                 events.append(("Dispatch", "Vector", lane, f"{label} · peer {peer}", int(rec[8]), int(rec[9])))
                 if read_only and rec[20]:
                     events.append((stage, "Vector", lane, "Enqueue row map", start, int(rec[20])))
@@ -614,7 +651,7 @@ def decode(path, case, bs, rank):
                 if rec[19] == 2:
                     names = ("Setup", "Submit prefix", "Wait MTE3", "Handshake")
                 if stage == "Dispatch" and read_only:
-                    if rec[40] == 2:
+                    if rec[40] in (2, 3):
                         ticks = [start, stop]
                         names = ("Publish local epoch",)
                     else:
@@ -968,6 +1005,10 @@ def decode(path, case, bs, rank):
         drain = max(end, int(raw[STAGES.index("Return"), :15, 3].max()))
         bounds["Return quant"] = (begin, drain)
         bounds["Return"] = (drain, max(drain, bounds["Return"][1]))
+    if mte:
+        # Raw IDs and token staging overlap on independent lanes.
+        del bounds["Pack"]
+        bounds["Route"] = (bounds["Route"][0], bounds["Dispatch"][0])
     if raw[STAGES.index("Route"), 0, 3] in (8, 32, 64, 80):
         # Each AIV starts packing as soon as its own stripe is ready. Keep
         # individual intervals in the lanes and count the overlap only once.
@@ -990,7 +1031,7 @@ def decode(path, case, bs, rank):
     if waves and raw[STAGES.index("Map"), 0, 6]:
         # AIV0 is already feeding L1 while AIV1 dispatches the head.
         maps = raw[STAGES.index("Map"), 1:56:2]
-        bounds["Map"] = (int(maps[:, 0].min()), int(maps[:, 1].max()))
+        bounds["Map"] = (int(maps[:, 8 if mte else 0].min()), int(maps[:, 1].max()))
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):
@@ -1003,7 +1044,8 @@ def decode(path, case, bs, rank):
         if len(words) > size:
             stride = (5824 if return_quant[56, 110] == 5824 else 5056) if inline_return else 4928
             details = words[size:size + 28 * stride].reshape(28, stride)
-            events = split_stream_detail(events, details, raw[STAGES.index("Map")])
+            split_columns = raw[STAGES.index("GMM1"), 0, 181] == 28
+            events = split_stream_detail(events, details, raw[STAGES.index("Map")], split_columns)
         else:
             events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
     if read_only and waves:
@@ -1122,8 +1164,10 @@ def perfetto(path, selected, first_rank=0):
                                 args=dict(stage=stage, start_tick=str(begin), end_tick=str(end))))
 
         track(1, "Stage windows / exposed tail only")
+        publish = any(label.startswith("Copy TopK") for _, _, _, label, _, _ in events)
         for stage, (start, stop) in windows.items():
-            add(1, stage, "Window", start, stop, "window")
+            title = "TopK + INT8" if publish and stage == "Route" else stage
+            add(1, title, "Window", start, stop, "window")
         for engine in range(84):
             block, kind = divmod(engine, 3)
             track(2 + engine, f"block {block:02d} {ENGINE_KINDS[kind]}")
@@ -1156,7 +1200,9 @@ def snapshot(title, selected, critical, first_rank=0, timings=None):
         for engine, start, end, stage, label, state in engine_lanes(windows, events):
             index = labels.setdefault((stage, label, state), len(labels))
             lanes[engine].append((us(start), us(end), index))
-        stages = [(stage, us(a), us(b)) for stage, (a, b) in windows.items()]
+        publish = any(label.startswith("Copy TopK") for _, _, _, label, _, _ in events)
+        stages = [("TopK + INT8" if publish and stage == "Route" else stage, us(a), us(b))
+                  for stage, (a, b) in windows.items()]
         span = us(windows["Combine"][1])
         row = dict(rank=rank, lanes=lanes, windows=stages, span=span)
         if timings is not None:
