@@ -14,7 +14,7 @@ import tempfile
 TRACE_DETAIL = os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1"
 
 
-def _compile(urma=False, *, fused=False, trace=False, group_k=256):
+def _compile(urma=False, *, fused=False, trace=False, group_k=256, bf16_return=False):
     import deep_ep
 
     relative = Path("kernels/mega_moe_urma/int8_int4/liquid.hpp")
@@ -30,6 +30,10 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
     flags.append(f"-DDEEPEP_LIQUID_GROUP_K={group_k}")
     source_headers = [header]
     inputs = [header, header.with_name("liquid_trace.hpp")]
+    if bf16_return:
+        if not (urma and fused):
+            raise ValueError("BF16 return requires fused URMA")
+        flags.append("-DDEEPEP_LIQUID_BF16_RETURN=1")
     if trace:
         if not (urma and fused):
             raise ValueError("Liquid tracing requires the static URMA backend")
@@ -94,9 +98,10 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
 class LiquidKernels:
     """Launch on the caller's stream. Inputs have passed integer buffer preflight."""
 
-    def __init__(self, urma=False, *, fused=False, trace=False, group_k=256):
+    def __init__(self, urma=False, *, fused=False, trace=False, group_k=256, bf16_return=False):
         self.fused = fused
-        self.lib = _compile(urma, fused=fused, trace=trace, group_k=group_k)
+        self.bf16_return = bf16_return
+        self.lib = _compile(urma, fused=fused, trace=trace, group_k=group_k, bf16_return=bf16_return)
 
     def quantize(self, x, smooth=None, *, trace_args=()):
         import torch
@@ -157,12 +162,13 @@ class LiquidKernels:
 
         dot = self.matmul(q, weight, ends, small=small, trace_args=trace_args)
         width = dot.size(1) // 2 if weight.gate_up else dot.size(1)
-        codes = torch.empty((q.size(0), width), device=q.device, dtype=torch.int8)
-        scales = torch.empty_like(scale)
+        direct = self.bf16_return and not weight.gate_up
+        codes = torch.empty((q.size(0), width), device=q.device, dtype=torch.bfloat16 if direct else torch.int8)
+        scales = None if direct else torch.empty_like(scale)
         args = (
             torch.npu.current_stream(q.device).npu_stream, dot.data_ptr(), weight.scales.data_ptr(),
             scale.data_ptr(), row_experts.data_ptr(), ends.data_ptr(), None if smooth is None else smooth.data_ptr(),
-            codes.data_ptr(), scales.data_ptr(),
+            codes.data_ptr(), None if scales is None else scales.data_ptr(),
         )
         if self.fused:
             mapping = None if destinations is None else destinations.data_ptr()

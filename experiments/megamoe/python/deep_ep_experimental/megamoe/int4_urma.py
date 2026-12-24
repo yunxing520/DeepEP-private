@@ -9,16 +9,17 @@ from .int4_native import LiquidKernels
 from .int4_runtime import SMALL_BATCHES
 
 
-def symmetric_bytes(capacity, hidden, experts):
+def symmetric_bytes(capacity, hidden, experts, *, bf16_return=False):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
-    size = 4096 + 16 * experts * 4 + 17 * capacity * 8 * (hidden + 4)
+    return_bytes = 2 * hidden if bf16_return else hidden + 4
+    size = 4096 + 16 * experts * 4 + capacity * 8 * (16 * (hidden + 4) + return_bytes)
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
 
 class UrmaKernels(LiquidKernels):
-    def __init__(self, *, fused=False, trace=False, group_k=256):
-        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k)
+    def __init__(self, *, fused=False, trace=False, group_k=256, bf16_return=False):
+        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k, bf16_return=bf16_return)
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
@@ -46,7 +47,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_return.restype = None
             self.lib.liquid_combine_return.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 6
             self.lib.liquid_combine_return.restype = None
-            self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
+            self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int] * 5
             self.lib.liquid_combine.restype = None
         if trace:
             for function in (
@@ -105,7 +106,7 @@ class UrmaPlan:
         # All ranks must use the same wire layout even when callers use
         # different index widths. Preflight bounds the IDs to [-1, 383].
         send_in_pack = self.hybrid and not fuse_smooth
-        if send_in_pack:
+        if send_in_pack or kernels.bf16_return:
             ids = ids.int()
         route_pack = kernels.fused and ids.element_size() == 4
         if kernels.fused:
@@ -162,9 +163,12 @@ class UrmaPlan:
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
             dispatch_q = packed[0].data_ptr()
 
+        def payload(pair):
+            data, scale = pair
+            return data.data_ptr(), None if scale is None else scale.data_ptr()
+
         def send(pair, returning):
-            lib.liquid_send(*context(), ends.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
-                            *self.wire, returning, *trace_args)
+            lib.liquid_send(*context(), ends.data_ptr(), *payload(pair), *self.wire, returning, *trace_args)
             if not kernels.fused:
                 lib.liquid_barrier(*context(), rank)
 
@@ -212,7 +216,10 @@ class UrmaPlan:
         if gather_in_mix or gather_in_map:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.
-            tx = torch.empty_like(rx_q), torch.empty_like(rx_s)
+            if kernels.bf16_return:
+                tx = (torch.empty_like(rx_q, dtype=torch.bfloat16), None)
+            else:
+                tx = (torch.empty_like(rx_q), torch.empty_like(rx_s))
             intermediate = buf.intermediate_hidden
             qa = rx_q.new_empty((rows, intermediate))
             sa = torch.empty_like(rx_s)
@@ -224,7 +231,7 @@ class UrmaPlan:
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr() if gather_in_map else stats_ptr, self.base, ends.data_ptr(),
                 dispatch_q, packed[1].data_ptr(),
-                tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(),
+                *payload(tx), index.data_ptr(), weights.w2.tiles.data_ptr(),
                 weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, send_in_pack, *trace_args,
             )
             del completion
@@ -233,7 +240,7 @@ class UrmaPlan:
             elif send_in_pack:
                 lib.liquid_combine_return(
                     *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                    groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), inverse.data_ptr(),
+                    groups.data_ptr(), index.data_ptr(), *payload(tx), inverse.data_ptr(),
                     ends.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), ids.data_ptr(),
                     *self.wire, send_in_pack, *trace_args,
                 )
@@ -241,7 +248,7 @@ class UrmaPlan:
             else:
                 lib.liquid_return(
                     *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
-                    groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, send_in_pack, *trace_args,
+                    groups.data_ptr(), index.data_ptr(), *payload(tx), *self.wire, send_in_pack, *trace_args,
                 )
         else:
             # The short static path uses vector epilogues and one send.
@@ -254,8 +261,8 @@ class UrmaPlan:
             send(tx, True)
         if kernels.fused:
             lib.liquid_combine(
-                *context(), tx[0].data_ptr(), tx[1].data_ptr(), inverse.data_ptr(), ends.data_ptr(),
-                buf.topk_weights.data_ptr(), y.data_ptr(), *self.wire, *trace_args,
+                *context(), *payload(tx), inverse.data_ptr(), ends.data_ptr(),
+                buf.topk_weights.data_ptr(), y.data_ptr(), ids.data_ptr(), *self.wire, *trace_args,
             )
         else:
             ordered = move(tx, permutation, 2)

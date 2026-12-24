@@ -14,6 +14,12 @@ constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
 constexpr int firstReadExpert = 6;
+#ifdef DEEPEP_LIQUID_BF16_RETURN
+constexpr bool bf16Return = true;
+#else
+constexpr bool bf16Return = false;
+#endif
+constexpr int returnElementBytes = bf16Return ? sizeof(bfloat16_t) : sizeof(int8_t);
 // A dispatch route's low half is the return address, including its source rank.
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;
@@ -76,10 +82,12 @@ __simt_callee__ inline float ReadValue(
         const int gate = col / 128 * 256 + col % 128;
         const int src = row * width * 2 + gate;
         const int scale = expert * width * 2 + gate;
+        const float gateDot = static_cast<float>(dot[src]);
+        const float upDot = static_cast<float>(dot[src + 128]);
         const float g = static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(
-            static_cast<float>(dot[src]) * rowScale * channels[scale]));
+            bf16Return ? gateDot * channels[scale] * rowScale : gateDot * rowScale * channels[scale]));
         const float u = static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(
-            static_cast<float>(dot[src + 128]) * rowScale * channels[scale + 128]));
+            bf16Return ? upDot * channels[scale + 128] * rowScale : upDot * rowScale * channels[scale + 128]));
         const float z = Simt::Exp(-Simt::Abs(g));
         const float sigmoid = (g >= 0.0f ? 1.0f : z) / (1.0f + z);
         const auto act = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(g * sigmoid * u);
@@ -153,7 +161,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
         const float rowScale = stage == Input ? 1.0f : rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
         float values[columns];
-        float maximum = 1.0e-12f;
+        float maximum = bf16Return ? 0.0f : 1.0e-12f;
 #pragma unroll
         for (int i = 0; i < columns; ++i) {
             values[i] = ReadValue<stage>(input, dot, channels, smooth, row, i * threads + tid,
@@ -166,11 +174,22 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
         maximum = Simt::WarpReduceMaxSync(partial[lane % (threads / 32)]);
         Simt::ThreadBarrier();
         const float scale = RowScale(maximum);
-        const float reciprocal = 1.0f / scale;
+        // G64 dispatch rounds x * (127 / peak) in FP32.
+        float reciprocal;
+        if constexpr (bf16Return) {
+            const float divisor = Simt::Max(maximum, 1.0e-32f);
+            const float approx = 127.0f / divisor;
+            reciprocal = scale > 1.0e-32f ?
+                Simt::Fma(Simt::Fma(-approx, divisor, 127.0f), 1.0f / divisor, approx) : 0.0f;
+        } else {
+            reciprocal = 1.0f / scale;
+        }
         if (tid == 0) scales[target] = scale;
 #pragma unroll
         for (int i = 0; i < columns; ++i) {
-            codes[target * width + i * threads + tid] = RowCode(values[i], scale, reciprocal);
+            codes[target * width + i * threads + tid] = bf16Return
+                ? static_cast<int8_t>(Simt::Rint(values[i] * reciprocal))
+                : RowCode(values[i], scale, reciprocal);
         }
     }
 }
@@ -229,8 +248,14 @@ __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* 
     LoadAlign(dot, dots);
     LoadAlign(channel, channels);
     Cast<float, int32_t, toFloat>(result, dot, mask);
-    Muls(result, result, scale, mask);
-    Mul(result, result, channel, mask);
+    if constexpr (bf16Return) {
+        // Match the G64 reference's FP32 multiplication order.
+        Mul(result, result, channel, mask);
+        Muls(result, result, scale, mask);
+    } else {
+        Muls(result, result, scale, mask);
+        Mul(result, result, channel, mask);
+    }
     RoundBF16(result, mask);
 }
 
@@ -248,12 +273,30 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     Duplicate(maximum, maximum, mask);
     RegTensor<float> middle;
     if constexpr (bf16) Muls(middle, maximum, 0.5f, mask);
+    if constexpr (bf16Return && !bf16) {
+        RegTensor<float> peak, residual, inverse;
+        Maxs(peak, maximum, 1.0e-32f, mask);
+        Div(reciprocal, divisor, peak, mask);
+        Div(inverse, one, peak, mask);
+        Muls(negative, peak, -1.0f, mask);
+        Duplicate(residual, 127.0f);
+        MulAddDst(residual, negative, reciprocal, mask);
+        MulAddDst(reciprocal, residual, inverse, mask);
+    }
     Div(scale, maximum, divisor, mask);
     Muls(negative, scale, -1.0f, mask);
     MulAddDst(maximum, negative, divisor, mask);
     MulAddDst(scale, maximum, inverse127, mask);
-    Div(reciprocal, one, scale, mask);
-    Muls(negative, scale, -1.0f, mask);
+    if constexpr (bf16Return && !bf16) {
+        MaskReg nonzero;
+        RegTensor<float> zero;
+        Duplicate(zero, 0.0f);
+        Compares<float, CMPMODE::GT>(nonzero, scale, 1.0e-32f, mask);
+        Select(reciprocal, reciprocal, zero, nonzero);
+    } else {
+        Div(reciprocal, one, scale, mask);
+        Muls(negative, scale, -1.0f, mask);
+    }
     StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
     if constexpr (bf16) {
         // With 8-bit significands m and f, a tie requires 254*f = odd*m*2^k.
@@ -288,7 +331,7 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
         RegTensor<int32_t> code;
         LoadAlign(v, values + i * 64);
         Mul(ratio, v, reciprocal, mask);
-        if constexpr (!bf16) {
+        if constexpr (!bf16 && !bf16Return) {
             MulAddDst(v, ratio, negative, mask);
             MulAddDst(ratio, v, reciprocal, mask);
         }
@@ -313,7 +356,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
 {
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> maximum, one;
-    Duplicate(maximum, 1.0e-12f);
+    Duplicate(maximum, bf16Return ? 0.0f : 1.0e-12f);
     Duplicate(one, 1.0f);
     for (uint16_t i = 0; i < vectors; ++i) {
         RegTensor<float> v, magnitude;
@@ -356,6 +399,26 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 }
 
 #ifdef __DAV_C310_VEC__
+// FC2 writes INT32 accumulators. Recover BF16 once, with no peak
+// reduction, INT8 conversion, or per-row return scale.
+__simd_vf__ inline void StoreBf16Row(__ubuf__ int32_t* dots, __ubuf__ float* channels,
+    float scale, __ubuf__ bfloat16_t* dst, uint16_t vectors)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t i = 0; i < vectors; ++i) {
+        RegTensor<int32_t> dot;
+        RegTensor<float> value, channel;
+        RegTensor<bfloat16_t> result;
+        LoadAlign(dot, dots + i * 64);
+        LoadAlign(channel, channels + i * 64);
+        Cast<float, int32_t, toFloat>(value, dot, mask);
+        Mul(value, value, channel, mask);
+        Muls(value, value, scale, mask);
+        Cast<bfloat16_t, float, toBf16>(result, value, mask);
+        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst + i * 64, result, mask);
+    }
+}
+
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
 template <bool ahead = false, bool oneExpert = false>
@@ -378,7 +441,7 @@ __aicore__ inline void ReturnRowsPipelined(
     }
     constexpr int banks = 4;
     constexpr int vectorBytes = 4096 * sizeof(int32_t);
-    constexpr int bankBytes = 2 * vectorBytes + 4096 + 32;
+    constexpr int bankBytes = 2 * vectorBytes + returnElementBytes * 4096 + 32;
     static_assert(banks * bankBytes + vectorBytes <= 248 * 1024);
     auto* scratch = reinterpret_cast<__ubuf__ float*>(banks * bankBytes);
     GlobalTensor<int32_t> gDot;
@@ -415,7 +478,7 @@ __aicore__ inline void ReturnRowsPipelined(
                 }
             }
             const int target = destinations[source] & routeMask;
-            LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
+            LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width * returnElementBytes + 32);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* record = sample ? sample + 4 + (source - first) : nullptr;
@@ -429,9 +492,15 @@ __aicore__ inline void ReturnRowsPipelined(
             if (probe) FinishVector();
             const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
-            ProjectRow<Return, oneExpert>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
-                reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
+            if constexpr (bf16Return) {
+                StoreBf16Row(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), rowScales[source],
+                    reinterpret_cast<__ubuf__ bfloat16_t*>(q), width / 64);
+            } else {
+                ProjectRow<Return, oneExpert>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
+                    reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
+            }
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             if (probe) FinishVector();
             if (record) RecordIssue(record, issuedAt);
@@ -439,8 +508,9 @@ __aicore__ inline void ReturnRowsPipelined(
             SetFlag<HardEvent::V_MTE2>(bank);
             SetFlag<HardEvent::V_MTE3>(bank);
             WaitFlag<HardEvent::V_MTE3>(bank);
-            DataCopy(gCodes[target * width], out, width);
-            DataCopyPad(gScales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+            DataCopy(gCodes[target * width * returnElementBytes], out, width * returnElementBytes);
+            if constexpr (!bf16Return)
+                DataCopyPad(gScales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
             SetFlag<HardEvent::MTE3_V>(bank);
         }
         if (row < limit) {
@@ -570,6 +640,11 @@ __aicore__ inline void ProjectRows(
     __gm__ int32_t* destinations, int begin, int end, int width,
     int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0 LIQUID_SAMPLE_PARAM)
 {
+    if constexpr (stage == Return && bf16Return) {
+        ReturnRowsPipelined<ahead>(dot, channels, rowScales, expertIds, codes, scales,
+                                    destinations, begin, end, width, worker, workers);
+        return;
+    }
     const int rows = end - begin;
     const int first = begin + rows * worker / workers;
     const int limit = begin + rows * (worker + 1) / workers;
@@ -692,7 +767,7 @@ extern "C" void liquid_static_epilogue(void* stream, int32_t* dot, float* channe
     } else if (width == 1536) {
         LiquidQuantRow<Activation, 1536><<<blocks, nullptr, stream>>>(
             nullptr, dot, channels, rowScales, expertIds, ends, smooth, q, s, local, nullptr LIQUID_TRACE_ARG);
-    } else if (largeBatch) {
+    } else if (largeBatch || bf16Return) {
         row_quant::LiquidProjection<Return><<<blocks, nullptr, stream>>>(
             dot, channels, rowScales, expertIds, ends, nullptr, q, s, destinations, local, width LIQUID_TRACE_ARG);
     } else if (width == 3840) {

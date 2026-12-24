@@ -432,6 +432,7 @@ def decode(path, case, bs, rank):
     mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
     direct = waves and not split_dispatch
     fused_return = waves and bool(raw[STAGES.index("Combine"), 0, 8])
+    bf16_return = raw[STAGES.index("Combine"), 0, 48] == 1
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
     inline_return = stream and bool(return_quant[56, 95])
@@ -499,7 +500,16 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if fused_return and stage == "Combine":
+            if bf16_return and fused_return and stage == "Combine":
+                ticks = [start, *map(int, rec[[2, 3, 7, 8]]), stop]
+                if ticks != sorted(ticks):
+                    raise ValueError(f"{path}: invalid BF16 reduction on AIV {lane}")
+                labels = ("Setup", "Wait return", "TopK BF16 peer fold", "Quiet" if lane < 15 else "Exit", "Exit")
+                for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
+                    events.append((stage, "Vector", lane, label, left, right))
+                    if lane < 15 and label in ("Wait return", "Quiet"):
+                        events.append(("Return", "Peer", lane + int(lane >= rank), label, left, right))
+            elif fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[2:9]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: inconsistent fused reduction on AIV {lane}")
@@ -954,6 +964,13 @@ def decode(path, case, bs, rank):
             events = split_stream_detail(events, details, raw[STAGES.index("Map")])
         else:
             events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
+    if bf16_return:
+        # Keep the old stage index in the binary trace, but display the
+        # operations actually executed by this kernel.
+        name = "FC2 BF16 output"
+        windows = {name if k == "Return quant" else k: v for k, v in windows.items()}
+        events = [(name if s == "Return quant" else s, t, lane, label.replace("Wait quant", "Wait BF16 stores"), a, b)
+                  for s, t, lane, label, a, b in events]
     return windows, events
 
 

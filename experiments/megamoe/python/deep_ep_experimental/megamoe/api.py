@@ -125,6 +125,7 @@ class SymmBuffer:
         variable_token_counts: bool = False,
         quant_spec=None,
         schedule: str | None = None,
+        combine_mode: str = "int8",
     ):
         import torch
         import torch.distributed as dist
@@ -151,6 +152,10 @@ class SymmBuffer:
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16", "int8xint4"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8, bf16xbf16 or int8xint4 is supported")
+            if combine_mode not in ("int8", "bf16"):
+                raise ValueError("combine_mode must be int8 or bf16")
+            if combine_mode == "bf16" and not (integer_mode and schedule == "static"):
+                raise ValueError("BF16 return requires the static int8xint4 schedule")
             if not integer_mode and (quant_spec is not None or schedule is not None):
                 raise ValueError("quant_spec and schedule require int8xint4")
             if integer_mode:
@@ -267,7 +272,7 @@ class SymmBuffer:
             urma_clos,
         )
         if integer_mode and error is None:
-            config += (schedule, tuple(vars(spec) for spec in quant_spec))
+            config += (schedule, combine_mode, tuple(vars(spec) for spec in quant_spec))
         collective_check(group, "configuration", error, config)
         ext = None if integer_mode else _extension()
         mte_symm_bytes = 0
@@ -275,6 +280,7 @@ class SymmBuffer:
         mte_max_tokens = num_max_tokens_per_rank
         if integer_mode:
             self.quant_spec = quant_spec
+            self.combine_mode = combine_mode
             self.schedule = schedule
             self._last_integer_backend = ""
         elif bf16:
@@ -394,8 +400,10 @@ class SymmBuffer:
                 if session_backend == "urma":
                     from .int4_urma import UrmaKernels, symmetric_bytes
 
-                    kernels = UrmaKernels(fused=schedule == "static", group_k=quant_spec[0].group_k)
-                    capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts)
+                    kernels = UrmaKernels(fused=schedule == "static", group_k=quant_spec[0].group_k,
+                                          bf16_return=combine_mode == "bf16")
+                    capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts,
+                                               bf16_return=kernels.bf16_return)
                 else:
                     runtime = EagerRuntime(npu_api().current_stream(self._device), schedule, quant_spec[0].group_k)
             except Exception as failure:

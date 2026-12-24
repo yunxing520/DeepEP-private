@@ -228,7 +228,10 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
                     raise RuntimeError("Warm up with a timer before capturing the traced graph")
                 from .int4_urma import UrmaKernels
 
-                buf._runtime.trace_kernels = UrmaKernels(fused=True, trace=True, group_k=buf.quant_spec[0].group_k)
+                buf._runtime.trace_kernels = UrmaKernels(
+                    fused=True, trace=True, group_k=buf.quant_spec[0].group_k,
+                    bf16_return=buf._runtime.kernels.bf16_return,
+                )
     except Exception as failure:
         if capturing:
             raise

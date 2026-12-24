@@ -414,14 +414,15 @@ __aicore__ inline void PublishProjection(int flag)
 __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merged)
 {
     if (!merged || experts != 24 || ends[24] != ends[2]) return false;
-    // Each expert needs a nonempty M tile and one in-UB activation
-    // stripe per lane. The row counts can differ across experts and ranks.
+    // Keep each of the twelve persistent activation lanes supplied.
+    // Very sparse experts share a wave to avoid empty channel prefetches.
     bool fits = true;
     int previous = 0;
 #pragma unroll 4
     for (int e = 0; e < 24; ++e) {
         const int next = ends[e];
-        fits &= static_cast<uint32_t>(next - previous - 1) < streamMaxRows;
+        const int rows = next - previous;
+        fits &= rows >= (bf16Return ? 12 : 1) && rows <= streamMaxRows;
         previous = next;
     }
     return fits;

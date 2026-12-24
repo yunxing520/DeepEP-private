@@ -169,8 +169,32 @@ def g64_fold(golden, ids, probs, outputs, local):
     return folded.bfloat16()
 
 
-def g64_reference(golden, x, ids, probs, m1, m2, w1, w2):
+def g64_bf16_fold(golden, ids, probs, outputs, local):
+    """Call the supplied Combine/Fold on the benchmark's eight distinct channels."""
+    # Each source token folds independently. Reshape the local tokens into
+    # EP slices and mask padding so this CPU oracle needs no extra collective.
+    rows, topk = ids.shape
+    per_rank = (rows + WORLD - 1) // WORLD
+    padded = WORLD * per_rank
+    routing = torch.full((padded, topk), -1, dtype=torch.int32)
+    routing[:rows] = ids
+    weights = torch.zeros((padded, topk), dtype=torch.float32)
+    weights[:rows] = probs
+    flat = ids.flatten().long()
+    valid = (flat >= 0) & (flat < WORLD * local)
+    order = flat.argsort(stable=True)
+    counts = torch.bincount(flat[valid] // local, minlength=WORLD)
+    grouped = outputs[order[valid[order]]].split(counts.tolist())
+    result = golden.ep_combine_fold_golden(
+        grouped, routing.view(WORLD, per_rank, topk), weights.view(WORLD, per_rank, topk),
+        combine_mode="bf16", num_experts=WORLD * local,
+    )
+    return result.output.flatten(0, 1)[:rows]
+
+
+def g64_reference(golden, x, ids, probs, m1, m2, w1, w2, *, combine_mode="int8"):
     outputs = g64_expert_outputs(golden, x, ids, m1, m2, w1, w2)
     local = w1[1].size(0) // WORLD
-    folded = g64_fold(golden, ids, probs, outputs, local)
+    fold = g64_bf16_fold if combine_mode == "bf16" else g64_fold
+    folded = fold(golden, ids, probs, outputs, local)
     return folded.repeat(1, x.size(1) // folded.size(1))
