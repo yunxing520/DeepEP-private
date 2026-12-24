@@ -213,18 +213,15 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 }
 
 template <uint32_t banks, bool single>
-__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
+__aicore__ inline void ExpandWeight(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
 {
-    const uint32_t producer = single ? sequence % 2 : get_subblockid();
     constexpr uint32_t outputs = outputBanks<banks, single>;
     constexpr uint32_t inputs = inputBanks<banks, single>;
     const uint32_t source = sequence % inputs;
     const uint32_t bank = sequence % outputs;
     static_assert(inputs * WeightLayout::inputBytes + outputs * halfBytes <= 248 * 1024);
-    const uint32_t slot = (single ? sequence / 2 : sequence) % stages;
     auto* input = reinterpret_cast<__ubuf__ uint8_t*>(source * WeightLayout::inputBytes);
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
-    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
     // The first half of column zero has sequence divisible by ten.
     // Its input wait uses a separate word after the 390 packed issues.
@@ -247,15 +244,57 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
 #endif
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
+}
+
+// Extra expanded halves stay in UB until the receiver knows the schedule.
+// Only the matching Cube can return an L1 slot to this producer.
+template <uint32_t banks, bool single>
+__aicore__ inline void PublishWeight(uint32_t sequence LIQUID_SAMPLE_PARAM)
+{
+    const uint32_t producer = single ? sequence % 2 : get_subblockid();
+    const uint32_t slot = (single ? sequence / 2 : sequence) % stages;
+    const uint32_t bank = sequence % outputBanks<banks, single>;
+    auto* output = reinterpret_cast<__ubuf__ uint8_t*>(
+        inputBanks<banks, single> * WeightLayout::inputBytes + bank * halfBytes);
+    auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(5);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(5);
+        Tick(sample);
+    }
+#endif
     // One credit protects the whole L1 tile. Both copies on AIV0 share
     // the same MTE3 queue and Cube returns the credit after the second read.
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(5);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(5);
+        Tick(sample + 1);
+    }
+#endif
     copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    if (sample) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(5);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(5);
+        Tick(sample + 2);
+    }
+#endif
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     const uint32_t ready = single ? PeerFlag(0, producer * 2 * stages + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
 }
+
+template <uint32_t banks, bool single>
+__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
+{
+    ExpandWeight<banks, single>(sequence LIQUID_SAMPLE_ARG(sample) LIQUID_SAMPLE_ARG(probe));
+    PublishWeight<banks, single>(sequence);
+}
+
 // Only the last inputBanks-1 reads can still be pending. Consume those
 // banks before CloseRing reclaims the UB and waits on Cube's credits.
 template <uint32_t banks, bool single>
@@ -442,11 +481,16 @@ __aicore__ inline int TailOrder(int lane)
 }
 constexpr int tailFlag = 15;
 constexpr uint32_t primedHalves = 2 * stages;
-// After the last L1 write, the next three K128 reads are pending in UB.
+// Pre-issue whole tiles. The MTE3 pipe parks on the first recycled L1
+// slot while the vector pipe can keep filling the independent UB banks.
+constexpr uint32_t stagedHalves = 2;
+static_assert(stagedHalves % 2 == 0);
+constexpr uint32_t preparedHalves = primedHalves + stagedHalves;
+// After the last expansion, the next three K128 reads are pending in UB.
 // Their original MTE2_V events carry over into the first FC1 column.
 constexpr uint32_t primedReads = inputBanks<3, true> - 1;
 static_assert(inputBanks<2, true> == inputBanks<3, true>);
-static_assert(primedHalves + primedReads < 2 * (3840 / tile));
+static_assert(preparedHalves + primedReads < 2 * (3840 / tile));
 static_assert(3 * stages <= tailFlag && tailFlag < 16);
 static_assert(primedHalves % 2 == 0 && primedHalves <= 2 * stages);
 // AIV inter-core flags 0..5 belong to dispatch. Keep the activation
@@ -455,7 +499,7 @@ constexpr int rowFlag = 6;
 constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
-// E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
+// E0 uses blocks 18..27. AIV1 owns dispatch and all subsequent GETs.
 // FC1 advances by ten lanes per step. Retain the existing FC2 schedule
 // through expert 9. Then assign the least loaded idle lanes first,
 // charging peer owners one extra column for the FC2-only steps.
@@ -498,7 +542,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // Both projections have the same packed format. A pending bank
     // only needs its sequence number to complete the UB-to-L1 copy.
     const uint32_t firstHalf = sequence * halves;
-    // A primed input is already in L1, with its original slot and sequence.
+    // The prologue has issued the initial halves and the pending UB reads.
     const uint32_t skip = single && firstHalf == 0 && firstPending ? firstPending + ahead : 0;
 #pragma unroll 2
     for (uint32_t p = skip; p < groups * halves; ++p) {
@@ -558,6 +602,15 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
     asc_store_dev(first.record + 190, static_cast<int64_t>(1));
 #endif
 #endif
+#ifdef __DAV_C310_CUBE__
+    // Each Cube consumes the six row events in order on its first FC1
+    // use of the group. Other columns and FC2 can keep issuing meanwhile.
+    constexpr int inputStart[] = {0, 1, firstReadExpert, 7, 13, 19};
+    int nextInput = 0;
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(first.record + 182, static_cast<int64_t>(1));
+#endif
+#endif
     for (int step = 0; step < streamExperts + streamLead; ++step) {
         const int ready = step - streamLead;
         const int upColumn = (lane + 28 + rotation - (step * 10) % 28) % 28;
@@ -574,10 +627,12 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark);
 #endif
 #ifdef __DAV_C310_CUBE__
-        if (step == 0 || step == 13) WaitInput(headFlag);
-        if (step == 1 || step == 19) WaitInput(gatherFlag);
-        if (step == firstReadExpert) WaitInput(gatherFlag + 1);
-        if (step == 7) WaitInput(gatherFlag + 2);
+        if (step < streamExperts && upColumn < 10) {
+            while (nextInput < sizeof(inputStart) / sizeof(inputStart[0]) && inputStart[nextInput] <= step) {
+                WaitInput(nextInput % 4);
+                ++nextInput;
+            }
+        }
 #else
         // Join the paired AIV1 writers from the weight lane. Recycle each
         // event after eight experts, without stalling the corresponding FC1.
@@ -594,7 +649,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (step < streamExperts && upColumn < 10) {
             const int row = step ? ends[step - 1] : localHead;
-            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
+            IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, preparedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++up.issued;
 #endif
@@ -615,7 +670,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (downColumn >= 0) {
             const int row = ready ? ends[ready - 1] : 0;
-            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
+            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, preparedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++down.issued;
 #endif

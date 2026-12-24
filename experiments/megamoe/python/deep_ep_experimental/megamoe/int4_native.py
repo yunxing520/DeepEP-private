@@ -50,6 +50,8 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256, bf16_return=F
             flags.append("-DDEEPEP_LIQUID_TRACE_DETAIL=1")
     if fused:
         flags.append("-DDEEPEP_LIQUID_STATIC=1")
+        if os.getenv("DEEPEP_LIQUID_SOFT_HEADERS") == "1":
+            flags.append("-DDEEPEP_LIQUID_SOFT_HEADERS=1")
         source_headers.append(header.with_name("liquid_gmm.hpp"))
         inputs.append(source_headers[-1])
     if urma:

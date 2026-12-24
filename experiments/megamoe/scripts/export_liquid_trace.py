@@ -198,6 +198,7 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
         logical = (core - int(rec[178])) % 28
         verb = "Issue" if cube else "Dequant"
         cursor = int(rec[0])
+        next_input = 0
         for step in range(28):
             start, ready, middle, encoded, end = map(int, rec[3 + 5 * step:8 + 5 * step])
             if not cube and rec[190] == 1:
@@ -219,7 +220,15 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
                 gates = (0, int(rec[179]) or 3, int(rec[177]) or 6, 11, 16, 21) if inline_return else (0, 3, 6, 9, 14, 19)
                 if rec[179] == 1 and rec[180] == 7:
                     gates = (0, 1, 3, 7, 13, 19)
-                label = f"Wait input E{step}" if step in gates else "Schedule"
+                waits = step in gates
+                if rec[182] == 1:
+                    # Only the first FC1 column using each group takes its flag.
+                    before = next_input
+                    if step < 24 and (logical - 10 * step) % 28 < 10:
+                        while next_input < len(gates) and gates[next_input] <= step:
+                            next_input += 1
+                    waits = next_input > before
+                label = f"Wait input E{step}" if waits else "Schedule"
                 events.append(("GMM1", track, number, label, start, ready))
                 if step >= 4 and (encoded or rec[191] != 8):
                     events.append(("GMM2", track, number, f"Wait MTE2 + SwiGLU E{step - 4}", issued, middle))
@@ -331,6 +340,12 @@ def split_stream_detail(events, records, maps):
             begin, end = issue_pair(records[block, pos], start)
             label = f"{expert} · K{half}"
             queued = int(records[block, 400 + pos // 10]) if half == 0 else 0
+            if pos == 11 and maps[vector, 27]:
+                drained, credit, copied = map(int, maps[vector, 27:30])
+                span(layer, vector, "Drain prior MTE3 + VF", cursor, drained)
+                span(layer, vector, "Wait L1 credit · sample", drained, credit)
+                span(layer, vector, "Copy UB to L1 · sample", credit, copied)
+                cursor = copied
             span(layer, vector, f"Weight DMA / dependencies {label}", cursor, queued or begin)
             if queued:
                 span(layer, vector, f"Wait weight inputs / prior vector {label}", queued, begin)
@@ -338,7 +353,8 @@ def split_stream_detail(events, records, maps):
             span(layer, vector, f"{name} {label}", begin, end)
             cursor = end
             offsets[block] += 1
-        span(layer, vector, f"Publish L1 {expert}", cursor, stop)
+        label = "Queue UB lookahead" if stop == maps[vector, 23] else f"Publish L1 {expert}"
+        span(layer, vector, label, cursor, stop)
 
     for stage, track, vector, label, start, stop in events:
         if track != "Vector" or not label.startswith(("Part E", "Dequant ")):
@@ -352,10 +368,18 @@ def split_stream_detail(events, records, maps):
             jobs = pending[block]
             count = 30 if stage == "GMM1" else 10
             jobs.extend((stage, expert, half) for half in range(count))
-            if not offsets[block] and maps[vector, 6] in (8, 10) and not maps[vector, 5]:
-                warm = int(maps[vector, 6])
+            warm = int(maps[vector, 6])
+            if not offsets[block] and warm and not maps[vector, 5]:
+                if warm not in (8, 10) and not (maps[vector, 23] and 10 < warm <= 18):
+                    raise ValueError(f"Invalid weight prefetch depth {warm}")
                 left, right = map(int, maps[vector, :2])
-                weights(block, jobs[:warm], left, int(maps[vector, 10]) or right)
+                if maps[vector, 24]:
+                    load, loaded = map(int, maps[vector, 24:26])
+                    span(stage, vector, "Queue weight preload", left, load)
+                    span(stage, vector, "Copy GM to UB · K0 sample", load, loaded)
+                    left = loaded
+                submitted = int(maps[vector, 23]) or int(maps[vector, 10]) or right
+                weights(block, jobs[:warm], left, submitted)
                 jobs = jobs[warm:]
             weights(block, jobs[:-3], start, stop)
             pending[block] = jobs[-3:]
@@ -435,6 +459,7 @@ def decode(path, case, bs, rank):
         raise ValueError(f"{path}: inconsistent activation partition count")
     read_only = int(raw[STAGES.index("Dispatch"), 0, 40]) in (1, 2)
     id_broadcast = bool(raw[STAGES.index("Route"), 0, 4])
+    independent_map = bool(raw[STAGES.index("Map"), 1, 22])
     short_get = read_only and raw[STAGES.index("GMM1"), 0, 180] == 7 and stream
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
@@ -568,6 +593,25 @@ def decode(path, case, bs, rank):
                     if lane < 15 and label in ("Wait prefix", "Wait return", "Wait remaining peer", "Quiet"):
                         peer = lane + int(lane >= rank)
                         events.append(("Return", "Peer", peer, label, left, right))
+            elif independent_map and stage == "Map" and lane % 2:
+                if rec[8]:
+                    peer = lane // 2 + int(lane // 2 >= rank)
+                    label = f"Receive IDs + histogram + submit GET E0–2 + scales · peer {peer}"
+                    events.append(("Dispatch", "Vector", lane, label, int(rec[8]), int(rec[9])))
+                events.append((stage, "Vector", lane, "Wait AIV1 headers", int(rec[22]), start))
+                cursor = start
+                if rec[20]:
+                    posted, complete = map(int, rec[20:22])
+                    events.append((stage, "Vector", lane, "Enqueue row map", start, posted))
+                    events.append(("Dispatch", "Vector", lane, "Wait GET E0–2", posted, complete))
+                    cursor = complete
+                events.append((stage, "Vector", lane, "Queue map + GET signals", cursor, int(rec[23])))
+                events.append((stage, "Vector", lane, "Wait AIV1 row writers + GET", int(rec[23]), stop))
+            elif independent_map and stage == "Map":
+                submitted = int(rec[23])
+                if len(words) == size or not stream:
+                    events.append(("GMM1", "Vector", lane, "Dequant preload to L1 + UB", start, submitted))
+                events.append(("GMM1", "Vector", lane, "Wait L1 reuse + MTE3 completion", submitted, stop))
             elif waves and stage == "Map" and rec[8] and not rec[5]:
                 peer = lane // 2 + int(lane // 2 >= rank)
                 label = "Wait source + GET header + submit GET E0–2" if read_only else "Wait prefix"
@@ -843,7 +887,7 @@ def decode(path, case, bs, rank):
                     first = 0 if rec[80] else 1
                     for group, name in enumerate(groups[first:], start=first):
                         left, right = map(int, rec[80 + 2 * group:82 + 2 * group])
-                        on_weight_lane = group == 0 or (read_start and group == 1)
+                        on_weight_lane = not independent_map and (group == 0 or (read_start and group == 1))
                         if not (0 if on_weight_lane else start) <= left <= right:
                             raise ValueError(f"{path}: invalid read submission on AIV {vector}")
                         label = f"Submit GET {name}"
@@ -890,7 +934,9 @@ def decode(path, case, bs, rank):
                             events.append((stage, "Vector", vector, f"Gather {label}", cursor, wait))
                             events.append((stage, "Vector", vector, "Wait GET" if read_only else "Quiet GET", wait, ready))
                             cursor = ready
-                    events.append((stage, "Vector", vector, f"Gather {label}", cursor, end))
+                    signal_only = independent_map and stream and lane < 15 and segment == 0
+                    action = "Queue E0 ready" if signal_only else f"Gather {label}"
+                    events.append((stage, "Vector", vector, action, cursor, end))
             else:
                 if stage == "Gather" and mix_gather:
                     events.append((stage, "Vector", 2 * lane + 1, "Gather head", start, stop))
@@ -933,7 +979,12 @@ def decode(path, case, bs, rank):
             gather_start = bounds.pop("Gather")[0]
             if not source_waits:
                 gather_start = int(raw[STAGES.index("Dispatch"), :15, 26].min())
-            start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()), gather_start)
+            if independent_map:
+                # The producer and Cube may already be running before first GET
+                # completion. The additive window follows the AIV1 handoff.
+                start = gather_start
+            else:
+                start = min(start, int(raw[STAGES.index("GMM1"), 28::2, 173].min()), gather_start)
         end = int(return_quant[:56, 0].min())
         for stage in (*GMM, "SwiGLU quant"):
             del bounds[stage]
@@ -998,7 +1049,10 @@ def decode(path, case, bs, rank):
     if waves and raw[STAGES.index("Map"), 0, 6]:
         # AIV0 is already feeding L1 while AIV1 dispatches the head.
         maps = raw[STAGES.index("Map"), 1:56:2]
-        bounds["Map"] = (int(maps[:, 0].min()), int(maps[:, 1].max()))
+        map_end = int(maps[:, 1].max())
+        if independent_map:
+            map_end = min(map_end, bounds["GMM waves"][0])
+        bounds["Map"] = (int(maps[:, 0].min()), map_end)
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):
