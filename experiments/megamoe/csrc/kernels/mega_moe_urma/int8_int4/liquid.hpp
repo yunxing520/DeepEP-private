@@ -25,11 +25,12 @@ constexpr bool groupReturn = true;
 constexpr bool groupReturn = false;
 #endif
 constexpr bool orderedReturn = bf16Return || groupReturn;
-// Each 256-channel fragment has four FP32 scales in one 32-byte DMA block.
-constexpr int fragmentBytes = 256 + 32;
+// One contiguous scale suffix. Case3 uses 60 of its 64 FP32 slots,
+// case4 uses all of them. The suffix is aligned for one row DMA.
+constexpr int returnScaleBytes = 64 * sizeof(float);
 __aicore__ constexpr int returnRowBytes(int width)
 {
-    return groupReturn ? width / 256 * fragmentBytes : width * (bf16Return ? 2 : 1);
+    return groupReturn ? width + returnScaleBytes : width * (bf16Return ? 2 : 1);
 }
 // A dispatch route's low half is the return address, including its source rank.
 constexpr int routeBits = 16;
@@ -415,13 +416,14 @@ __simd_vf__ inline void StoreGroupedRow(__ubuf__ int32_t* dots, __ubuf__ float* 
     float rowScale, __ubuf__ int8_t* dst, uint16_t fragments)
 {
     auto mask = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<float> divisor, inv127, one;
-    Duplicate(divisor, 127.0f);
-    Duplicate(inv127, 1.0f / 127.0f);
+    // A BF16 significand times 129/16384 is exact in FP32.
+    // FMA adds the remaining 1/(127*16384) in one rounding.
+    RegTensor<float> residual, one;
+    Duplicate(residual, 1.0f / (127.0f * 16384.0f));
     Duplicate(one, 1.0f);
     for (uint16_t f = 0; f < fragments; ++f) {
-        auto* block = dst + f * fragmentBytes;
-        auto* scales = reinterpret_cast<__ubuf__ float*>(block + 256);
+        auto* block = dst + f * 256;
+        auto* scales = reinterpret_cast<__ubuf__ float*>(dst + fragments * 256) + f * 4;
 #pragma unroll
         for (int group = 0; group < 4; ++group) {
             const int col = f * 256 + group * 64;
@@ -430,11 +432,8 @@ __simd_vf__ inline void StoreGroupedRow(__ubuf__ int32_t* dots, __ubuf__ float* 
             Abs(peak, value, mask);
             ReduceMax(peak, peak, mask);
             Duplicate(peak, peak, mask);
-            // Compensate both divisions before rounding to nearest even.
-            Div(scale, peak, divisor, mask);
-            Muls(negative, scale, -1.0f, mask);
-            MulAddDst(peak, negative, divisor, mask);
-            MulAddDst(scale, peak, inv127, mask);
+            Muls(scale, peak, 129.0f / 16384.0f, mask);
+            MulAddDst(scale, peak, residual, mask);
             StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales + group, scale, mask);
             Maxs(scale, scale, 1.0e-30f, mask);
             Div(reciprocal, one, scale, mask);
@@ -504,11 +503,9 @@ __aicore__ inline void ReturnRowsPipelined(
     const int active = limit - first < banks ? limit - first : banks;
     for (int bank = 0; bank < active; ++bank) {
         if constexpr (groupReturn) {
-            // The last 16 bytes of each fragment are padding. Clear once
-            // per bank, before the vector loop reuses it across rows.
-            LocalTensor<int32_t> clear(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes,
-                                       returnRowBytes(width) / 4);
-            Duplicate(clear, 0, returnRowBytes(width) / 4);
+            // Clear the scale padding once per bank before vector stores.
+            LocalTensor<int32_t> clear(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes + width, 64);
+            Duplicate(clear, 0, 64);
         }
         SetFlag<HardEvent::MTE3_V>(bank);
         SetFlag<HardEvent::V_MTE2>(bank);

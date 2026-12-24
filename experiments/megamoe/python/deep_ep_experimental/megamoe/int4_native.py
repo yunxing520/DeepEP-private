@@ -14,6 +14,10 @@ import tempfile
 TRACE_DETAIL = os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1"
 
 
+# The two supported widths share a 64-slot FP32 scale suffix.
+RETURN_SCALE_BYTES = 64 * 4
+
+
 def _compile(urma=False, *, fused=False, trace=False, group_k=256, bf16_return=False, group_return=False):
     import deep_ep
 
@@ -169,7 +173,7 @@ class LiquidKernels:
         dot = self.matmul(q, weight, ends, small=small, trace_args=trace_args)
         width = dot.size(1) // 2 if weight.gate_up else dot.size(1)
         direct = (self.bf16_return or self.group_return) and not weight.gate_up
-        wire_width = width // 256 * 288 if direct and self.group_return else width
+        wire_width = width + RETURN_SCALE_BYTES if direct and self.group_return else width
         dtype = torch.bfloat16 if direct and self.bf16_return else torch.int8
         codes = torch.empty((q.size(0), wire_width), device=q.device, dtype=dtype)
         scales = None if direct else torch.empty_like(scale)

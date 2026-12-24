@@ -1793,13 +1793,13 @@ __simd_vf__ inline void FoldOrdered(__ubuf__ bfloat16_t* rows, __ubuf__ float* w
             RegTensor<float> value;
             if constexpr (groupReturn) {
                 const int group = column / 64 + v;
-                auto* block = reinterpret_cast<__ubuf__ int8_t*>(rows) + s * strideBytes + group / 4 * fragmentBytes;
+                auto* block = reinterpret_cast<__ubuf__ int8_t*>(rows) + s * strideBytes;
                 RegTensor<int8_t> packed;
                 RegTensor<uint32_t> decoded, exponent;
                 RegTensor<float> scale;
                 Duplicate(exponent, 0x4b000080U);
-                LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, block + group % 4 * 64);
-                LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, reinterpret_cast<__ubuf__ float*>(block + 256) + group % 4);
+                LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, block + group * 64);
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, reinterpret_cast<__ubuf__ float*>(block + strideBytes - returnScaleBytes) + group);
                 Xor(decoded, reinterpret_cast<RegTensor<uint32_t>&>(packed), exponent, mask);
                 Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
                 Mul(value, value, scale, mask);

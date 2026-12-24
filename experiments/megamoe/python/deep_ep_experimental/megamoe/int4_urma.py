@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 
-from .int4_native import LiquidKernels
+from .int4_native import RETURN_SCALE_BYTES, LiquidKernels
 from .int4_runtime import SMALL_BATCHES
 
 # Fixed source directory shared by every captured batch size (Wire::SourceMeta).
@@ -16,7 +16,7 @@ def symmetric_bytes(capacity, hidden, experts, *, bf16_return=False, group_retur
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     return_bytes = 2 * hidden if bf16_return else hidden + 4
     if group_return:
-        return_bytes = hidden // 256 * 288
+        return_bytes = hidden + RETURN_SCALE_BYTES
     size = 4096 + (16 * experts + SOURCE_WORDS) * 4 + capacity * 8 * (16 * (hidden + 4) + return_bytes)
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
@@ -224,7 +224,7 @@ class UrmaPlan:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.
             if kernels.group_return:
-                tx = (rx_q.new_empty((rows, width // 256 * 288)), None)
+                tx = (rx_q.new_empty((rows, width + RETURN_SCALE_BYTES)), None)
             elif kernels.bf16_return:
                 tx = (torch.empty_like(rx_q, dtype=torch.bfloat16), None)
             else:
