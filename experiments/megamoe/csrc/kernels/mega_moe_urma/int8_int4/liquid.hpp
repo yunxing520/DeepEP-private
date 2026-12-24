@@ -563,12 +563,16 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
 }
 
 // Split expert-major rows into contiguous stripes to reuse channel multipliers.
-template <int stage, bool ahead = false>
-__aicore__ inline void ProjectRows(
-    __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
-    __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
-    __gm__ int32_t* destinations, int begin, int end, int width,
-    int worker = GetBlockIdx(), int workers = GetBlockNum(), int dotStride = 0 LIQUID_SAMPLE_PARAM)
+struct LocalRowStore {
+    static constexpr bool direct = false;
+};
+
+template <int stage, bool ahead = false, typename Store = LocalRowStore>
+__aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+                                   __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes,
+                                   __gm__ float* scales, __gm__ int32_t* destinations, int begin, int end, int width,
+                                   int worker = GetBlockIdx(), int workers = GetBlockNum(),
+                                   int dotStride = 0 LIQUID_SAMPLE_PARAM, Store store = {})
 {
     const int rows = end - begin;
     const int first = begin + rows * worker / workers;
@@ -653,8 +657,12 @@ __aicore__ inline void ProjectRows(
         inputs.FreeTensor(data);
         outputs.EnQue(out);
         auto ready = outputs.DeQue<int8_t>();
-        DataCopy(gCodes[target * width], ready, width);
-        DataCopyPad(gScales[target], ready[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+        if constexpr (Store::direct) {
+            store.write(target, ready, width);
+        } else {
+            DataCopy(gCodes[target * width], ready, width);
+            DataCopyPad(gScales[target], ready[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+        }
         outputs.FreeTensor(ready);
     }
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL

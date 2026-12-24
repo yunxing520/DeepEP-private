@@ -47,6 +47,9 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
         source_headers.append(header.with_name("exchange.hpp"))
         inputs.extend([source_headers[-1], sdk / "_build_info.json", header.parent.parent / "mega_moe_urma_tiling.hpp"])
         inputs.extend(sorted((header.parent.parent / "common").glob("*.hpp")))
+        if fused and group_k == 64:
+            source_headers.append(header.with_name("short_packets.hpp"))
+            inputs.append(source_headers[-1])
         include = [root, shmem / "include", shmem / "src", shmem / "src/device", shmem / "src/device_simt"]
         flags.extend(f"-I{folder}" for folder in include)
         flags.extend(["-std=c++17", "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1", "-DDEEPEP_MEGAMOE_URMA=1"])

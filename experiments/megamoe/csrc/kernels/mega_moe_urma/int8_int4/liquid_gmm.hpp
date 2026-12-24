@@ -337,6 +337,7 @@ struct Projection {
     uint32_t k;
     uint32_t stride;
     uint32_t task;
+    bool shortPrime = false;
 #ifdef DEEPEP_LIQUID_TRACE
     int issued = 0;
 #endif
@@ -494,6 +495,37 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // Carry the MIX prefetch queue across column and wave boundaries.
     // Both projections have the same packed format. A pending bank
     // only needs its sequence number to complete the UB-to-L1 copy.
+    if constexpr (!single && groupK == 64) {
+        // Only the actual first FC1 (expert, column) can consume the L1 data
+        // from dispatch. The stored tile order is unchanged on a miss.
+        if (projection.shortPrime && sequence == 0 && get_block_idx() >= 8 && e * columns + col == get_block_idx()) {
+            constexpr uint32_t count = 5;
+            for (uint32_t j = 0; j < count; ++j) {
+                asc_sync_intra_wait(PIPE_MTE3, emptyFlag + j);
+                asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(get_subblockid(), j));
+            }
+            for (uint32_t j = count; j < groups; ++j) {
+                LoadWeight<banks, false>(packed, params, startTile + j, j, policy);
+                if (j >= count + ahead) Produce<banks, false>(j - ahead);
+            }
+            sequence += groups;
+            return;
+        }
+    }
+    if constexpr (banks == 5 && !single && groupK == 64) {
+        // 3840 and 1280 are both exact multiples of five K256 tiles.
+        // The UB and L1 rings turn together; every event ID in the inner
+        // loop is known at compile time, even across column boundaries.
+        for (uint32_t p = 0; p < groups; p += 5) {
+#pragma unroll
+            for (uint32_t j = 0; j < 5; ++j) {
+                LoadWeight<5, false>(packed, params, startTile + p + j, j, policy);
+                if (sequence != firstPending || p || j == 4) Produce<5, false>((j + 1) % 5);
+            }
+        }
+        sequence += groups;
+        return;
+    }
     const uint32_t firstHalf = sequence * halves;
     // A primed input is already in L1, with its original slot and sequence.
     const uint32_t skip = single && firstHalf == 0 && firstPending ? firstPending + ahead : 0;

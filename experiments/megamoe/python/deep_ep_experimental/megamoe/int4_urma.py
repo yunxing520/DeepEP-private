@@ -12,6 +12,9 @@ from .int4_runtime import SMALL_BATCHES
 def symmetric_bytes(capacity, hidden, experts):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     size = 4096 + 16 * experts * 4 + 17 * capacity * 8 * (hidden + 4)
+    # Direct short returns align the FP32 scale and next W4A8 packet independently.
+    if hidden == 3840 and experts == 384:
+        size += 28 * min(capacity, 10) * 8
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
@@ -28,6 +31,11 @@ class UrmaKernels(LiquidKernels):
             func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
             func.restype = None
         if fused:
+            if group_k == 64:
+                self.lib.liquid_short_forward.argtypes = [ctypes.c_void_p] * 22 + [ctypes.c_int] * 4
+                self.lib.liquid_short_forward.restype = None
+                self.lib.liquid_combine_packets.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 6
+                self.lib.liquid_combine_packets.restype = None
             self.lib.liquid_standalone_slots.argtypes = [ctypes.c_int]
             self.lib.liquid_standalone_slots.restype = ctypes.c_int
             self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 6
@@ -50,6 +58,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_combine.restype = None
         if trace:
             for function in (
+                *((self.lib.liquid_short_forward, self.lib.liquid_combine_packets) if group_k == 64 else ()),
                 self.lib.liquid_route, self.lib.liquid_route_pack, self.lib.liquid_route_pack_int8,
                 self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
                 self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
@@ -86,6 +95,39 @@ class UrmaPlan:
         self.warm_inputs = None
         self.graph_inputs = []
 
+    def _short_packets(self, buf, kernels, weights, x, y, stats, trace_args):
+        import torch
+
+        rank, slots, width, local, capacity = self.wire
+        if x is None:
+            data, scale = buf.x[:self.bs], buf.x_sf[:self.bs]
+        else:
+            data, scale = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
+        ids = buf.topk_idx[:self.bs]
+        rows = 16 * slots
+        ends = torch.empty(local, dtype=torch.int64, device=self.device)
+        index = torch.empty(rows, dtype=torch.int32, device=self.device)
+        experts = torch.empty_like(index)
+        completion = index.new_empty(32)
+        rx = data.new_empty((rows, width))
+        sx = scale.new_empty(rows)
+        activation = data.new_empty((rows, buf.intermediate_hidden))
+        ratios = scale.new_empty(rows)
+        dot = index.new_empty((rows, width))
+        stream = torch.npu.current_stream(self.device).npu_stream
+        kernels.lib.liquid_short_forward(
+            stream, rx.data_ptr(), weights.w1.tiles.data_ptr(), weights.w1.params.data_ptr(), ends.data_ptr(),
+            dot.data_ptr(), weights.w1.scales.data_ptr(), sx.data_ptr(), experts.data_ptr(),
+            weights.w2.smooth.data_ptr(), activation.data_ptr(), ratios.data_ptr(), completion.data_ptr(),
+            self.base, data.data_ptr(), scale.data_ptr(), stats.data_ptr() if stats is not None else None,
+            index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(),
+            ids.data_ptr(), rank, slots, capacity, ids.element_size(), *trace_args,
+        )
+        kernels.lib.liquid_combine_packets(
+            stream, self.base, ids.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), *self.wire,
+            ids.element_size(), *trace_args,
+        )
+
     def run(self, buf, weights, x, y, stats, *, timer=None):
         import torch
 
@@ -93,6 +135,8 @@ class UrmaPlan:
         rows = 16 * slots
         kernels = self.kernels if timer is None else buf._runtime.trace_kernels
         trace_args = () if timer is None else (timer.data_ptr(),)
+        if kernels.fused and local == 24 and self.bs in (1, 10) and weights.w1.spec.group_k == 64:
+            return self._short_packets(buf, kernels, weights, x, y, stats, trace_args)
         lib = kernels.lib
         # Fetch the stream immediately before every direct launch. torch_npu
         # drains pending host tasks when exposing the underlying ACL stream.
