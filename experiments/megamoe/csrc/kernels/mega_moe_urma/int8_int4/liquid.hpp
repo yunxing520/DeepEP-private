@@ -460,7 +460,7 @@ __aicore__ inline void ReturnRowsPipelined(
     }
 }
 
-// A balanced expert has at most 150 rows, split across at least 12 lanes.
+// Each expert is split across at least 12 lanes on the streamed path.
 // Prefetch the next channel vector on the same MTE2 pipe as this
 // expert's dot rows. The first MTE2_V of its successor covers both.
 __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channels,
@@ -472,7 +472,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
     constexpr int width = 1280;
     constexpr int stride = 3840;
     constexpr int inputBytes = 2 * width * sizeof(int32_t);
-    constexpr int maximum = (150 + 11) / 12;
+    constexpr int maximum = streamMaxRows / 12;
     constexpr int coeff = maximum * inputBytes;
     constexpr int channelStride = 64 * 1024;
     constexpr int scratch = coeff + inputBytes;
@@ -501,7 +501,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
     LocalTensor<int32_t> dots(TPosition::VECCALC, 0, maximum * width * 2);
     LocalTensor<int8_t> out(TPosition::VECCALC, packed, maximum * width);
     LocalTensor<float> ratios(TPosition::VECCALC, meta, maximum * 8);
-    asc_sync_intra_wait(PIPE_MTE2, flag);
+    if (flag >= 0) asc_sync_intra_wait(PIPE_MTE2, flag);
     SetFlag<HardEvent::MTE2_S>(7);
     const int chunks = (rows + rowsPerLoad - 1) / rowsPerLoad;
     for (int b = 0; b < chunks; ++b) {
@@ -517,23 +517,26 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
         DataCopy(later, coeffs[(expert + 1) * 2 * width], 2 * width);
     }
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    asc_store_dev(sample + 2, static_cast<int64_t>(rows));
-    SampleFix(sample);
-#else
-    WaitFlag<HardEvent::MTE2_S>(7);
+    if (sample) {
+        asc_store_dev(sample + 2, static_cast<int64_t>(rows));
+        SampleFix(sample);
+    } else
 #endif
+    {
+        WaitFlag<HardEvent::MTE2_S>(7);
+    }
     for (int b = 0; b < chunks; ++b) {
         const int row = b * rowsPerLoad;
         const int count = rows - row < rowsPerLoad ? rows - row : rowsPerLoad;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-        if (!b && !worker) Tick(sample + activationWords - 1);
+        if (sample && !b && !worker) Tick(sample + activationWords - 1);
 #endif
         WaitFlag<HardEvent::MTE2_V>(b);
         for (int i = row; i < row + count; ++i) {
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-            const bool probe = !i && !worker;
+            const bool probe = sample && !i && !worker;
             if (probe) FinishVector();
-            const int64_t issuedAt = asc_get_system_cycle();
+            const int64_t issuedAt = sample ? asc_get_system_cycle() : 0;
 #endif
             ProjectRow<Activation, true>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
                 reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()),
@@ -543,7 +546,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
                 reinterpret_cast<__ubuf__ float*>(ratios.GetPhyAddr()) + i * 8, rowScales[first + i], width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             if (probe) FinishVector();
-            RecordIssue(sample + 4 + i, issuedAt);
+            if (sample) RecordIssue(sample + 4 + i, issuedAt);
 #endif
         }
         SetFlag<HardEvent::V_MTE3>(b);
@@ -553,7 +556,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
                     {static_cast<uint16_t>(count), 4U, 0U, 0U, 0U});
     }
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    Tick(sample + 3);
+    if (sample) Tick(sample + 3);
 #endif
     SetFlag<HardEvent::MTE3_MTE2>(6);
     WaitFlag<HardEvent::MTE3_MTE2>(6);

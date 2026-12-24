@@ -1,5 +1,11 @@
 #pragma once
 
+namespace liquid256 {
+// Twelve activation lanes can each retain 15 rows and both channel
+// vectors in UB. Larger or empty experts use the multi-tile schedule.
+constexpr int streamMaxRows = 12 * 15;
+}
+
 // The normal JIT has neither an extra launch argument nor any clock reads.
 // A trace stores the last replay only. One writer per (stage, logical lane).
 #ifdef DEEPEP_LIQUID_TRACE
@@ -32,16 +38,16 @@ enum class TraceStage {
 // ceil((65536 / 256 + 40) * 16 / 28) for the two supported EP16 shapes.
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
 // Per block: AIV0 issues at most 390 K128 halves. AIV1 processes
-// at most 13 activation rows and 150 return rows for each of 24 experts.
-constexpr int detailStride = 5056;
+// at most 15 activation rows and 180 return rows for each of 24 experts.
+constexpr int detailStride = 5824;
 constexpr int activationOffset = 512;
 constexpr int activationWords = 24;
 constexpr int returnOffset = 1152;
-constexpr int returnWords = 160;
-constexpr int tailOffset = 4992;
+constexpr int returnWords = 192;
+constexpr int tailOffset = 5760;
 constexpr int tailWords = 8;
 static_assert(400 + 390 / 10 < activationOffset);
-static_assert(activationWords >= 4 + 13 + 1 && returnWords >= 4 + 150 + 1 && tailWords >= 4 + 3 + 1);
+static_assert(activationWords >= 4 + streamMaxRows / 12 + 1 && returnWords >= 4 + streamMaxRows + 1 && tailWords >= 4 + 3 + 1);
 static_assert(28 * detailStride <= 12 * 84 * 192);
 static_assert(activationOffset + 24 * activationWords <= returnOffset);
 static_assert(returnOffset + 24 * returnWords <= tailOffset);

@@ -365,9 +365,10 @@ def split_stream_detail(events, records, maps):
             slot = index
             if index == 23 and vector % 2 and block >= 16:
                 slot = 22
-            elif index == 22 and not vector % 2 and records.shape[1] == 5056:
+            elif index == 22 and not vector % 2 and records.shape[1] >= 5056:
                 slot = 23
-            offset, capacity = 1152 + 160 * slot, 160
+            capacity = 192 if records.shape[1] == 5824 else 160
+            offset = 1152 + capacity * slot
         rec = records[block, offset:offset + capacity]
         fix, ready, count, drain = map(int, rec[:4])
         if not 0 <= count <= len(rec) - 5:
@@ -514,7 +515,7 @@ def decode(path, case, bs, rank):
                               "Wait remaining peer" if lane < 15 else "Exit", *labels[6:])
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
                     if label == "TopK late rows":
-                        for pos in range(16, 40, 3):
+                        for pos in range(16, 46, 3):
                             peer_mask, entered, ready = map(int, rec[pos:pos + 3])
                             if not peer_mask:
                                 break
@@ -948,7 +949,7 @@ def decode(path, case, bs, rank):
         windows[stage] = (begin, following)
     if stream and raw[STAGES.index("GMM1"), 0, 191] == 8:
         if len(words) > size:
-            stride = 5056 if inline_return else 4928
+            stride = (5824 if return_quant[56, 110] == 5824 else 5056) if inline_return else 4928
             details = words[size:size + 28 * stride].reshape(28, stride)
             events = split_stream_detail(events, details, raw[STAGES.index("Map")])
         else:

@@ -28,6 +28,9 @@ extern "C" int liquid_standalone_slots(int local)
 // Release E0..2 first, then E3..5 in a separate write. The remaining
 // experts are read directly into their final FC1 positions.
 constexpr int launchExperts = 3;
+// Avoid fragmenting small packets when a source exceeds twice its
+// proportional share of the first three experts.
+constexpr int minHeadRows = 32;
 constexpr int pushedExperts = firstReadExpert;
 constexpr int pullBit = 1 << 30;
 constexpr int readGroups = 5;
@@ -43,7 +46,6 @@ struct Wire {
     // Fifteen remote senders each own one prefix + scale packet. Local rows
     // stay in the local pack, so this fits the original sixteen scale stripes.
     int merged = 0;
-    static_assert(15 * (448 * 8 + 32) <= 16 * 448 * 8);
     __aicore__ inline int MetaOffset(int source, int receiver) const
     {
         const int stripe = source - (source > receiver);
@@ -138,7 +140,7 @@ __aicore__ inline void PutWithEpoch(__gm__ uint8_t* base, Wire w, int peer, int 
 
 __aicore__ inline bool DirectPull(int rank, int peer, int slots, int local)
 {
-    return local == 24 && slots == 448 * 8 && rank != peer;
+    return local == 24 && slots >= 15 * 32 && rank != peer;
 }
 
 // Record the completion target for each group in the local signal slot.
@@ -199,10 +201,12 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     const uint64_t sequence = PostPrefix(base, ends, scales, w, peer, first, rows);
     LIQUID_TRACE_MARK(10);
     const bool pull = w.merged && DirectPull(w.rank, peer, w.slots, w.local);
+    static_assert(launchExperts == 24 / gmm::headDivisor);
     const int prefixExperts = pull ? launchExperts : w.local / gmm::headDivisor;
     const int stripe = ReadGmBypassDCache(ends + begin + prefixExperts - 1) - first;
     int head = stripe;
-    if (!pull && stripe > w.slots / gmm::headLoadDivisor) {
+    const bool hot = stripe > w.slots / gmm::headLoadDivisor && (!pull || stripe > minHeadRows);
+    if (hot) {
         const int count = ReadGmBypassDCache(ends + begin) - first;
         head = count < firstRowsPerSource ? count : firstRowsPerSource;
     }
@@ -217,7 +221,13 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     LIQUID_TRACE_MARK(12);
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
-    if (!pull) {
+    if (pull && hot) {
+        // Queue the hot suffix immediately so the next wave does not
+        // wait on both the MIX launch and the bulk transfer.
+        const int stop = ReadGmBypassDCache(ends + begin + pushedExperts - 1) - first;
+        PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
+            target + head * w.width, codes + (first + head) * w.width, (stop - head) * w.width);
+    } else if (!pull) {
         const int middleEnd = gmm::MiddleExperts(w.local);
         const int middle = ReadGmBypassDCache(ends + begin + middleEnd - 1) - first;
         PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
@@ -470,7 +480,7 @@ constexpr int stripeIdsOffset = countsOffset + 2 * maxExperts * sizeof(uint16_t)
 constexpr int routeIdsOffset = 8192;
 constexpr int mapOffset = 3072;
 static_assert((maxExperts + 1 + routeStripe + maxExperts / 32) * sizeof(int32_t) <= mapOffset);
-static_assert(stripeIdsOffset + 64 * sizeof(uint32_t) <= routeIdsOffset);
+static_assert(stripeIdsOffset + routeStripe * sizeof(uint32_t) <= routeIdsOffset);
 
 #ifdef __DAV_C310_VEC__
 // Each match mask selects just the low byte of matching INT32 IDs. Group
@@ -485,10 +495,10 @@ __simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::Reg
         counts, reinterpret_cast<RegTensor<uint8_t>&>(keys), selected);
 }
 
-// All 56 blocks see the same 3584 IDs. Snapshot the three banks at
-// the boundary of this block's 64 IDs, then finish the global histogram.
-__simd_vf__ inline void RouteCounts448(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
-                                    uint32_t first)
+// Count both sides of the stripe separately. The boundary is always
+// 32-byte aligned, but either side can end part-way through a vector.
+__simd_vf__ inline void MergedRouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
+                                    uint32_t first, uint32_t slots)
 {
     using namespace AscendC::Reg;
     auto bins = CreateMask<uint16_t, MaskPattern::ALL>();
@@ -499,7 +509,8 @@ __simd_vf__ inline void RouteCounts448(__ubuf__ uint32_t* ids, __ubuf__ uint16_t
     RegTensor<uint32_t> low;
     Duplicate(low, 127U);
     for (uint32_t start = 0; start < first; start += 64) {
-        auto words = CreateMask<uint32_t, MaskPattern::ALL>();
+        uint32_t remaining = first - start;
+        auto words = UpdateMask<uint32_t>(remaining);
         RegTensor<uint32_t> values, bank, keys;
         LoadAlign(values, ids + start);
         ShiftRights(bank, values, static_cast<int16_t>(7), words);
@@ -511,8 +522,9 @@ __simd_vf__ inline void RouteCounts448(__ubuf__ uint32_t* ids, __ubuf__ uint16_t
     StoreAlign(counts + maxExperts, bank0, bins);
     StoreAlign(counts + maxExperts + 128, bank1, bins);
     StoreAlign(counts + maxExperts + 256, bank2, bins);
-    for (uint32_t start = first; start < 3584; start += 64) {
-        auto words = CreateMask<uint32_t, MaskPattern::ALL>();
+    for (uint32_t start = first; start < slots; start += 64) {
+        uint32_t remaining = slots - start;
+        auto words = UpdateMask<uint32_t>(remaining);
         RegTensor<uint32_t> values, bank, keys;
         LoadAlign(values, ids + start);
         ShiftRights(bank, values, static_cast<int16_t>(7), words);
@@ -570,23 +582,24 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
 }
 #endif
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
+__simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
     __gm__ int32_t* inverse, __gm__ int32_t* ends,
-    __ubuf__ int32_t* starts, __ubuf__ uint16_t* counts, __gm__ int32_t* scales, __ubuf__ const int32_t* rowScales)
+    __ubuf__ int32_t* starts, __ubuf__ uint16_t* counts, __gm__ int32_t* scales, __ubuf__ const int32_t* rowScales,
+    int stripe, int slots)
 {
     const int tid = Simt::GetThreadIdx<0>();
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int block = Simt::GetBlockIdx();
-    const int first = block * 64;
-    // The starts table, twelve totals, twelve valid counts and 64 keys
+    const int first = block * stripe;
+    // The starts table, twelve totals, twelve valid counts and stripe keys
     // must fit before the per-block destinations in the first 8 KiB of UB.
-    static_assert((384 + 12 + 12 + 64) * sizeof(int32_t) <= mapOffset);
+    static_assert((384 + 12 + 12 + routeStripe) * sizeof(int32_t) <= mapOffset);
     auto* bins = starts + 384;
     auto* valid = bins + 12;
     auto* keys = valid + 12;
-    if (tid < 64) {
-        const int id = reinterpret_cast<__ubuf__ const int32_t*>(stripeIdsOffset)[tid];
+    if (tid < stripe) {
+        const int id = first + tid < slots ? reinterpret_cast<__ubuf__ const int32_t*>(stripeIdsOffset)[tid] : -1;
         keys[tid] = static_cast<unsigned>(id) < 384 ? id : 384;
     }
     const int n = counts[tid];
@@ -627,7 +640,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
         if (column < 8) header[column] = column == 7 ? origin : 0;
         header[column + 8] = end;
     }
-    if (tid >= 256) return;
+    if (tid >= stripe * 4) return;
     // Four lanes count equal keys before i. Preserve the input order
     // even for repeated experts and move masked slots behind valid rows.
     const int i = tid / 4;
@@ -635,7 +648,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
     const int sublane = tid % 4;
     int ordinal = 0;
 #pragma unroll
-    for (int j = 0; j < 64; j += 4) {
+    for (int j = 0; j < routeStripe; j += 4) {
         ordinal += (j + sublane < i) && (keys[j + sublane] == key);
     }
     ordinal += Simt::WarpShflDownSync(ordinal, 2);
@@ -643,10 +656,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanStripe448(
     const int bin = key / 32;
     const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
     const int start = (bin ? earlier : 0) + (key == 384 ? first - validBefore : starts[key]);
-    if (!sublane) {
+    if (!sublane && first + i < slots) {
         const int row = start + ordinal;
         inverse[first + i] = row;
-        starts[mapOffset / sizeof(int32_t) + i] = key == 384 ? 3584 : row;
+        starts[mapOffset / sizeof(int32_t) + i] = key == 384 ? slots : row;
         if (key < 384) scales[row + 32 * (key / 24 + 1)] = rowScales[(i / 8) * 8];
     }
 }
@@ -892,7 +905,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
 #ifdef __DAV_C310_VEC__
     InitSocState();
     const int block = get_block_idx();
-    // At most 448 tokens fit exactly in 56 vector-aligned stripes.
+    // The merged path has at least 15 active stripes, covering all 12 header writers.
     const bool shortRoute = slots <= blocks * 8;
     const int longStripe = slots <= blocks * 64 ? 64 : routeStripe;
     const int stripe = shortRoute ? 8 : (slots <= blocks * 32 ? 32 : longStripe);
@@ -937,9 +950,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
                         {false, 0U, 0U, 0.0f});
             if (base) {
                 // Route needs the scale and IDs only. Start its histogram
-                // while MTE2 is still loading the eight INT8 rows for Pack.
-                LocalTensor<uint32_t> inputKeys(TPosition::VECCALC, stripeIdsOffset, 64);
-                DataCopy(inputKeys, source[first], 64);
+                // while MTE2 is still loading the INT8 rows for Pack.
+                LocalTensor<uint32_t> inputKeys(TPosition::VECCALC, stripeIdsOffset, routeStripe);
+                DataCopy(inputKeys, source[first], tokens * 8);
                 DataCopy(data, source, slots);
                 SetFlag<HardEvent::MTE2_V>(0);
             }
@@ -987,7 +1000,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             WaitFlag<HardEvent::MTE2_V>(0);
             auto* counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
             if (base) {
-                RouteCounts448(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, first);
+                MergedRouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, first, slots);
             } else {
                 RouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, experts,
                             slots, first / 64 * 64);
@@ -995,9 +1008,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             PipeBarrier<PIPE_V>();
             auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
             if (base) {
-                Simt::VF_CALL<ScanStripe448>(Simt::Dim3{384}, inverse, ends,
+                Simt::VF_CALL<ScanMergedStripe>(Simt::Dim3{384}, inverse, ends,
                     histogram, counts, reinterpret_cast<__gm__ int32_t*>(packedScale),
-                    reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset));
+                    reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset), stripe, slots);
             } else if (stripe == 32) {
                 Simt::VF_CALL<RouteLarge<int32_t, 32, true>>(Simt::Dim3{threads}, ids, inverse, ends,
                     histogram, experts, slots, counts);
@@ -1012,7 +1025,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             WaitFlag<HardEvent::V_S>(0);
         }
     }
-    if (!tokens) {
+    // Even an empty stripe owns its synchronization events and possibly a peer QP.
+    if (!tokens && !base) {
         LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
         return;
     }
@@ -1022,7 +1036,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
             LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
             LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
-            WaitFlag<HardEvent::MTE2_MTE3>(0);
+            if (tokens) WaitFlag<HardEvent::MTE2_MTE3>(0);
             for (int i = 0; i < tokens; ++i) {
 #pragma unroll
                 for (int slot = 0; slot < 8; ++slot) {
@@ -1190,10 +1204,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
 #ifdef DEEPEP_LIQUID_STATIC
         // At src == 0, part spans [0, e) on each source. If any remote
         // sender shortened its stripe, only expert 0 is safe to gather.
-        if (merged && src == 0 && e == launchExperts) {
-            if (lane == 0) groupEnds[local] = row;
-        } else if (!merged && slots > StandaloneSlots(local) && src == 0 && e == local / gmm::headDivisor) {
-            const bool trimmed = lane != rank && part > slots / gmm::headLoadDivisor;
+        if (slots > StandaloneSlots(local) && src == 0 && e == local / gmm::headDivisor) {
+            const bool trimmed = part > slots / gmm::headLoadDivisor &&
+                                 (merged ? part > minHeadRows : lane != rank);
             const int anyTrimmed = Simt::WarpReduceAddSync(static_cast<int>(trimmed));
             int ready = row;
             if (anyTrimmed) {
@@ -1215,7 +1228,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
 #ifdef DEEPEP_LIQUID_STATIC
         // Merged remote prefixes live in the scale packet. The vacated
         // prefix area stores 16 exclusive source-row ends per expert.
-        if (merged && local == 24 && slots == 448 * 8 && lane == 0) {
+        if (merged && lane == 0) {
             auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(wireQ) - 16 * experts;
             rowEnds[16 * e + src] = row + count;
         }
@@ -1236,9 +1249,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         int headRow = row;
         int tailRow = row;
 #ifdef DEEPEP_LIQUID_STATIC
-        // The merged wire sends all of E0, even for a very hot source.
-        // The peer-owned return quantizer relies on a contiguous interval.
-        const bool splitHead = !merged && e == 0 && slots > StandaloneSlots(local);
+        const bool splitHead = e == 0 && slots > StandaloneSlots(local);
         if (splitHead) {
             // Keep each source in wire order but group the initial rows of
             // every source together, so Cube can start before the hot tail.
@@ -1542,7 +1553,7 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     const int source = last / slots;
     if (peer == source) return last % slots + 1;
     const int expert = expertIds[end - 1];
-    if (!merged && expert == 0) {
+    if (expert == 0) {
         const int count = ReadGmBypassDCache(prefix + begin) - first;
         const int head = count < firstRowsPerSource ? count : firstRowsPerSource;
         if (last % slots < firstRowsPerSource) return peer < source ? head : 0;
@@ -1641,7 +1652,7 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
     int total = 0;
     {
         LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, owner);
-        const bool stream = gmm::ExpertStream(groups, w.local, w.slots, w.merged);
+        const bool stream = gmm::ExpertStream(groups, w.local, w.merged);
         if (stream) {
             if (owner < 15) sender.peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
             LIQUID_TRACE_MARK(2);
@@ -1829,7 +1840,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                                         expertIds, groups, destinations, codes, scales LIQUID_TRACE_ARG);
     if (owner < 15) {
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
-        if (!gmm::ExpertStream(groups, w.local, w.slots, w.merged)) {
+        if (!gmm::ExpertStream(groups, w.local, w.merged)) {
             // If the third wave stopped inside an earlier expert, release
             // both notifications here, after the remaining scale writes.
             const int offset = w.Return() + w.slots * w.width + sender.first * 4;
@@ -1852,41 +1863,43 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                    reinterpret_cast<__gm__ float*>(inbox + w.slots * width),
                    codes, scales, inverse, weights, begin, ends[(w.rank + 1) * w.local - 1],
                    ends[w.Experts() - 1], w.rank * w.slots - begin, width, 0, width};
-    // The eight tokens owned by each lane need two 256-byte UB blocks
-    // for the expert IDs and the positions in the packed inbox.
-    static_assert(448 == blocks * 8);
-    constexpr int partials = 1024;
-    constexpr int arena = partials + 8 * width * sizeof(float);
+    // AIVs take strided tokens, including a partial last round. Keep
+    // TopK at eight independently of the number of tokens per AIV.
+    constexpr int maxTokens = (maxSlots / 8 + blocks - 1) / blocks;
+    const int tokens = (w.slots / 8 + blocks - 1 - owner) / blocks;
+    constexpr int mapBytes = maxTokens * 8 * sizeof(int32_t);
+    constexpr int partials = 2 * mapBytes + 16 * 32;
+    constexpr int arena = partials + maxTokens * width * sizeof(float);
     constexpr int bankBytes = 10 * width + 512;
     constexpr int banks = 2;
     static_assert(arena + banks * bankBytes <= 248 * 1024);
     GlobalTensor<bfloat16_t> dst;
     dst.SetGlobalBuffer(y);
     auto* partial = reinterpret_cast<__ubuf__ float*>(partials);
-    LocalTensor<int32_t> targets(TPosition::VECCALC, 0, 64);
-    LocalTensor<int32_t> positions(TPosition::VECCALC, 256, 64);
+    LocalTensor<int32_t> targets(TPosition::VECCALC, 0, maxTokens * 8);
+    LocalTensor<int32_t> positions(TPosition::VECCALC, mapBytes, maxTokens * 8);
     const int laneBegin = owner;
     constexpr int laneStride = blocks;
     // Each source owns one 128-byte signal slot. Cache the 32-byte
     // block containing its immutable local epoch alongside the row map.
     static_assert(signalStride == 128 && headSignal % 32 == 0);
     constexpr int epochStride = 32 / sizeof(uint64_t);
-    LocalTensor<uint64_t> epochs(TPosition::VECCALC, 512, 16 * epochStride);
+    LocalTensor<uint64_t> epochs(TPosition::VECCALC, 2 * mapBytes, 16 * epochStride);
     GlobalTensor<uint64_t> sequenceData;
     sequenceData.SetGlobalBuffer(LocalEpoch(base, 0));
     DataCopy(epochs, sequenceData, DataCopyParams{16, 1, signalStride / 32 - 1, 0});
-    int cuts[8];
-    uint32_t pending[8];
+    int cuts[maxTokens];
+    uint32_t pending[maxTokens];
     {
         GlobalTensor<int32_t> experts, packed;
         experts.SetGlobalBuffer(ids + laneBegin * 8);
         packed.SetGlobalBuffer(inverse + laneBegin * 8);
-        const DataCopyParams gather{8, 1, static_cast<uint16_t>(laneStride - 1), 0};
+        const DataCopyParams gather{static_cast<uint16_t>(tokens), 1, static_cast<uint16_t>(laneStride - 1), 0};
         DataCopy(targets, experts, gather);
         DataCopy(positions, packed, gather);
         SetFlag<HardEvent::MTE2_S>(7);
         WaitFlag<HardEvent::MTE2_S>(7);
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < tokens; ++i) {
             bool ready = src.valid == w.slots;
             uint32_t peers = 0;
 #pragma unroll
@@ -1909,7 +1922,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(timer.record + 9, static_cast<int64_t>(prefixSlots));
     int prefixRows = 0;
-    for (int i = 0; i < 8; ++i) prefixRows += cuts[i] != 0;
+    for (int i = 0; i < tokens; ++i) prefixRows += cuts[i] != 0;
     asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
 #endif
     LIQUID_TRACE_MARK(2);
@@ -1931,7 +1944,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     for (int pass = 0; pass < 3; ++pass) {
         const bool phase = pass != 0;
         if (pass == 1) PipeBarrier<PIPE_V>();
-        for (int step = 0; step < 8; ++step) {
+        for (int step = 0; step < tokens; ++step) {
             int i = step;
             if (pass == 0 && !cuts[i]) continue;
             if (pass == 1 && pending[i]) {
@@ -2339,6 +2352,9 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
     TraceSpan ret(trace, TraceStage::ReturnQuant, blocks + worker);
     asc_store_dev(ret.record + 108, static_cast<int64_t>(tailLanes));
     asc_store_dev(ret.record + 109, static_cast<int64_t>(tailStart));
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+    asc_store_dev(ret.record + 110, static_cast<int64_t>(detailStride));
+#endif
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
     asc_store_dev(act.record + 191, static_cast<int64_t>(12));
 #endif
@@ -2473,7 +2489,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // In the merged path the preceding RoutePack kernel has published the
     // complete INT8 stripe and the source headers. Overlap dispatch and the
     // first five L1 weight tiles in parallel on the two vector subblocks.
-    const bool fusedDispatch = w.merged && experts == 24 && w.slots == 448 * 8;
+    const bool fusedDispatch = w.merged;
 #ifdef __DAV_C310_VEC__
     if (get_subblockid() == 0) OpenRing<banks, true>();
 #else
@@ -2542,11 +2558,14 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 const int begin = peer * w.local;
                 const int peerBegin = begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
                 const int start = ReadGmBypassDCache(prefix + begin + launchExperts - 1);
-                const int stop = ReadGmBypassDCache(prefix + begin + pushedExperts - 1);
-                const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
-                const int target = w.Inbox() + (w.rank * w.slots + start - peerBegin) * w.width;
-                PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
-                    target, reinterpret_cast<__gm__ uint8_t*>(localQ) + start * w.width, (stop - start) * w.width);
+                const int stripe = start - peerBegin;
+                if (stripe <= minHeadRows || stripe <= w.slots / headLoadDivisor) {
+                    const int stop = ReadGmBypassDCache(prefix + begin + pushedExperts - 1);
+                    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+                    const int target = w.Inbox() + (w.rank * w.slots + start - peerBegin) * w.width;
+                    PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
+                        target, reinterpret_cast<__gm__ uint8_t*>(localQ) + start * w.width, (stop - start) * w.width);
+                }
                 LIQUID_TRACE_MARK(11);
             }
             asc_sync_inter_wait(PIPE_S, prefixDone);
@@ -2581,7 +2600,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     }
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
-    const bool stream = ExpertStream(ends, experts, w.slots, w.merged);
+    const bool stream = ExpertStream(ends, experts, w.merged);
 #ifdef __DAV_C310_CUBE__
     // The fallback discards the speculative column and returns its
     // five L1 credits. The weight producer also reclaims the UB inputs.
@@ -2605,7 +2624,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // its remaining rows. Empty experts still advance the same event.
     constexpr int earlyEnd = 12;
     constexpr int packetFlag = sendFlag + parts;  // One additional AIV inter-core event.
-    const bool split = experts == 24 && w.slots == 448 * 8 && cuts[1].row == ends[7] && cuts[2].row == ends[13];
+    const bool split = w.merged && cuts[1].row == ends[7] && cuts[2].row == ends[13];
     const int splitRow = split ? static_cast<int>(ends[earlyEnd - 1]) : cuts[1].row;
     // A long tail of tiny experts keeps AIV0 busy expanding weights.
     // Share the third return only when the remaining FC2 work is small.
@@ -2738,7 +2757,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 int lane = worker, lanes = workers;
                 // Fifteen lanes just submitted the first return. Give them
                 // a shorter final activation stripe to offset that delay.
-                if (wave == 3 && experts == 24 && w.slots == 448 * 8) {
+                if (wave == 3 && w.merged) {
                     const int boundary = beginRow + (endRow - beginRow) * 43 / 100;
                     if (worker < 15) {
                         endRow = boundary;
@@ -2749,8 +2768,20 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                         lanes -= 15;
                     }
                 }
-                row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
-                    scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
+                if (w.merged && endRow <= ends[0] && endRow > beginRow) {
+                    // WaitProjection has already acquired this wave's FIX.
+                    // The entire slice can reuse E0's channel vector.
+                    WaitFlag<HardEvent::MTE2_S>(7);
+                    const int chunk = lanes * (streamMaxRows / 12);
+                    for (int first = beginRow; first < endRow; first += chunk) {
+                        const int stop = first + chunk < endRow ? first + chunk : endRow;
+                        row_quant::ActivateStripe(dot, channels, rowScales, smooth, codes, scales,
+                            first, stop, lane, lanes, 0, -1, false);
+                    }
+                } else {
+                    row_quant::ProjectRows<Activation, true>(dot, channels, rowScales, expertIds, smooth, codes,
+                        scales, nullptr, beginRow, endRow, n / 2, lane, lanes, k);
+                }
                 PublishInput(activationFlag + wave);
                 LIQUID_TRACE_MARK(5 + 3 * wave);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2855,7 +2886,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // Derive the schedule from this rank's map on both Cube and AIV0.
     // The contiguous FC2 quotas require one M tile per expert and complete
     // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
-    bool linear = experts == 24 && w.slots == 448 * 8 && cuts[1].expert == 8 &&
+    bool linear = w.merged && cuts[1].expert == 8 &&
                   cuts[2].expert == 14 && cuts[3].expert == 19 &&
                   cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
     if (linear) {

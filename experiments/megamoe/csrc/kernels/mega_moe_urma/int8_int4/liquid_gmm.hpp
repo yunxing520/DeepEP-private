@@ -69,7 +69,8 @@ __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
     // BuildMap supplies the common prefix, including locally packed rows.
     const int rows = ends[experts];
-    return rows < 512 ? rows : 512;
+    constexpr int limit = 3 * streamMaxRows;
+    return rows < limit ? rows : limit;
 }
 
 static_assert((stages + actBanks) * tileBytes <= 512 * 1024);
@@ -410,16 +411,20 @@ __aicore__ inline void PublishProjection(int flag)
 
 // All three lanes and the separate final-return kernel select the same
 // schedule from the local map. The wire protocol is unchanged on other ranks.
-__aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots, int merged)
+__aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merged)
 {
-    if (!merged || experts != 24 || slots != 448 * 8 || ends[24] != 450) return false;
-    bool balanced = true;
+    if (!merged || experts != 24 || ends[24] != ends[2]) return false;
+    // Each expert needs a nonempty M tile and one in-UB activation
+    // stripe per lane. The row counts can differ across experts and ranks.
+    bool fits = true;
+    int previous = 0;
 #pragma unroll 4
     for (int e = 0; e < 24; ++e) {
-        const int count = e + 1;
-        balanced &= ends[e] == 149 * count + (count < 8 ? count : 8);
+        const int next = ends[e];
+        fits &= static_cast<uint32_t>(next - previous - 1) < streamMaxRows;
+        previous = next;
     }
-    return balanced;
+    return fits;
 }
 
 constexpr int streamLead = 4;

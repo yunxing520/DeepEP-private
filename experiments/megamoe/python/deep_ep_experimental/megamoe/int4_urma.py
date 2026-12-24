@@ -71,7 +71,8 @@ class UrmaPlan:
         self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
         self.kernels = buf._runtime.kernels
         # The grouped GETs need a dedicated send queue per peer.
-        self.hybrid = (self.kernels.fused and bs == 448 and self.local == 24 and
+        # Fifteen peer headers (32 words each) share the sixteenth scale stripe.
+        self.hybrid = (self.kernels.fused and bs * 8 >= 15 * 32 and self.local == 24 and
                        os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic")
         self.small = bs in SMALL_BATCHES
         if self.kernels.fused:
