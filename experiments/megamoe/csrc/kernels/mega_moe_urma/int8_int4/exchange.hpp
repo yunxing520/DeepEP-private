@@ -95,6 +95,10 @@ __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
 // Short batches use the first 32 bytes for MTE. Large batches use one
 // immutable local sequence and six independent incoming QP0 signals.
 constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
+constexpr int rowsReady = 48;
+constexpr uint32_t rowsProgressBits = 16;
+constexpr uint64_t rowsProgressMask = (1ULL << rowsProgressBits) - 1;
+static_assert(rowsReady >= MegaMoeUrma::kSignalCopyBytes);
 constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
@@ -1646,6 +1650,7 @@ struct ReturnPeer {
     int begin;
     int first;
     int sent;
+    int scalesSent;
     __gm__ int32_t* prefix;
 
     __aicore__ inline void Init(__gm__ uint8_t* base, Wire w, int owner)
@@ -1660,6 +1665,20 @@ struct ReturnPeer {
         }
         first = begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
         sent = 0;
+        scalesSent = 0;
+    }
+
+    __aicore__ inline void PostProgress(__gm__ uint8_t* base, Wire w, __gm__ float* scales, int limit)
+    {
+        if (limit <= scalesSent) return;
+        const auto epoch = ReadGmBypassDCache(LocalEpoch(base, peer));
+        const uint64_t progress = (epoch << rowsProgressBits) | static_cast<uint32_t>(limit);
+        auto* data = reinterpret_cast<__gm__ uint8_t*>(scales + peer * w.slots + scalesSent);
+        const int offset = w.Return() + w.slots * w.width + (first + scalesSent) * 4;
+        PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, rowsReady, progress,
+                                               offset, data, (limit - scalesSent) * 4);
+        scalesSent = limit;
+        window.Open(peer);
     }
 
     __aicore__ inline void Post(__gm__ uint8_t* base, Wire w, __gm__ int8_t* codes,
@@ -1878,7 +1897,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             const int offset = w.Return() + w.slots * w.width + sender.first * 4;
             auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
             const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
-            const int sentScales = early ? sender.sent : 0;
+            const int sentScales = w.merged || early ? sender.sent : 0;
             sender.Post(base, w, codes, total, true);
             sender.window.Push(base, offset + 4 * sentScales, ratio + 4 * sentScales, 4 * (total - sentScales), sender.peer);
             if (!early) PublishEpoch(base, w.rank, sender.peer, prefixReady);
@@ -1958,6 +1977,138 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
 #endif
     LIQUID_TRACE_MARK(2);
+    if (w.merged && !gmm::ExpertStream(groups, w.local, w.merged)) {
+        uint32_t pendingPeers[maxTokens] = {};
+        int startAt[16], readyUntil[16];
+        for (int p = 0; p < 16; ++p) {
+            startAt[p] = p ? ends[p * w.local - 1] : 0;
+            readyUntil[p] = startAt[p];
+        }
+        for (int i = 0; i < tokens; ++i) {
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const uint32_t expert = targets.GetValue(i * 8 + s);
+                if (expert < 384 && expert / 24 != w.rank) pendingPeers[i] |= 1U << (expert / 24);
+            }
+        }
+        uint32_t finalPeers = 1U << w.rank;
+        uint32_t active = (1U << tokens) - 1;
+        uint32_t ready = 0, readyPrefixes = 0, savedPrefixes = 0;
+        constexpr int earlySlots = 3;
+        const bool prefixEnabled = src.valid == w.slots;
+        LIQUID_TRACE_MARK(3);
+        while (active) {
+            if (!(ready | readyPrefixes)) {
+                uint32_t wanted = 0;
+                for (uint32_t candidates = active; candidates; candidates &= candidates - 1) {
+                    const int i = GetBitCount<1>((candidates & -candidates) - 1);
+                    wanted |= pendingPeers[i];
+                }
+                uint32_t progress = 0;
+                for (uint32_t probes = wanted & ~finalPeers; probes; probes &= probes - 1) {
+                    const int peer = GetBitCount<1>((probes & -probes) - 1);
+                    const uint32_t bit = 1U << peer;
+                    const uint64_t epoch = epochs.GetValue(peer * epochStride);
+                    auto* peerBase = base + peer * signalStride;
+                    if (ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + returnSignal)) >= epoch) {
+                        finalPeers |= bit;
+                        progress |= bit;
+                    } else {
+                        const uint64_t value = ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + rowsReady));
+                        int frontier = (value >> rowsProgressBits) == epoch ?
+                            startAt[peer] + (value & rowsProgressMask) : readyUntil[peer];
+                        if constexpr (true) {
+                            if (ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + prefixReady)) >= epoch) {
+                                const int prefix = ends[peer * 24 + notifyEnd - 1];
+                                if (prefix > frontier) frontier = prefix;
+                            }
+                        }
+                        if (frontier > readyUntil[peer]) {
+                            readyUntil[peer] = frontier;
+                            progress |= bit;
+                        }
+                    }
+                }
+                if (progress) {
+                    SetFlag<HardEvent::S_MTE2>(0);
+                    WaitFlag<HardEvent::S_MTE2>(0);
+                }
+                for (uint32_t candidates = active; candidates; candidates &= candidates - 1) {
+                    const int i = GetBitCount<1>((candidates & -candidates) - 1);
+                    const uint32_t contenders = pendingPeers[i] & ~finalPeers;
+                    if (contenders && !(pendingPeers[i] & progress)) continue;
+                    uint32_t waiting = 0, waitingForPrefix = 0;
+#pragma unroll
+                    for (int s = 0; s < 8; ++s) {
+                        const uint32_t expert = targets.GetValue(i * 8 + s);
+                        if (expert >= 384) continue;
+                        const int peer = expert / 24;
+                        const uint32_t bit = 1U << peer;
+                        if ((contenders & bit) && rows[i * 8 + s] >= readyUntil[peer]) {
+                            waiting |= bit;
+                            if (s < earlySlots) waitingForPrefix |= bit;
+                        }
+                    }
+                    pendingPeers[i] = waiting;
+                    const uint32_t tokenBit = 1U << i;
+                    if (!waiting) ready |= tokenBit;
+                    else if (prefixEnabled && !waitingForPrefix && !(savedPrefixes & tokenBit))
+                        readyPrefixes |= tokenBit;
+                }
+                if (!(ready | readyPrefixes)) continue;
+            }
+            const bool complete = ready != 0;
+            const uint32_t candidates = complete ? ready : readyPrefixes;
+            const uint32_t bit = candidates & -candidates;
+            const int i = GetBitCount<1>(bit - 1);
+            const int token = laneBegin + i * laneStride;
+            if (complete) {
+                active &= ~bit;
+                ready &= ~bit;
+            }
+            readyPrefixes &= ~bit;
+            const int cut = complete && (savedPrefixes & bit) ? earlySlots : 0;
+            const int bank = issued++ % banks;
+            const int addr = arena + bank * bankBytes;
+            LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
+            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
+            WaitFlag<HardEvent::V_MTE2>(bank);
+            const int mask = FetchContributions(src, token, codes, cut, complete ? 8 : earlySlots, rows + i * 8);
+            SetFlag<HardEvent::MTE2_V>(bank);
+            WaitFlag<HardEvent::MTE2_V>(bank);
+            auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
+            auto* sum = partial + i * width;
+            if (!complete) {
+                CombineRow<false, 0, earlySlots>(q, nullptr, mask, width, sum);
+                SetFlag<HardEvent::V_MTE2>(bank);
+                savedPrefixes |= bit;
+                continue;
+            }
+            WaitFlag<HardEvent::MTE3_V>(bank);
+            auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+            if (cut) {
+                PipeBarrier<PIPE_V>();
+                CombineRow<false, earlySlots, 8>(q, yRow, mask, width, sum);
+            } else if (mask == 255) CombineRow<false>(q, yRow, mask, width);
+            else CombineRow<true>(q, yRow, mask, width);
+            SetFlag<HardEvent::V_MTE2>(bank);
+            SetFlag<HardEvent::V_MTE3>(bank);
+            WaitFlag<HardEvent::V_MTE3>(bank);
+            DataCopy(dst[token * w.width], out, width);
+            SetFlag<HardEvent::MTE3_V>(bank);
+        }
+        LIQUID_TRACE_MARK(6);
+        for (int b = 0; b < banks; ++b) {
+            WaitFlag<HardEvent::V_MTE2>(b);
+            WaitFlag<HardEvent::MTE3_V>(b);
+        }
+        LIQUID_TRACE_MARK(7);
+        if (owner < 15 && !(finalPeers & (1U << sender.peer))) WaitSource(base, sender.peer, returnSignal);
+        LIQUID_TRACE_MARK(11);
+        if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
+        LIQUID_TRACE_MARK(8);
+        return;
+    }
     if (owner < 15) WaitSource(base, sender.peer, prefixReady);
     SetFlag<HardEvent::S_MTE3>(6);
     WaitFlag<HardEvent::S_MTE3>(6);
@@ -2954,15 +3105,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                                                sender.begin, sender.peer, w.slots, end, w.merged);
                 LIQUID_TRACE_MARK(12 + 2 * previous);
                 const bool advance = w.merged && previous == 2 && end >= ends[notifyEnd - 1];
-                sender.Post(base, w, txQ, limit, advance);
-                // Only release a prefix containing all 19 experts, even
-                // when a hot expert shifts this rank's wave boundaries.
-                if (advance) {
-                    const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + sender.peer * w.slots);
-                    sender.window.Push(base, offset, ratio, limit * 4, sender.peer);
-                    PublishEpoch(base, w.rank, sender.peer, prefixReady);
-                }
+                sender.Post(base, w, txQ, limit);
+                if (w.merged && (previous == parts - 2 || (previous >= 0 && limit - sender.scalesSent >= 1)))
+                    sender.PostProgress(base, w, txS, limit);
+                if (advance) PublishEpoch(base, w.rank, sender.peer, prefixReady);
                 LIQUID_TRACE_MARK(13 + 2 * previous);
             }
         }
