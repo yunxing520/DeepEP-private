@@ -99,6 +99,8 @@ constexpr int headSignal = 64;
 constexpr int tailSignal = 72;
 constexpr int returnSignal = 80;
 constexpr int prefixReady = 112;
+constexpr int expertZeroReady = 120;
+static_assert(expertZeroReady + sizeof(uint64_t) <= signalStride);
 constexpr int notifyEnd = 19;
 constexpr int prefixSlots = 3;
 static_assert(prefixReady + sizeof(uint64_t) <= signalStride);
@@ -222,11 +224,16 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
     if (pull && hot) {
-        // Queue the hot suffix immediately so the next wave does not
-        // wait on both the MIX launch and the bulk transfer.
+        // The hot expert alone may occupy two full FC1 waves. Advertise
+        // its suffix before E1..5 so the second wave can gather independently.
+        const int e0 = ReadGmBypassDCache(ends + begin) - first;
+        if (e0 > head) {
+            PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, expertZeroReady, sequence,
+                target + head * w.width, codes + (first + head) * w.width, (e0 - head) * w.width);
+        }
         const int stop = ReadGmBypassDCache(ends + begin + pushedExperts - 1) - first;
-        PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
-            target + head * w.width, codes + (first + head) * w.width, (stop - head) * w.width);
+        PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, middleSignal, sequence,
+            target + e0 * w.width, codes + (first + e0) * w.width, (stop - e0) * w.width);
     } else if (!pull) {
         const int middleEnd = gmm::MiddleExperts(w.local);
         const int middle = ReadGmBypassDCache(ends + begin + middleEnd - 1) - first;
@@ -1412,7 +1419,16 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
                     continue;
                 }
                 if (!(ready & bit)) {
-                    const int required = RequiredSignal(w, peer, signal);
+                    int required = RequiredSignal(w, peer, signal);
+                    if (signal == expertZeroReady) {
+                        // A source exceeding the cap always posted the extra
+                        // E0 epoch. Smaller sources fit entirely in the head.
+                        static_assert(firstRowsPerSource >= maxSlots / gmm::headLoadDivisor);
+                        auto* table = reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)) + 8;
+                        const int before = w.rank ? ReadGmBypassDCache(table - 1) : 0;
+                        const int rowsE0 = ReadGmBypassDCache(table) - before;
+                        required = rowsE0 > firstRowsPerSource ? expertZeroReady : headSignal;
+                    }
                     if (!finalPass && !SourceReady(base, peer, required)) {
                         pending |= bit;
                         row += count;
@@ -2791,6 +2807,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             const int end = cut == 2 ? cuts[parts].row : cuts[cut + 1].row;
             int signal = tailSignal;
             if (end <= headRows) signal = headSignal;
+            else if (w.merged && end <= ends[0]) signal = expertZeroReady;
             else if (end <= middleRows) signal = middleSignal;
             else if (end <= secondRows) signal = secondSignal;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -3000,8 +3017,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     }
 #if defined(DEEPEP_LIQUID_TRACE) && defined(__DAV_C310_CUBE__)
     auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
-    asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : 0));
+    asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : localWork ? 15 : 0));
 #endif
+    if (localWork) {
+        // Offset FC2 by half the lanes and spread consecutive columns.
+        // 15 and 28 are coprime, so each task has exactly one owner.
+        reduce.task = (worker * 15 + 14) % 28;
+    }
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {

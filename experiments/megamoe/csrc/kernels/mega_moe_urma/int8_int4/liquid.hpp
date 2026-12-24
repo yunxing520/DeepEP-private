@@ -14,7 +14,7 @@ constexpr int groupsPerTile = 256 / groupK;
 constexpr int threads = 256;
 constexpr int blocks = 56;
 constexpr int firstReadExpert = 6;
-constexpr int firstRowsPerSource = 112;
+constexpr int firstRowsPerSource = 84;
 // A dispatch route's low half is the return address, including its source rank.
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;

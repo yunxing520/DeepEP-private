@@ -18,7 +18,7 @@ GMM = ("GMM1", "GMM2")
 CYCLES_PER_US = 1000
 
 
-def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False, rotation=0, starts=None):
+def decode_wave_gmm(events, stage, track, number, rec, mix_gather, owner, starts):
     # Words 3..172 hold issue ticks. Each of four waves adds start, ready,
     # end and cumulative count. FC1 can pause inside wave 0 for the gather.
     block = number if track == "Cube" else number // 2
@@ -40,7 +40,7 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather=False, rotatio
         for i in range(issued, count):
             finish = int(rec[3 + i])
             if starts is None:
-                task = (block + rotation) % 28 + 28 * i
+                task = owner + 28 * i
             else:
                 task = int(starts[block, wave]) + i - issued
             label = f"Issue {task}" if track == "Cube" else f"Dequant {task}"
@@ -74,11 +74,12 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
     if not cube and not rec[191]:
         events.append((stage, track, number, "Weight producer", start, stop))
         return
-    expected = len(range((block + rotation) % 28, tasks, 28)) if starts is None else rec[188]
+    owner = (block * 15 + 14) % 28 if rotation == 15 else (block + rotation) % 28
+    expected = len(range(owner, tasks, 28)) if starts is None else rec[188]
     if count != expected or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
     if rec[191] == 4:
-        decode_wave_gmm(events, stage, track, number, rec, mix_gather, rotation, starts)
+        decode_wave_gmm(events, stage, track, number, rec, mix_gather, owner, starts)
         return
     waits = []
     if rec[190]:
@@ -501,6 +502,12 @@ def decode(path, case, bs, rank):
                     raise ValueError(f"{path}: inconsistent FC2 wave counts")
                 prior = totals.sum(axis=0)
                 starts = np.cumsum(per_wave, axis=0) - per_wave + np.r_[0, prior[:-1]]
+            elif np.all(layout == 15):
+                # Local FC1 uses a strided permutation for the FC2 task owners.
+                owners = (np.arange(28) * 15 + 14) % 28
+                if not np.array_equal(counts, original[owners]):
+                    raise ValueError(f"{path}: inconsistent FC2 ownership")
+                rotation = 15
             elif np.all(layout == 8) or (not np.array_equal(counts, original) and
                                         np.array_equal(counts, np.roll(original, -8))):
                 rotation = 8
