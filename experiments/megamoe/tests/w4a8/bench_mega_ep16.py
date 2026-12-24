@@ -103,7 +103,10 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         ids, profile = routes(bs, local, load)
         buf.topk_idx[:bs].copy_(ids[rank])
         inputs = (x, ids[rank], probs, *smooth, *cpu_weights)
-        if COMBINE_MODE == 'int8_g64':
+        if GOLDEN_MODE == 'token_quality':
+            expected = reference(*inputs)
+            g64 = g64_reference(load_g64(), *inputs, combine_mode='bf16')
+        elif COMBINE_MODE == 'int8_g64':
             expected = g64_reference(load_g64(), *inputs, combine_mode=COMBINE_MODE)
             g64 = g64_reference(load_g64(), *inputs, combine_mode='bf16')
         else:
@@ -125,7 +128,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         assert len(windows) == count
         actual = y.cpu()
         mismatches = int((actual != (g64 if expected is None else expected)).sum())
-        if COMBINE_MODE != 'int8' and not paired and not trace_output:
+        if (COMBINE_MODE != 'int8' or GOLDEN_MODE == 'token_quality') and not paired and not trace_output:
             # Verify a second launch against graph output outside timed windows.
             y.fill_(float('nan'))
             forward()
@@ -142,7 +145,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             check = dict(g64_mismatches=int((actual != g64).sum()),
                          g64_max_abs=float((actual.float() - g64.float()).abs().max()),
                          golden_sha256=load_g64().sha256)
-        if COMBINE_MODE == 'int8_g64':
+        if GOLDEN_MODE in ('token_quality', 'grouped_quality'):
             # The supplied Golden scores the complete EP tensor. Gather sufficient
             # statistics in FP64 and also retain the worst rank, especially for tiny BS.
             a = actual.double().flatten()
@@ -159,7 +162,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             if rank == 0:
                 print('QUALITY', bs, load, check['cosine'], check['snr_db'], check['min_snr_db'], flush=True)
             if not (cos[-1] > 0.999 and snr[-1] > 35.0):
-                raise RuntimeError(f'Grouped return quality failed for {bs} {load}: {check}')
+                raise RuntimeError(f'{COMBINE_MODE} return quality failed for {bs} {load}: {check}')
         if trace_output or paired:
             errors = [None] * WORLD
             dist.all_gather_object(errors, mismatches)
@@ -389,7 +392,7 @@ def publish(output, builds, trace, batches, loads):
             g64_errors = row.get('g64_mismatches')
             if mode != 'legacy' and (not isinstance(g64_errors, list) or len(g64_errors) != WORLD):
                 raise ValueError(f'Missing per-rank G64 comparisons for {key}')
-            if mode == 'grouped_quality':
+            if mode in ('token_quality', 'grouped_quality'):
                 quality.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {row["cosine"]:.7f} | '
                                f'{row["snr_db"]:.2f} | {row["min_cosine"]:.7f} | {row["min_snr_db"]:.2f} |')
             differences = sum(g64_errors) if g64_errors is not None else ''
@@ -408,11 +411,13 @@ def publish(output, builds, trace, batches, loads):
         rule = '按 G64 逐元素验收' if mode == 'g64' else '按原逐专家路径验收，另列 G64 差异，差异为零才符合 G64'
         if mode == 'grouped_quality':
             rule = '逐专家每 64 列量化回放逐元素验收。另对 BF16 Golden 检查 cos > 0.999、SNR > 35 dB，G64 差异列为逐元素差异'
-        reference_mode = 'BF16' if mode == 'grouped_quality' else COMBINE_MODE.upper()
+        if mode == 'token_quality':
+            rule = '逐专家每个 token 一个 INT8 量化比例，按原逐行参考逐元素验收。对 BF16 Golden 检查全局 cos > 0.999、SNR > 35 dB'
+        reference_mode = 'BF16' if mode in ('token_quality', 'grouped_quality') else COMBINE_MODE.upper()
         lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、{reference_mode} 编码和升序 FP32 归并。'
                       f'小算子脚本 SHA-256 `{golden_hash}`。'])
     if quality:
-        lines.extend(['', '## 分组回传与 BF16 Golden 的差异', '',
+        lines.extend(['', '## 回传与 BF16 Golden 的差异', '',
                       '| 版本 | 用例 | BS | 路由 | 全局余弦 | 全局 SNR (dB) | 最低单卡余弦 | 最低单卡 SNR (dB) |',
                       '|---|---|---:|---|---:|---:|---:|---:|', *quality])
     table = output / 'summary.csv'
@@ -442,7 +447,7 @@ def main():
     parser.add_argument('--input-mode', choices=('int8', 'bf16'), default='int8',
                         help='Use prequantized INT8 + FP32 row scales or include BF16 quantization')
     parser.add_argument('--combine-mode', choices=('int8', 'bf16', 'int8_g64'), default='int8',
-                        help='bf16 sends expert rows directly. int8_g64 checks grouped replay and BF16 quality')
+                        help='int8 uses one scale per expert token (default). bf16 sends rows directly. int8_g64 uses 64-channel groups')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--trace-only', action='store_true', help='Only trace case3 BS=448 balanced')
@@ -452,11 +457,14 @@ def main():
     selection.add_argument('--trace-check', type=int, choices=range(1, 9), metavar='CYCLES',
                            help='Compare tracing off/on using ABBA cycles for case3 BS448 balanced')
     parser.add_argument('--prepare-only', action='store_true', help='Check routes and compile libraries offline')
-    parser.add_argument('--golden', choices=('legacy', 'both', 'g64'),
-                        help='both verifies legacy and reports G64 differences. g64 requires exact G64 output')
+    parser.add_argument('--golden', choices=('legacy', 'both', 'g64', 'token_quality'),
+                        help='both verifies legacy and reports G64 differences. g64 requires exact G64 output. '
+                             'token_quality verifies per-token INT8 replay and BF16 Golden quality')
     args = parser.parse_args()
     INPUT_MODE = args.input_mode
     COMBINE_MODE = args.combine_mode
+    if args.golden == 'token_quality' and COMBINE_MODE != 'int8':
+        parser.error('--golden token_quality requires --combine-mode int8')
     if COMBINE_MODE == 'bf16' and args.golden not in (None, 'g64'):
         parser.error('--combine-mode bf16 requires --golden g64')
     GOLDEN_MODE = 'g64' if COMBINE_MODE == 'bf16' else (args.golden or GOLDEN_MODE)

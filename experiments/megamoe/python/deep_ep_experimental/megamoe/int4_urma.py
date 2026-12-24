@@ -79,7 +79,12 @@ class UrmaPlan:
         self.kernels = buf._runtime.kernels
         # The grouped GETs need a dedicated send queue per peer.
         # Fifteen peer headers (32 words each) share the sixteenth scale stripe.
-        self.hybrid = (self.kernels.fused and bs * 8 >= 15 * 32 and self.local == 24 and
+        # On sparse per-token returns the fused prefix protocol can diverge
+        # on a fresh launch. Use the staged reader below one 128-token
+        # source stripe. All peers decide from the global shape.
+        per_token = not (self.kernels.bf16_return or self.kernels.group_return)
+        min_slots = 128 * 8 if per_token else 15 * 32
+        self.hybrid = (self.kernels.fused and bs * 8 >= min_slots and self.local == 24 and
                        os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic")
         self.small = bs in SMALL_BATCHES
         if self.kernels.fused:
