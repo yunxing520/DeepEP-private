@@ -424,9 +424,14 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int slots
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
-// Each of the two tail experts gets 20 lanes. The first uses AIV0s only,
-// the second uses the remaining eight AIV0s and twelve activation lanes.
-constexpr int tailLanes = 20;
+// AIV0 workers 4..16 have no E23 column. Pair them with worker 17
+// while E23 uses the other 14 weight lanes and 12 activation lanes.
+constexpr int tailLanes = 14;
+constexpr int tailStart = 4;
+__aicore__ inline int TailOrder(int lane)
+{
+    return (lane + 28 - tailStart) % 28;
+}
 constexpr int tailFlag = 15;
 constexpr uint32_t primedHalves = 2 * stages;
 // After the last L1 write, the next three K128 reads are pending in UB.
@@ -444,7 +449,7 @@ static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
 // E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
 // FC1 advances by ten lanes per step. Retain the existing FC2 schedule
-// through expert 13. Then assign the least loaded idle lanes first,
+// through expert 9. Then assign the least loaded idle lanes first,
 // charging peer owners one extra column for the FC2-only steps.
 // Each block still handles 190 or 195 K tiles.
 constexpr int firstUpLane = 18;
@@ -453,9 +458,9 @@ __aicore__ inline int DownColumn(int expert, int lane)
 {
     constexpr uint32_t owners[streamExperts] = {
         0xff1f003, 0x7c00ffc, 0x03ff1f0, 0xfc7c00f, 0x8003fff, 0x0ffcec0,
-        0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003ff3b, 0xffc7c00,
-        0x3b003ff, 0x003fdfc, 0xfeff000, 0x1c00fff, 0x01fffc0, 0xeebc00f,
-        0xf003ff1, 0x01fffc0, 0xf23afc0, 0x0fff206, 0x003fff8, 0xffe000f
+        0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003fff8, 0x3bffc00,
+        0x3e003ff, 0x00fffc4, 0xdf3f003, 0xe000fff, 0x01fffc0, 0xfebc00b,
+        0x7003ffc, 0x07fff00, 0xf822ff0, 0x8fff003, 0x001fffc, 0xffe000f
     };
     const uint32_t bit = 1U << lane;
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
@@ -613,13 +618,13 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         // This also retires each slot before its next generation is issued.
         if (ready > 0 && ready < streamExperts - 1)
             ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
+        if (ready == streamExperts - 2) {
+            asc_sync_inter_wait(PIPE_FIX, downFlag + ready % streamLead);
+            if (TailOrder(lane) < tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
+        }
         if (ready == streamExperts - 1) {
-            // All columns must retire on FIX, but only the assigned
-            // writers receive an intra-core event for the corresponding row.
-            asc_sync_inter_wait(PIPE_FIX, downFlag + (ready - 1) % streamLead);
-            if (lane < tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
             ReleaseExpert(downFlag + ready % streamLead, lane >= 16);
-            if (lane >= tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
+            if (TailOrder(lane) >= tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
         }
         if (step > 0 && step <= streamExperts)
             ReleaseExpert(upFlag + (step - 1) % streamLead, step <= streamLead || lane >= 16);

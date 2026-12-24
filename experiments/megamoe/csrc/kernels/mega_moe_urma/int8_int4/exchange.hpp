@@ -2287,7 +2287,7 @@ __aicore__ inline void ReleaseReadGroup(__gm__ uint8_t* base, int peer, int work
 // The final pair uses all 28 finished weight lanes and 12 activation lanes.
 constexpr int tailReady = 14;
 constexpr int peerOwners = 16;
-static_assert(2 * tailLanes == blocks - peerOwners);
+static_assert(tailLanes <= 28);
 __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     __gm__ float* channels, __gm__ float* scales, __gm__ int32_t* expertIds,
     __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int width LIQUID_TRACE_PARAM)
@@ -2295,7 +2295,7 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     constexpr int last = streamExperts - 1;
     const int block = get_block_idx();
     const bool activationLane = get_subblockid() == 1;
-    const int lane = activationLane ? get_block_num() + block - peerOwners : block;
+    const int lane = activationLane ? get_block_num() + block - peerOwners : TailOrder(block);
     const int expert = lane < tailLanes ? last - 1 : last;
 #ifdef DEEPEP_LIQUID_TRACE
     // AIV0 and AIV1 have disjoint words within the block's return record.
@@ -2312,7 +2312,8 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     auto* detail = Detail(trace, block) + returnOffset + (last - activationLane) * returnWords;
 #endif
     row_quant::ReturnRowsPipelined<false, true>(dot, channels, scales, expertIds, txQ, txS,
-        index, ends[expert - 1], ends[expert], width, lane % tailLanes, tailLanes, expert LIQUID_SAMPLE_ARG(detail));
+        index, ends[expert - 1], ends[expert], width, lane < tailLanes ? lane : lane - tailLanes,
+        lane < tailLanes ? tailLanes : blocks - peerOwners - tailLanes, expert LIQUID_SAMPLE_ARG(detail));
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(markers + 2, asc_get_system_cycle());
 #endif
@@ -2337,6 +2338,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
     TraceSpan act(trace, TraceStage::ActivationQuant, worker);
     TraceSpan ret(trace, TraceStage::ReturnQuant, blocks + worker);
     asc_store_dev(ret.record + 108, static_cast<int64_t>(tailLanes));
+    asc_store_dev(ret.record + 109, static_cast<int64_t>(tailStart));
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
     asc_store_dev(act.record + 191, static_cast<int64_t>(12));
 #endif

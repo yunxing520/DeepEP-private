@@ -291,7 +291,8 @@ def decode_expert_stream(events, stage, lane, rec, rank, inline_return=False):
             ticks = list(map(int, rec[offset:offset + 4]))
             if not ticks[0] or ticks != sorted(ticks):
                 raise ValueError(f"Invalid E23 writers on AIV {lane_id}")
-            expert = 22 if not subblock and worker < rec[108] else 23
+            tail_lane = (worker - int(rec[109])) % 28
+            expert = 22 if not subblock and tail_lane < rec[108] else 23
             for i, label in enumerate((f"Wait FIX E{expert}", f"Part E{expert}", f"Wait E{expert} row writers")):
                 events.append((stage, "Vector", lane_id, label, ticks[i], ticks[i + 1]))
 
