@@ -51,6 +51,17 @@ def forward_spans(folder, count):
             if step >= len(prefix) or name != prefix[step]:
                 raise ValueError(f'Unexpected refresh sequence in {table} at {name}')
             step += 1
+        elif 'LiquidQuantRow' in name and step:
+            # The short BF16 entry quantizes the input before its fused forward.
+            assert step == len(prefix) and start is None, table
+            start = Decimal(row['Start Time(us)'].strip())
+        elif 'LiquidRouteShortPeerFold' in name and step:
+            assert step == len(prefix), table
+            launch = Decimal(row['Start Time(us)'].strip())
+            stop = launch + Decimal(row['Duration(us)'])
+            times.append(float(stop - (launch if start is None else start)))
+            start = None
+            step = 0
         elif 'LiquidRoute' in name and step:
             assert step == len(prefix) and start is None, table
             start = Decimal(row['Start Time(us)'].strip())
@@ -102,8 +113,19 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         ids, profile = routes(bs, local, load)
         buf.topk_idx[:bs].copy_(ids[rank])
         inputs = (x, ids[rank], probs, *smooth, *cpu_weights)
-        expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
-        g64 = g64_reference(load_g64(), *inputs) if GOLDEN_MODE != 'legacy' else None
+        packet_bs = getattr(buf._runtime.kernels, 'packet_batch_sizes', (1, 10))
+        exact_short = (case == 'case3' and bs in packet_bs and buf._runtime.kernels.fused and
+                       hasattr(buf._runtime.kernels.lib, 'liquid_short_input_quant'))
+        use_npu = GOLDEN_MODE == 'npu' or (exact_short and GOLDEN_MODE != 'legacy')
+        if use_npu:
+            from npu_g64_reference import reference_npu
+            q, sf = (codes, scales) if INPUT_MODE == 'int8' else (None, None)
+            golden_y, _ = reference_npu(device_x, ids[rank], probs, *smooth, local_experts=local, codes=q, scales=sf)
+            g64 = golden_y.cpu()
+            expected = None
+        else:
+            expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
+            g64 = g64_reference(load_g64(), *inputs) if GOLDEN_MODE != 'legacy' else None
         if load == 'balanced':
             # Follow DC/Mega's prefetch-before-NOP order, using the benchmark's graph and clock kernels.
             replay, state = build_runner(forward, icache, refresh_l2, True, device_x.device,
@@ -119,10 +141,12 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         windows = align.history[before:]
         assert len(windows) == count
         actual = y.cpu()
-        mismatches = int((actual != (g64 if expected is None else expected)).sum())
+        target = g64 if expected is None else expected
+        mismatches = int((actual.view(torch.int16) != target.view(torch.int16)).sum())
         check = {}
         if g64 is not None:
-            check = dict(g64_mismatches=int((actual != g64).sum()),
+            check = dict(golden_device='npu' if use_npu else 'cpu',
+                         g64_mismatches=int((actual.view(torch.int16) != g64.view(torch.int16)).sum()),
                          g64_max_abs=float((actual.float() - g64.float()).abs().max()),
                          golden_sha256=load_g64().sha256)
         if trace_output or paired:
@@ -316,9 +340,10 @@ def publish(output, builds, trace, batches, loads):
         ('输入为 INT8 和逐 token FP32 scale，BF16 平滑量化在图外完成。' if INPUT_MODE == 'int8'
          else '输入为 BF16，计时含平滑量化。'),
         'case3 的 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。采用合成 Liquid W4A8 权重，FC1 和 FC2 均为 GroupSize=64，TopK 为 8。'
-        '输入种子 20261207 + rank + BS，两层权重种子 100 和 200。逐卡比对末次输出与 CPU 参考值。'
+        '输入种子 20261207 + rank + BS，两层权重种子 100 和 200。逐卡比对末次输出，参考设备和脚本哈希见 results.jsonl。'
         'StaticKernel 开启，SuperKernel 关闭。'
-        f'均衡路由使用参考工程的 ref-balanced，种子 20261014。非均衡路由为合成 {skew.upper()}，种子 20261207 + BS。'
+        f'均衡路由使用参考工程的 ref-balanced，种子 20261014。非均衡路由为合成 {skew.upper()}。'
+        'case3 BS2～10 的 P99 使用 fixtures 中的固定路由和种子，其他合成路由种子为 20261207 + BS。'
         f'目标峰均比 {peak}，最热专家占比 {hot:.1%}，前 20% 专家占比 {top:.1%}。'
         'BS1 的 case4 只有 128 条路由，前 20% 专家覆盖全部路由。', '',
         f"代码 `{os.getenv('MEGA_HEAD')}`，内核与 Python 工作区差异 SHA-256 `{os.getenv('MEGA_WORKTREE')}`。", '',
@@ -365,7 +390,7 @@ def publish(output, builds, trace, batches, loads):
         raise ValueError('Mixed Golden contracts in the same report')
     (mode, golden_hash), = contracts
     if mode != 'legacy':
-        rule = '按 G64 逐元素验收' if mode == 'g64' else '按原逐专家路径验收，另列 G64 差异，差异为零才符合 G64'
+        rule = '按 G64 逐元素验收' if mode in ('g64', 'npu') else 'case3 已修正短批按 NPU G64 逐位验收；旧路径按 legacy 验收并另列 G64 差异'
         lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、INT8 量化和升序 FP32 归并。'
                       f'小算子脚本 SHA-256 `{golden_hash}`。'])
     table = output / 'summary.csv'
@@ -403,8 +428,8 @@ def main():
     selection.add_argument('--trace-check', type=int, choices=range(1, 9), metavar='CYCLES',
                            help='Compare tracing off/on using ABBA cycles for case3 BS448 balanced')
     parser.add_argument('--prepare-only', action='store_true', help='Check routes and compile libraries offline')
-    parser.add_argument('--golden', choices=('legacy', 'both', 'g64'), default=GOLDEN_MODE,
-                        help='both verifies legacy and reports G64 differences. g64 requires exact G64 output')
+    parser.add_argument('--golden', choices=('legacy', 'both', 'g64', 'npu'), default=GOLDEN_MODE,
+                        help='npu requires bitwise official NPU G64 output. both/g64 also require it on the corrected short path')
     args = parser.parse_args()
     INPUT_MODE = args.input_mode
     GOLDEN_MODE = args.golden
@@ -443,6 +468,8 @@ def main():
         return
     rank = int(os.environ['LOCAL_RANK'])
     torch.npu.set_device(rank)
+    if GOLDEN_MODE != 'legacy':
+        torch.npu.matmul.allow_hf32 = False
     dist.init_process_group('hccl')
     try:
         if dist.get_world_size() != WORLD or dist.get_rank() != rank:
@@ -474,7 +501,7 @@ def main():
                     run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
         dist.barrier()
         if rank == 0:
-            print('EP16 PASS', 'G64' if GOLDEN_MODE == 'g64' else 'legacy', flush=True)
+            print('EP16 PASS', GOLDEN_MODE, flush=True)
     finally:
         dist.destroy_process_group()
     if rank == 0:

@@ -337,6 +337,8 @@ struct Projection {
     uint32_t k;
     uint32_t stride;
     uint32_t task;
+    bool shortPrime = false;
+    bool smallRank = false;
 #ifdef DEEPEP_LIQUID_TRACE
     int issued = 0;
 #endif
@@ -494,6 +496,37 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // Carry the MIX prefetch queue across column and wave boundaries.
     // Both projections have the same packed format. A pending bank
     // only needs its sequence number to complete the UB-to-L1 copy.
+    if constexpr (!single && groupK == 64) {
+        // Only the actual first FC1 (expert, column) can consume the L1 data
+        // from dispatch. The stored tile order is unchanged on a miss.
+        if (projection.shortPrime && sequence == 0 && get_block_idx() >= 8 && e * columns + col == get_block_idx()) {
+            constexpr uint32_t count = 5;
+            for (uint32_t j = 0; j < count; ++j) {
+                asc_sync_intra_wait(PIPE_MTE3, emptyFlag + j);
+                asc_sync_intra_arrive(PIPE_MTE3, PeerFlag(get_subblockid(), j));
+            }
+            for (uint32_t j = count; j < groups; ++j) {
+                LoadWeight<banks, false>(packed, params, startTile + j, j, policy);
+                if (j >= count + ahead) Produce<banks, false>(j - ahead);
+            }
+            sequence += groups;
+            return;
+        }
+    }
+    if constexpr (banks == 5 && !single && groupK == 64) {
+        // 3840 and 1280 are both exact multiples of five K256 tiles.
+        // The UB and L1 rings turn together; every event ID in the inner
+        // loop is known at compile time, even across column boundaries.
+        for (uint32_t p = 0; p < groups; p += 5) {
+#pragma unroll
+            for (uint32_t j = 0; j < 5; ++j) {
+                LoadWeight<5, false>(packed, params, startTile + p + j, j, policy);
+                if (sequence != firstPending || p || j == 4) Produce<5, false>((j + 1) % 5);
+            }
+        }
+        sequence += groups;
+        return;
+    }
     const uint32_t firstHalf = sequence * halves;
     // A primed input is already in L1, with its original slot and sequence.
     const uint32_t skip = single && firstHalf == 0 && firstPending ? firstPending + ahead : 0;
@@ -718,6 +751,36 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             taskStride = 1;
         }
     }
+    if constexpr (banks == 5 && !single && groupK == 64)
+        if (projection.smallRank) {
+            uint32_t previous = 0, mask = 0;
+#pragma unroll 4
+            for (int e = 0; e < 24; ++e) {
+                uint32_t x = static_cast<uint32_t>(ends[e]);
+                if (x != previous) mask |= 1U << e;
+                previous = x;
+            }
+            const uint32_t lane = get_block_idx();
+            uint32_t active = __builtin_popcount(mask);
+            for (uint32_t idx = lane; idx < active * columns; idx += 28) {
+                const uint32_t ordinal = idx / columns;
+                uint32_t msk = mask;
+                for (uint32_t skip = 0; skip < ordinal; ++skip) msk &= msk - 1;
+                const int e = __builtin_ctz(msk);
+                const uint32_t row = e ? static_cast<uint32_t>(ends[e - 1]) : 0;
+                const uint32_t end = static_cast<uint32_t>(ends[e]);
+                uint32_t c = idx % columns;
+
+                IssueColumn<banks, false>(projection, ends, dot, e, c, row, end - row, sequence, firstPending, true);
+#ifdef DEEPEP_LIQUID_TRACE
+                timer.mark(3 + projection.issued++);
+#endif
+            }
+#ifdef __DAV_C310_VEC__
+            FinishWeights<banks, false>(firstPending, sequence);
+#endif
+            return;
+        }
     for (int outer = first.expert; outer < experts && begin < last.row; ++outer) {
         // Short projections can jump directly to the next nonempty expert.
         if (activeExperts) outer = activeExperts[begin];

@@ -47,6 +47,9 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
         source_headers.append(header.with_name("exchange.hpp"))
         inputs.extend([source_headers[-1], sdk / "_build_info.json", header.parent.parent / "mega_moe_urma_tiling.hpp"])
         inputs.extend(sorted((header.parent.parent / "common").glob("*.hpp")))
+        if fused and group_k == 64:
+            source_headers.append(header.with_name("short_packets.hpp"))
+            inputs.append(source_headers[-1])
         include = [root, shmem / "include", shmem / "src", shmem / "src/device", shmem / "src/device_simt"]
         flags.extend(f"-I{folder}" for folder in include)
         flags.extend(["-std=c++17", "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=1", "-DDEEPEP_MEGAMOE_URMA=1"])
@@ -98,7 +101,7 @@ class LiquidKernels:
         self.fused = fused
         self.lib = _compile(urma, fused=fused, trace=trace, group_k=group_k)
 
-    def quantize(self, x, smooth=None, *, trace_args=()):
+    def quantize(self, x, smooth=None, *, trace_args=(), g64_dispatch=False):
         import torch
 
         rows, width = x.shape
@@ -112,6 +115,8 @@ class LiquidKernels:
         q = torch.empty_like(x, dtype=torch.int8)
         scale = torch.empty(rows, dtype=torch.float32, device=x.device)
         quant = self.lib.liquid_static_quant if self.fused and width in (3840, 4096) else self.lib.liquid_quant
+        if g64_dispatch:
+            quant = self.lib.liquid_short_input_quant
         quant(
             torch.npu.current_stream(x.device).npu_stream, x.data_ptr(),
             None if smooth is None else smooth.data_ptr(), q.data_ptr(), scale.data_ptr(), rows, width,
