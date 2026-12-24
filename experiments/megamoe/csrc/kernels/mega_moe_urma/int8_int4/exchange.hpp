@@ -429,9 +429,9 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
 // One warp scans the input for each packed position or expert prefix.
-template <typename Index, bool saveRows = false>
+template <typename Index, bool saveRows = false, typename IdPtr = __gm__ const Index*>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
-    __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts, int slots,
+    IdPtr ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts, int slots,
     __ubuf__ int32_t* targets)
 {
     const int tid = Simt::GetThreadIdx<0>();
@@ -941,6 +941,16 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
     static_assert(mapOffset + routeStripe * sizeof(int32_t) <= scaleOffset);
     static_assert(scaleOffset + routeStripe * sizeof(int32_t) <= countsOffset);
     static_assert(scaleOffset + routeStripe * sizeof(float) <= 248 * 1024);
+    // As in the reference BS1 local route table, stage the entire small
+    // ID set once per AIV. The target receives at most 80 local INT32 IDs.
+    constexpr int localRouteSlots = 10 * 8;
+    static_assert(localRouteSlots * sizeof(int32_t) <= mapOffset);
+    const bool localRoute = prequantized && experts == 384 && slots <= localRouteSlots;
+    LocalTensor<uint32_t> localIds(TPosition::VECCALC, 0, localRouteSlots);
+    if (localRoute) {
+        DataCopy(localIds, source, slots);
+        SetFlag<HardEvent::MTE2_V>(3);
+    }
     if constexpr (prequantized) {
         // All rows in this stripe fit in UB. Load each token once while routing.
         if (tokens) {
@@ -978,8 +988,16 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
                     SetFlag<HardEvent::MTE2_V>(1);
                 }
             }
-            Simt::VF_CALL<RouteSmall<int32_t, true>>(Simt::Dim3{threads}, ids, inverse, ends, experts,
-                slots, reinterpret_cast<__ubuf__ int32_t*>(targets.GetPhyAddr()));
+            auto* localTargets = reinterpret_cast<__ubuf__ int32_t*>(targets.GetPhyAddr());
+            if (localRoute) {
+                WaitFlag<HardEvent::MTE2_V>(3);
+                using LocalIds = __ubuf__ int32_t*;
+                Simt::VF_CALL<RouteSmall<int32_t, true, LocalIds>>(Simt::Dim3{threads},
+                    reinterpret_cast<LocalIds>(localIds.GetPhyAddr()), inverse, ends, experts, slots, localTargets);
+            } else {
+                Simt::VF_CALL<RouteSmall<int32_t, true>>(Simt::Dim3{threads}, ids, inverse, ends, experts,
+                    slots, localTargets);
+            }
             SetFlag<HardEvent::V_S>(0);
             WaitFlag<HardEvent::V_S>(0);
         } else if (tokens) {
@@ -1188,8 +1206,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     const int experts = local * 16;
     const int base = rank * local;
     const int stride = merged ? slots + 32 : experts;
-    for (int pair = writer * 8 + Simt::GetThreadIdx<0>() / 32;
-         pair < local * 16; pair += writers * 8) {
+    const int warp = Simt::GetThreadIdx<0>() / 32;
+    // Spread adjacent sparse source/expert jobs across AIVs before using
+    // a second warp on the same AIV (the reference small-batch peer schedule).
+    const int firstPair = gather && local == 24 && slots <= 10 * 8
+        ? writer + writers * warp : writer * 8 + warp;
+    for (int pair = firstPair; pair < local * 16; pair += writers * 8) {
         // Distribute the sixteen sources of a hot expert across blocks.
         const int e = gather ? pair % local : pair / 16;
         const int src = gather ? pair / local : pair % 16;

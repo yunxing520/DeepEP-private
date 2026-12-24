@@ -193,7 +193,7 @@ class UrmaPlan:
         row_experts = torch.empty_like(index)
         # Each map warp copies a single source/expert run. Longer hot runs
         # benefit from the row-parallel gather even on the standalone path.
-        gather_in_map = kernels.fused and self.bs <= 8
+        gather_in_map = kernels.fused and (self.bs <= 8 or (local == 24 and self.bs in SMALL_BATCHES))
         outputs = (None, None)
         gather_in_mix = kernels.fused and not self.small
         if gather_in_map or gather_in_mix:
