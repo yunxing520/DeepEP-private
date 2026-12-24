@@ -12,17 +12,20 @@ from .int4_runtime import SMALL_BATCHES
 SOURCE_WORDS = 16 * (512 * 8 + 32)
 
 
-def symmetric_bytes(capacity, hidden, experts, *, bf16_return=False):
+def symmetric_bytes(capacity, hidden, experts, *, bf16_return=False, group_return=False):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     return_bytes = 2 * hidden if bf16_return else hidden + 4
+    if group_return:
+        return_bytes = hidden // 256 * 288
     size = 4096 + (16 * experts + SOURCE_WORDS) * 4 + capacity * 8 * (16 * (hidden + 4) + return_bytes)
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
 
 class UrmaKernels(LiquidKernels):
-    def __init__(self, *, fused=False, trace=False, group_k=256, bf16_return=False):
-        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k, bf16_return=bf16_return)
+    def __init__(self, *, fused=False, trace=False, group_k=256, bf16_return=False, group_return=False):
+        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k,
+                         bf16_return=bf16_return, group_return=group_return)
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
@@ -109,7 +112,7 @@ class UrmaPlan:
         # All ranks must use the same wire layout even when callers use
         # different index widths. Preflight validates the global expert IDs.
         merged = self.hybrid and not fuse_smooth
-        if merged or kernels.bf16_return:
+        if merged or kernels.bf16_return or kernels.group_return:
             ids = ids.int()
         route_pack = kernels.fused and ids.element_size() == 4
         if kernels.fused:
@@ -220,7 +223,9 @@ class UrmaPlan:
         if gather_in_mix or gather_in_map:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.
-            if kernels.bf16_return:
+            if kernels.group_return:
+                tx = (rx_q.new_empty((rows, width // 256 * 288)), None)
+            elif kernels.bf16_return:
                 tx = (torch.empty_like(rx_q, dtype=torch.bfloat16), None)
             else:
                 tx = (torch.empty_like(rx_q), torch.empty_like(rx_s))

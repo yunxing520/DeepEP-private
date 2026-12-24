@@ -440,7 +440,9 @@ def decode(path, case, bs, rank):
     mix_gather = source_waits or (waves and bool(raw[STAGES.index("Dispatch"), 0, 26]))
     direct = waves and not split_dispatch
     fused_return = waves and bool(raw[STAGES.index("Combine"), 0, 8])
-    bf16_return = raw[STAGES.index("Combine"), 0, 48] == 1
+    return_mode = raw[STAGES.index("Combine"), 0, 48]
+    bf16_return = return_mode == 1
+    fold_label = "TopK G64 decode + peer fold" if return_mode == 2 else "TopK BF16 peer fold"
     fused_down = waves or bool(raw[STAGES.index("GMM2"), 0, 190])
     return_quant = raw[STAGES.index("Return quant")]
     inline_return = stream and bool(return_quant[56, 95])
@@ -508,21 +510,21 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if bf16_return and fused_return and stage == "Combine":
+            if return_mode in (1, 2) and fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[[2, 3, 7, 8]]), stop]
                 if ticks != sorted(ticks):
-                    raise ValueError(f"{path}: invalid BF16 reduction on AIV {lane}")
-                labels = ("Setup", "Wait return", "TopK BF16 peer fold", "Quiet" if lane < 15 else "Exit", "Exit")
+                    raise ValueError(f"{path}: invalid ordered reduction on AIV {lane}")
+                labels = ("Setup", "Wait return", fold_label, "Quiet" if lane < 15 else "Exit", "Exit")
                 if rec[49]:
-                    labels = ("Setup", "TopK BF16 peer fold", "Wait return" if lane < 15 else "Exit", *labels[3:])
+                    labels = ("Setup", fold_label, "Wait return" if lane < 15 else "Exit", *labels[3:])
                 for label, left, right in zip(labels, ticks[:-1], ticks[1:], strict=True):
-                    if rec[49] and label == "TopK BF16 peer fold":
+                    if rec[49] and label == fold_label:
                         for pos in range(16, 46, 3):
                             mask_bits, entered, ready = map(int, rec[pos:pos + 3])
                             if not mask_bits:
                                 break
                             if not left <= entered <= ready <= right:
-                                raise ValueError(f"{path}: invalid BF16 peer wait on AIV {lane}")
+                                raise ValueError(f"{path}: invalid ordered peer wait on AIV {lane}")
                             peers = ",".join(str(p) for p in range(16) if mask_bits & (1 << p))
                             events.append((stage, "Vector", lane, label, left, entered))
                             events.append((stage, "Vector", lane, f"Wait return peers {peers}", entered, ready))

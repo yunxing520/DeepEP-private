@@ -152,10 +152,10 @@ class SymmBuffer:
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16", "int8xint4"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8, bf16xbf16 or int8xint4 is supported")
-            if combine_mode not in ("int8", "bf16"):
-                raise ValueError("combine_mode must be int8 or bf16")
-            if combine_mode == "bf16" and not (integer_mode and schedule == "static"):
-                raise ValueError("BF16 return requires the static int8xint4 schedule")
+            if combine_mode not in ("int8", "bf16", "int8_g64"):
+                raise ValueError("combine_mode must be int8, bf16 or int8_g64")
+            if combine_mode != "int8" and not (integer_mode and schedule == "static"):
+                raise ValueError("Ordered return requires the static int8xint4 schedule")
             if not integer_mode and (quant_spec is not None or schedule is not None):
                 raise ValueError("quant_spec and schedule require int8xint4")
             if integer_mode:
@@ -401,9 +401,9 @@ class SymmBuffer:
                     from .int4_urma import UrmaKernels, symmetric_bytes
 
                     kernels = UrmaKernels(fused=schedule == "static", group_k=quant_spec[0].group_k,
-                                          bf16_return=combine_mode == "bf16")
+                                          bf16_return=combine_mode == "bf16", group_return=combine_mode == "int8_g64")
                     capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts,
-                                               bf16_return=kernels.bf16_return)
+                                               bf16_return=kernels.bf16_return, group_return=kernels.group_return)
                 else:
                     runtime = EagerRuntime(npu_api().current_stream(self._device), schedule, quant_spec[0].group_k)
             except Exception as failure:

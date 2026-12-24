@@ -56,7 +56,7 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
         const int count = boundaries[wave];
         return {count, static_cast<int>(ends[count - 1])};
     }
-    const bool hot = experts == 24 && bf16Return && ends[0] * 3 >= rows && rows >= 2048;
+    const bool hot = experts == 24 && orderedReturn && ends[0] * 3 >= rows && rows >= 2048;
     constexpr int percent[] = {25, 50, 70};
     const int target = hot ? (rows * percent[wave] + 99) / 100 : ((wave + 1) * rows + parts - 1) / parts;
     int e = 0;
@@ -424,7 +424,7 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merge
     for (int e = 0; e < 24; ++e) {
         const int next = ends[e];
         const int rows = next - previous;
-        fits &= rows >= (bf16Return ? 12 : 1) && rows <= streamMaxRows;
+        fits &= rows >= (orderedReturn ? 12 : 1) && rows <= streamMaxRows;
         previous = next;
     }
     return fits;

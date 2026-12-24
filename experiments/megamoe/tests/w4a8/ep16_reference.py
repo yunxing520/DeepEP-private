@@ -195,6 +195,11 @@ def g64_bf16_fold(golden, ids, probs, outputs, local):
 def g64_reference(golden, x, ids, probs, m1, m2, w1, w2, *, combine_mode="int8"):
     outputs = g64_expert_outputs(golden, x, ids, m1, m2, w1, w2)
     local = w1[1].size(0) // WORLD
-    fold = g64_bf16_fold if combine_mode == "bf16" else g64_fold
+    if combine_mode == "int8_g64":
+        # Each 64-channel group repeats the same eight independent outputs.
+        groups = outputs.repeat(1, 8)
+        q, scales = golden.quantize_per_token_int8(groups, mode="combine")
+        outputs = golden.dequantize_per_token_int8(q, scales)[:, :8].bfloat16()
+    fold = g64_bf16_fold if combine_mode in ("bf16", "int8_g64") else g64_fold
     folded = fold(golden, ids, probs, outputs, local)
     return folded.repeat(1, x.size(1) // folded.size(1))

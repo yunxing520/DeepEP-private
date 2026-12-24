@@ -260,7 +260,7 @@ __aicore__ inline void PullPacked(__gm__ uint8_t* base, Wire w, __gm__ int32_t* 
 // anywhere within a cache line shared with another sender.
 constexpr int shortPacketRows = 8;
 constexpr int prefixBytes = (40 + 8) * sizeof(int32_t);
-constexpr int packetBytes = prefixBytes + shortPacketRows * (4096 * returnElementBytes + sizeof(float));
+constexpr int packetBytes = prefixBytes + shortPacketRows * (returnRowBytes(4096) + sizeof(float));
 
 __aicore__ inline void CopyPacketField(__gm__ uint8_t* remote, __gm__ uint8_t* source,
     AscendC::LocalTensor<uint8_t> scratch, uint32_t bytes, int event)
@@ -304,8 +304,8 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     const int count = AscendC::ReadGmByPassDCache(ends + begin + w.local - 1) - first;
     const int offset = w.Return();
     const int capacity = w.slots;
-    const bool raw = bf16Return;
-    const int rowBytes = w.width * returnElementBytes;
+    const bool raw = orderedReturn;
+    const int rowBytes = returnRowBytes(w.width);
     const int src = peer * w.slots;
     const int dst = first;
 #ifdef DEEPEP_LIQUID_STATIC
@@ -598,7 +598,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
     const int origin = (chunk ? left : 0) + starts[base] - (block ? counts[maxExperts + base] : 0);
     if (!sublane && first + i < slots) {
         const int row = start + ordinal;
-        if constexpr (bf16Return) {
+        if constexpr (orderedReturn) {
             // Sort each group of eight in parallel. Equal experts keep
             // original slot order, and invalid slots sort to the end.
             const int token = i / 8 * 8;
@@ -838,7 +838,7 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
 {
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> maximum;
-    Duplicate(maximum, bf16Return ? 0.0f : 1.0e-12f);
+    Duplicate(maximum, orderedReturn ? 0.0f : 1.0e-12f);
     for (uint16_t i = 0; i < vectors; ++i) {
         RegTensor<bfloat16_t> input;
         RegTensor<float> value, multiplier, magnitude;
@@ -1577,11 +1577,10 @@ struct ReturnPeer {
         if (limit <= sent) return;
         const int src = peer * w.slots + sent;
         const int dst = first + sent;
-        const int bytes = w.width * returnElementBytes;
-        // INT8 can defer the doorbell to the following scale packet.
-        // BF16 must commit the data before the ordered notification.
+        const int bytes = returnRowBytes(w.width);
+        // Only the legacy INT8 format sends a separate scale packet.
         window.Push(base, w.Return() + dst * bytes,
-            reinterpret_cast<__gm__ uint8_t*>(codes + src * bytes), (limit - sent) * bytes, peer, defer && !bf16Return);
+            reinterpret_cast<__gm__ uint8_t*>(codes + src * bytes), (limit - sent) * bytes, peer, defer && !orderedReturn);
         sent = limit;
     }
 };
@@ -1638,7 +1637,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
         const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
         // The final SO completion releases all contributions on this peer.
         sender.Post(base, w, codes, total, true);
-        if constexpr (!bf16Return) {
+        if constexpr (!orderedReturn) {
             const int offset = w.Return() + w.slots * w.width + sender.first * 4;
             auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
             sender.window.Push(base, offset, ratio, total * 4, sender.peer);
@@ -1772,8 +1771,8 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 // weights at the source, where their input order is already available.
 // Round each peer's FP32 partial exactly once before the ordered fold.
 template <bool distinct>
-__simd_vf__ inline void FoldBf16(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights,
-    __ubuf__ bfloat16_t* output, uint32_t permutation, uint32_t groupEnds, int hits, int width)
+__simd_vf__ inline void FoldOrdered(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights,
+    __ubuf__ bfloat16_t* output, uint32_t permutation, uint32_t groupEnds, int hits, int width, int column, int strideBytes)
 {
     using namespace AscendC::Reg;
     auto mask = CreateMask<float, MaskPattern::ALL>();
@@ -1792,8 +1791,23 @@ __simd_vf__ inline void FoldBf16(__ubuf__ bfloat16_t* rows, __ubuf__ float* weig
             if (!distinct && s >= hits) continue;
             RegTensor<bfloat16_t> data;
             RegTensor<float> value;
-            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(data, rows + s * width + v * 64);
-            Cast<float, bfloat16_t, row_quant::fromBf16>(value, data, mask);
+            if constexpr (groupReturn) {
+                const int group = column / 64 + v;
+                auto* block = reinterpret_cast<__ubuf__ int8_t*>(rows) + s * strideBytes + group / 4 * fragmentBytes;
+                RegTensor<int8_t> packed;
+                RegTensor<uint32_t> decoded, exponent;
+                RegTensor<float> scale;
+                Duplicate(exponent, 0x4b000080U);
+                LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, block + group % 4 * 64);
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, reinterpret_cast<__ubuf__ float*>(block + 256) + group % 4);
+                Xor(decoded, reinterpret_cast<RegTensor<uint32_t>&>(packed), exponent, mask);
+                Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
+                Mul(value, value, scale, mask);
+                row_quant::RoundBF16(value, mask);
+            } else {
+                LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(data, rows + s * width + v * 64);
+                Cast<float, bfloat16_t, row_quant::fromBf16>(value, data, mask);
+            }
             Mul(value, value, factors[s], mask);
             if constexpr (distinct) {
                 row_quant::RoundBF16(value, mask);
@@ -1813,7 +1827,7 @@ __simd_vf__ inline void FoldBf16(__ubuf__ bfloat16_t* rows, __ubuf__ float* weig
     }
 }
 
-__aicore__ inline void CombineBf16(__gm__ uint8_t* base, __gm__ int8_t* localData,
+__aicore__ inline void CombineOrdered(__gm__ uint8_t* base, __gm__ int8_t* localData,
     __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ float* weights,
     __gm__ bfloat16_t* y, __gm__ int32_t* ids, Wire w LIQUID_TRACE_PARAM)
 {
@@ -1877,8 +1891,11 @@ __aicore__ inline void CombineBf16(__gm__ uint8_t* base, __gm__ int8_t* localDat
         const int token = first + j * stride;
         const int bank = j % 2;
         const int addr = 3 * mapBytes + 16 * 32 + bank * bankBytes;
-        LocalTensor<bfloat16_t> data(TPosition::VECCALC, addr, 8 * width);
-        LocalTensor<bfloat16_t> result(TPosition::VECCALC, addr + 16 * width, width);
+        const int rowWords = returnRowBytes(w.width) / 2;
+        const int words = groupReturn ? rowWords : width;
+        const int offset = groupReturn ? 0 : column;
+        LocalTensor<bfloat16_t> data(TPosition::VECCALC, addr, 8 * words);
+        LocalTensor<bfloat16_t> result(TPosition::VECCALC, addr + 16 * words, width);
         WaitFlag<HardEvent::V_MTE2>(bank);
         int order[8];
         int hits = 8;
@@ -1944,9 +1961,9 @@ __aicore__ inline void CombineBf16(__gm__ uint8_t* base, __gm__ int8_t* localDat
             }
             permutation |= static_cast<uint32_t>(slot) << (3 * i);
             if (peer == w.rank)
-                DataCopy(data[i * width], local[(row + localOffset) * w.width + column], width);
+                DataCopy(data[i * words], local[(row + localOffset) * rowWords + offset], words);
             else
-                DataCopy(data[i * width], remote[row * w.width + column], width);
+                DataCopy(data[i * words], remote[row * rowWords + offset], words);
         }
         SetFlag<HardEvent::MTE2_V>(bank);
         WaitFlag<HardEvent::MTE2_V>(bank);
@@ -1955,9 +1972,9 @@ __aicore__ inline void CombineBf16(__gm__ uint8_t* base, __gm__ int8_t* localDat
         auto* probs = reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()) + j * 8;
         auto* output = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
         if (groupEnds == 255)
-            FoldBf16<true>(rows, probs, output, permutation, groupEnds, hits, width);
+            FoldOrdered<true>(rows, probs, output, permutation, groupEnds, hits, width, column, 2 * words);
         else
-            FoldBf16<false>(rows, probs, output, permutation, groupEnds, hits, width);
+            FoldOrdered<false>(rows, probs, output, permutation, groupEnds, hits, width, column, 2 * words);
         SetFlag<HardEvent::V_MTE2>(bank);
         SetFlag<HardEvent::V_MTE3>(bank);
         WaitFlag<HardEvent::V_MTE3>(bank);
@@ -1995,7 +2012,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         if (!gmm::ExpertStream(groups, w.local, w.merged)) {
             const int previous = sender.sent;
             sender.Post(base, w, codes, total, true);
-            if constexpr (!bf16Return) {
+            if constexpr (!orderedReturn) {
                 const int offset = w.Return() + w.slots * w.width + sender.first * 4;
                 auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
                 const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
@@ -2009,12 +2026,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     }
     LIQUID_TRACE_SCOPE(TraceStage::Combine, owner);
 #ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 48, static_cast<int64_t>(bf16Return));
+    asc_store_dev(timer.record + 48, static_cast<int64_t>(groupReturn ? 2 : bf16Return));
 #endif
     PipeBarrier<PIPE_ALL>();
-    if constexpr (bf16Return) {
+    if constexpr (orderedReturn) {
         LIQUID_TRACE_MARK(2);
-        CombineBf16(base, codes, inverse, ends, weights, y, ids, w LIQUID_TRACE_ARG);
+        CombineOrdered(base, codes, inverse, ends, weights, y, ids, w LIQUID_TRACE_ARG);
         LIQUID_TRACE_MARK(3);
         // Empty peer edges still retire the epoch before the next dispatch.
         if (owner < 15) WaitSource(base, sender.peer, returnSignal);
@@ -2229,11 +2246,11 @@ extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__
 #ifdef __DAV_C310_VEC__
     LIQUID_TRACE_SCOPE(TraceStage::Combine, GetBlockIdx());
 #ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 48, static_cast<int64_t>(bf16Return));
+    asc_store_dev(timer.record + 48, static_cast<int64_t>(groupReturn ? 2 : bf16Return));
 #endif
     InitSocState();
-    if constexpr (bf16Return) {
-        CombineBf16(base, localQ, inverse, ends, weights, y, ids, w LIQUID_TRACE_ARG);
+    if constexpr (orderedReturn) {
+        CombineOrdered(base, localQ, inverse, ends, weights, y, ids, w LIQUID_TRACE_ARG);
         return;
     }
     const int tokens = w.slots / 8;
@@ -2599,10 +2616,10 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #endif
             if (worker < 15 && flush) {
                 const int limit = ReadGmBypassDCache(sender.prefix + sender.begin + e) - sender.first;
-                const bool notify = (!bf16Return && e + 1 == notifyEnd) || final;
+                const bool notify = (!orderedReturn && e + 1 == notifyEnd) || final;
                 sender.Post(base, w, txQ, limit, notify);
                 if (notify) {
-                    if constexpr (!bf16Return) {
+                    if constexpr (!orderedReturn) {
                         const int offset = w.Return() + w.slots * w.width + sender.first * 4;
                         auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + peer * w.slots);
                         const int prior = final ? ReadGmBypassDCache(sender.prefix + sender.begin + notifyEnd - 1) - sender.first : 0;
@@ -2815,7 +2832,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
     const bool stream = ExpertStream(ends, experts, w.merged);
-    const int lead = w.merged && bf16Return && ends[experts - 1] >= 2048 ? 1 : 2;
+    const int lead = w.merged && orderedReturn && ends[experts - 1] >= 2048 ? 1 : 2;
 #ifdef __DAV_C310_CUBE__
     // The fallback discards the speculative column and returns its
     // five L1 credits. The weight producer also reclaims the UB inputs.
@@ -3020,7 +3037,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 const int limit = ReturnPrefix(sender.prefix, expertIds, index, sender.first,
                                                sender.begin, sender.peer, w.slots, end, w.merged);
                 LIQUID_TRACE_MARK(12 + 2 * previous);
-                const bool advance = !bf16Return && w.merged && previous == 2 && end >= ends[notifyEnd - 1];
+                const bool advance = !orderedReturn && w.merged && previous == 2 && end >= ends[notifyEnd - 1];
                 sender.Post(base, w, txQ, limit, advance);
                 // Only release a prefix containing all 19 experts, even
                 // when a hot expert shifts this rank's wave boundaries.

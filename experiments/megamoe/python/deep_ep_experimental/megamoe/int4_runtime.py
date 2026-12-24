@@ -231,6 +231,7 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
                 buf._runtime.trace_kernels = UrmaKernels(
                     fused=True, trace=True, group_k=buf.quant_spec[0].group_k,
                     bf16_return=buf._runtime.kernels.bf16_return,
+                    group_return=buf._runtime.kernels.group_return,
                 )
     except Exception as failure:
         if capturing:

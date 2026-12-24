@@ -103,8 +103,12 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         ids, profile = routes(bs, local, load)
         buf.topk_idx[:bs].copy_(ids[rank])
         inputs = (x, ids[rank], probs, *smooth, *cpu_weights)
-        expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
-        g64 = g64_reference(load_g64(), *inputs, combine_mode=COMBINE_MODE) if GOLDEN_MODE != 'legacy' else None
+        if COMBINE_MODE == 'int8_g64':
+            expected = g64_reference(load_g64(), *inputs, combine_mode=COMBINE_MODE)
+            g64 = g64_reference(load_g64(), *inputs, combine_mode='bf16')
+        else:
+            expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
+            g64 = g64_reference(load_g64(), *inputs, combine_mode=COMBINE_MODE) if GOLDEN_MODE != 'legacy' else None
         if load == 'balanced':
             # Follow DC/Mega's prefetch-before-NOP order, using the benchmark's graph and clock kernels.
             replay, state = build_runner(forward, icache, refresh_l2, True, device_x.device,
@@ -121,20 +125,41 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         assert len(windows) == count
         actual = y.cpu()
         mismatches = int((actual != (g64 if expected is None else expected)).sum())
-        if COMBINE_MODE == 'bf16' and not paired and not trace_output:
+        if COMBINE_MODE != 'int8' and not paired and not trace_output:
             # Verify a second launch against graph output outside timed windows.
             y.fill_(float('nan'))
             forward()
             repeated = y.cpu()
             errors = [None] * WORLD
             dist.all_gather_object(errors, (mismatches, int((actual != repeated).sum())))
+            if mismatches and rank == 0:
+                target = g64 if expected is None else expected
+                print('Bad columns', (actual != target).nonzero()[:15].tolist(), actual[actual != target][:6], target[actual != target][:6], flush=True)
             if any(gold_diff or repeat_diff for gold_diff, repeat_diff in errors):
-                raise RuntimeError(f'BF16 BS={bs}, {load} (golden, replay) {errors}')
+                raise RuntimeError(f'{COMBINE_MODE} BS={bs}, {load} (golden, replay) {errors}')
         check = {}
         if g64 is not None:
             check = dict(g64_mismatches=int((actual != g64).sum()),
                          g64_max_abs=float((actual.float() - g64.float()).abs().max()),
                          golden_sha256=load_g64().sha256)
+        if COMBINE_MODE == 'int8_g64':
+            # The supplied Golden scores the complete EP tensor. Gather sufficient
+            # statistics in FP64 and also retain the worst rank, especially for tiny BS.
+            a = actual.double().flatten()
+            r = g64.double().flatten()
+            energy = torch.stack((a @ a, r @ r, a @ r, (a - r) @ (a - r)))
+            reports = [None] * WORLD
+            dist.all_gather_object(reports, energy.tolist())
+            stats = torch.tensor(reports, dtype=torch.float64)
+            aa, rr, ar, error = torch.cat((stats, stats.sum(0, keepdim=True))).T
+            cos = ar / (aa * rr).sqrt().clamp_min(1e-24)
+            snr = 10 * torch.log10(rr.clamp_min(1e-24) / error.clamp_min(1e-24))
+            check.update(min_cosine=float(cos[:-1].min()), min_snr_db=float(snr[:-1].min()),
+                         cosine=float(cos[-1]), snr_db=float(snr[-1]))
+            if rank == 0:
+                print('QUALITY', bs, load, check['cosine'], check['snr_db'], check['min_snr_db'], flush=True)
+            if not (cos[-1] > 0.999 and snr[-1] > 35.0):
+                raise RuntimeError(f'Grouped return quality failed for {bs} {load}: {check}')
         if trace_output or paired:
             errors = [None] * WORLD
             dist.all_gather_object(errors, mismatches)
@@ -246,7 +271,7 @@ def run_case(api, case, align, l2, icache, output, batches, loads, trace, check=
     del w1, w2
     buf = api.SymmBuffer(dist.group.WORLD, WORLD * local, 512, TOPK, h, i, mma_type='int8xint4',
                          quant_spec=weights.spec, schedule='static',
-                         **({'combine_mode': COMBINE_MODE} if COMBINE_MODE == 'bf16' else {}))
+                         **({'combine_mode': COMBINE_MODE} if COMBINE_MODE != 'int8' else {}))
     try:
         if check:
             trace_check(api, buf, weights, case, (ref1, ref2), (m1, m2), align, l2, icache, output, check)
@@ -343,6 +368,7 @@ def publish(output, builds, trace, batches, loads):
     summary = [['version', 'case', 'bs', 'load', 'p50_us', 'p90_us', 'p95_us', 'p99_us',
                 'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k',
                 'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256', 'input_mode', 'combine_mode']]
+    quality = []
     contracts = set()
     for name in builds:
         path = output / name / 'results.jsonl'
@@ -363,6 +389,9 @@ def publish(output, builds, trace, batches, loads):
             g64_errors = row.get('g64_mismatches')
             if mode != 'legacy' and (not isinstance(g64_errors, list) or len(g64_errors) != WORLD):
                 raise ValueError(f'Missing per-rank G64 comparisons for {key}')
+            if mode == 'grouped_quality':
+                quality.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {row["cosine"]:.7f} | '
+                               f'{row["snr_db"]:.2f} | {row["min_cosine"]:.7f} | {row["min_snr_db"]:.2f} |')
             differences = sum(g64_errors) if g64_errors is not None else ''
             maximum = row.get('g64_max_abs', '')
             detail.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {values} | {sum(row["mismatches"])} | {differences} | {maximum} |')
@@ -377,8 +406,15 @@ def publish(output, builds, trace, batches, loads):
     (mode, golden_hash), = contracts
     if mode != 'legacy':
         rule = '按 G64 逐元素验收' if mode == 'g64' else '按原逐专家路径验收，另列 G64 差异，差异为零才符合 G64'
-        lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、{COMBINE_MODE.upper()} 编码和升序 FP32 归并。'
+        if mode == 'grouped_quality':
+            rule = '逐专家每 64 列量化回放逐元素验收。另对 BF16 Golden 检查 cos > 0.999、SNR > 35 dB，G64 差异列为逐元素差异'
+        reference_mode = 'BF16' if mode == 'grouped_quality' else COMBINE_MODE.upper()
+        lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、{reference_mode} 编码和升序 FP32 归并。'
                       f'小算子脚本 SHA-256 `{golden_hash}`。'])
+    if quality:
+        lines.extend(['', '## 分组回传与 BF16 Golden 的差异', '',
+                      '| 版本 | 用例 | BS | 路由 | 全局余弦 | 全局 SNR (dB) | 最低单卡余弦 | 最低单卡 SNR (dB) |',
+                      '|---|---|---:|---|---:|---:|---:|---:|', *quality])
     table = output / 'summary.csv'
     with table.open('w', newline='') as stream:
         csv.writer(stream).writerows(summary)
@@ -405,8 +441,8 @@ def main():
     parser.add_argument('--baseline', type=Path, help='Optional compatible DeepEP checkout in the same EP16 job')
     parser.add_argument('--input-mode', choices=('int8', 'bf16'), default='int8',
                         help='Use prequantized INT8 + FP32 row scales or include BF16 quantization')
-    parser.add_argument('--combine-mode', choices=('int8', 'bf16'), default='int8',
-                        help='BF16 sends raw expert rows and requires the BF16 G64 Golden')
+    parser.add_argument('--combine-mode', choices=('int8', 'bf16', 'int8_g64'), default='int8',
+                        help='bf16 sends expert rows directly. int8_g64 checks grouped replay and BF16 quality')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--trace-only', action='store_true', help='Only trace case3 BS=448 balanced')
@@ -424,6 +460,10 @@ def main():
     if COMBINE_MODE == 'bf16' and args.golden not in (None, 'g64'):
         parser.error('--combine-mode bf16 requires --golden g64')
     GOLDEN_MODE = 'g64' if COMBINE_MODE == 'bf16' else (args.golden or GOLDEN_MODE)
+    if COMBINE_MODE == 'int8_g64':
+        if args.golden is not None:
+            parser.error('int8_g64 automatically checks grouped replay and BF16 Golden quality. Omit --golden.')
+        GOLDEN_MODE = 'grouped_quality'
     if GOLDEN_MODE != 'legacy':
         load_g64()
     if args.trace_check:
@@ -449,6 +489,8 @@ def main():
             native = importlib.import_module(api.__name__ + '.int4_urma')
             for trace in (False, True) if name == 'current' and trace_enabled else (False,):
                 kwargs = {'bf16_return': True} if COMBINE_MODE == 'bf16' else {}
+                if COMBINE_MODE == 'int8_g64':
+                    kwargs = {'group_return': True}
                 lib = native.UrmaKernels(fused=True, trace=trace, group_k=64, **kwargs).lib
                 print(name, trace, hashlib.sha256(Path(lib._name).read_bytes()).hexdigest())
         if trace_enabled:
@@ -491,7 +533,7 @@ def main():
                     run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
         dist.barrier()
         if rank == 0:
-            print('EP16 PASS', f'G64 {COMBINE_MODE}' if GOLDEN_MODE == 'g64' else 'legacy', flush=True)
+            print('EP16 PASS', f'G64 {COMBINE_MODE}' if GOLDEN_MODE == 'g64' else GOLDEN_MODE, flush=True)
     finally:
         dist.destroy_process_group()
     if rank == 0:
