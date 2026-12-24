@@ -361,6 +361,7 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 
 // The AIV1-to-Cube inputs use 0..7. The reverse FIX signals use
 // 8..14. Inter-core event IDs are local to the issuing engine type.
+constexpr int mapDone = 15;
 constexpr int headFlag = 0;
 constexpr int gatherFlag = headFlag + 1;
 constexpr int activationFlag = gatherFlag + 3;
@@ -499,7 +500,8 @@ constexpr int rowFlag = 6;
 constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
-// E0 uses blocks 18..27. AIV1 owns dispatch and all subsequent GETs.
+// Local FC1 starts on E0 (18..27), E1 (0..9) and E2 (10..17).
+// AIV1 owns dispatch and all subsequent GETs.
 // FC1 advances by ten lanes per step. Retain the existing FC2 schedule
 // through expert 9. Then assign the least loaded idle lanes first,
 // charging peer owners one extra column for the FC2-only steps.
@@ -518,7 +520,7 @@ __aicore__ inline int DownColumn(int expert, int lane)
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
 }
 
-template <uint32_t banks, bool single>
+template <uint32_t banks, bool single, bool local = false>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
 {
@@ -535,7 +537,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     const uint32_t startTile = (e * columns + col) * groups;
     // Keep a hot expert's shared weights across M tiles and waves.
-    const uint32_t expertBegin = e ? ends[e - 1] : 0;
+    const uint32_t expertBegin = !linear && e ? ends[e - 1] : 0;
     const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                      : asc_load_l2_cache_mode::NOTALLOC_KEEP;
     // Carry the MIX prefetch queue across column and wave boundaries.
@@ -551,7 +553,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         if (current >= firstPending + ahead) {
             Produce<banks, single>(current - ahead
                 LIQUID_SAMPLE_ARG(sample ? sample + (current - ahead) : nullptr)
-                LIQUID_SAMPLE_ARG(sample && col == 0 && p == ahead));
+                LIQUID_SAMPLE_ARG(sample && col == 0 && p == ahead && SampleExpert(e)));
         }
     }
     sequence += groups;
@@ -560,6 +562,20 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     for (uint32_t g = 0; g < groups; ++g, ++sequence) {
         if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
         Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
+    }
+    if constexpr (local) {
+        // Keep the local result in L0C until the output offset is known.
+        // E0 starts at row zero and can go directly to FIX.
+        if (e) {
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            asc_store_dev(sample + 20, asc_get_system_cycle());
+#endif
+            asc_sync_intra_wait(PIPE_S, PeerFlag(1, mapDone));
+            row = ends[e - 1];
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            asc_store_dev(sample + 21, asc_get_system_cycle());
+#endif
+        }
     }
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
@@ -582,7 +598,7 @@ __aicore__ inline void ReleaseExpert(int flag, bool consumer)
 
 template <uint32_t banks>
 __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_t* ends,
-    __gm__ int32_t* dot, uint32_t& sequence, int localHead LIQUID_TRACE_PARAM)
+    __gm__ int32_t* dot, uint32_t& sequence, int localRows LIQUID_TRACE_PARAM)
 {
     const int lane = get_block_idx();
 #ifdef DEEPEP_LIQUID_TRACE
@@ -629,7 +645,14 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #ifdef __DAV_C310_CUBE__
         if (step < streamExperts && upColumn < 10) {
             while (nextInput < sizeof(inputStart) / sizeof(inputStart[0]) && inputStart[nextInput] <= step) {
-                WaitInput(nextInput % 4);
+#ifdef DEEPEP_LIQUID_TRACE
+                // A single timing interval can cover E0 and E1 on the
+                // same MTE2 pipe. Fence only the last event in that interval.
+                if (nextInput == 0 && step >= 1)
+                    asc_sync_intra_wait(PIPE_MTE2, PeerFlag(1, headFlag));
+                else
+#endif
+                    WaitInput(nextInput % 4);
                 ++nextInput;
             }
         }
@@ -648,7 +671,12 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         first.mark(mark + 1);
 #endif
         if (step < streamExperts && upColumn < 10) {
-            const int row = step ? ends[step - 1] : localHead;
+            int row = step ? ends[step - 1] : 0;
+#ifdef __DAV_C310_CUBE__
+            // Only the first column on this Cube has a local prefix.
+            // Retain a nonempty tile when every row was local.
+            if (sequence == 0 && row + localRows < ends[step]) row += localRows;
+#endif
             IssueColumn<banks, true>(up, ends, dot, step, upColumn, row, ends[step] - row, sequence, preparedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++up.issued;

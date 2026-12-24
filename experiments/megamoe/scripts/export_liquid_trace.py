@@ -1074,12 +1074,21 @@ def decode(path, case, bs, rank):
             if not record[15]:
                 continue
             begin, first, finish, rows, expand, _, done, vector_rows = map(int, record[12:20])
+            expert = int(record[31])
             if rows != vector_rows or not (begin <= (first or begin) <= finish and expand <= done):
-                raise ValueError(f"Invalid local E0 work on core {block}")
-            events.append(("GMM1", "Vector", 2 * block, "Local E0 weight expansion + DMA", expand, done))
+                raise ValueError(f"Invalid local E{expert} work on core {block}")
+            events.append(("GMM1", "Vector", 2 * block, f"Local E{expert} weight expansion + DMA", expand, done))
             if first:
-                events.append(("GMM1", "Cube", block, "Wait local E0 operands", begin, first))
-            events.append(("GMM1", "Cube", block, f"Issue local E0 · {rows} rows + FIX", first or begin, finish))
+                events.append(("GMM1", "Cube", block, f"Wait local E{expert} operands", begin, first))
+            posted, ready = map(int, record[33:35])
+            if posted:
+                if not (first <= posted <= ready <= finish):
+                    raise ValueError(f"Invalid local E{expert} map dependency on core {block}")
+                events.append(("GMM1", "Cube", block, f"Issue local E{expert} · {rows} rows", first, posted))
+                events.append(("GMM1", "Cube", block, "Wait Map for FIX address", posted, ready))
+                events.append(("GMM1", "Cube", block, f"Issue local E{expert} FIX", ready, finish))
+            else:
+                events.append(("GMM1", "Cube", block, f"Issue local E{expert} · {rows} rows + FIX", first or begin, finish))
     if bf16_return:
         # Keep the old stage index in the binary trace, but display the
         # operations actually executed by this kernel.
@@ -1117,7 +1126,7 @@ def activity(stage, label):
         return "transfer"
     if label.startswith("Drain"):
         return "drain"
-    if label.startswith(("Dequant", "Local E0 weight")) or label == "Weight producer":
+    if label.startswith(("Dequant", "Local E")) or label == "Weight producer":
         return "mixed"
     if stage in ("SwiGLU quant", "Return quant") and label.startswith("Part"):
         return "mixed"

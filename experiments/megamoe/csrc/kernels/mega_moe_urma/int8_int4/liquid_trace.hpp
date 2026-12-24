@@ -71,8 +71,13 @@ __aicore__ inline void RecordIssue(__gm__ int64_t* address, int64_t begin)
     asc_store_dev(address, static_cast<int64_t>((end << 32) | static_cast<uint32_t>(begin)));
 }
 
-// Use a single producer per expert for a fenced observation. The other
-// lanes retain their ordinary asynchronous dependencies.
+// A fenced VF sample serializes its entire lane. Observe one expert
+// in four while retaining every enqueue, FIX and dependency timestamp.
+__aicore__ inline bool SampleExpert(int expert)
+{
+    return (expert & 3) == 0;
+}
+
 __aicore__ inline void FinishVector()
 {
     AscendC::SetFlag<AscendC::HardEvent::V_S>(6);

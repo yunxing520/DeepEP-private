@@ -536,7 +536,7 @@ __aicore__ inline void ReturnRowsPipelined(
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* record = sample ? sample + 4 + (source - first) : nullptr;
             const bool probe = record && source == first &&
-                               (oneExpert ? (workers > 1 ? worker == 0 : get_block_idx() == 15) : worker == 28);
+                               (oneExpert ? (workers > 1 ? worker == 0 : get_block_idx() == 15 && SampleExpert(expertIndex)) : worker == 28);
             if (probe) Tick(sample + (oneExpert ? returnWords : tailWords) - 1);
 #endif
             WaitFlag<HardEvent::MTE2_V>(bank);
@@ -655,12 +655,12 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
         const int row = b * rowsPerLoad;
         const int count = rows - row < rowsPerLoad ? rows - row : rowsPerLoad;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-        if (sample && !b && !worker) Tick(sample + activationWords - 1);
+        if (sample && !b && !worker && SampleExpert(expert)) Tick(sample + activationWords - 1);
 #endif
         WaitFlag<HardEvent::MTE2_V>(b);
         for (int i = row; i < row + count; ++i) {
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-            const bool probe = sample && !i && !worker;
+            const bool probe = sample && !i && !worker && SampleExpert(expert);
             if (probe) FinishVector();
             const int64_t issuedAt = sample ? asc_get_system_cycle() : 0;
 #endif
