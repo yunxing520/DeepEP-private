@@ -149,19 +149,23 @@ __aicore__ inline void ReadHeader(__gm__ uint8_t* base, Wire w, int peer)
     src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)));
     LocalTensor<int32_t> packet(TPosition::VECCALC, 32, w.slots + 32);
-    DataCopy(packet, src, w.slots + 32);
-    SetFlag<HardEvent::MTE2_MTE3>(6);
-    WaitFlag<HardEvent::MTE2_MTE3>(6);
-    DataCopy(dst, packet, w.slots + 32);
+    // Start the activation GET as soon as the small header is in UB.
+    DataCopy(packet, src, 32);
     SetFlag<HardEvent::MTE2_S>(6);
     WaitFlag<HardEvent::MTE2_S>(6);
     const int first = packet.GetValue(7);
     const int count = packet.GetValue(7 + firstReadExpert) - first;
+    const int rows = packet.GetValue(31) - first;
+    const int aligned = (rows + 7) / 8 * 8;
+    if (aligned) DataCopy(packet[32], src[32], aligned);
     if (count) {
         auto* stripe = base + w.Inbox() + peer * w.slots * w.width;
         aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
             stripe, stripe + first * w.width, nullptr, count * w.width, peer, MegaMoeUrma::kCommunicationQp, 0U);
     }
+    SetFlag<HardEvent::MTE2_MTE3>(6);
+    WaitFlag<HardEvent::MTE2_MTE3>(6);
+    DataCopy(dst, packet, aligned + 32);
     SetFlag<HardEvent::MTE3_S>(6);
     WaitFlag<HardEvent::MTE3_S>(6);
 }
@@ -2811,6 +2815,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     Boundary cuts[parts + 1] = {};
     for (int wave = 0; wave < parts; ++wave) cuts[wave + 1] = WaveEnd(ends, experts, wave);
     const bool stream = ExpertStream(ends, experts, w.merged);
+    const int lead = w.merged && bf16Return && ends[experts - 1] >= 2048 ? 1 : 2;
 #ifdef __DAV_C310_CUBE__
     // The fallback discards the speculative column and returns its
     // five L1 credits. The weight producer also reclaims the UB inputs.
@@ -2931,9 +2936,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                            txQ, txS, index, downChannels LIQUID_TRACE_ARG);
             return;
         }
-        // Finish SwiGLU for wave 2 before posting the first return.
-        // Cube can issue FC2 for wave 0 as soon as FC1 wave 2 finishes.
-        for (int wave = 0; wave <= parts; ++wave) {
+        // Follow the same FC1 lead as Cube so FC2 can overlap later waves.
+        for (int wave = 0; wave < parts - 1 + lead; ++wave) {
             if (wave < parts) {
                 LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
                 LIQUID_TRACE_MARK(3 + 3 * wave);
@@ -2942,7 +2946,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 int beginRow = cuts[wave].row;
                 int endRow = cuts[wave + 1].row;
                 int lane = worker, lanes = workers;
-                // Fifteen lanes just submitted the first return. Give them
+                // Fifteen lanes also submit remote returns. Give them
                 // a shorter final activation stripe to offset that delay.
                 if (wave == 3 && w.merged) {
                     const int boundary = beginRow + (endRow - beginRow) * 43 / 100;
@@ -2975,8 +2979,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 asc_store_dev(timer.record + 2, static_cast<int64_t>(parts));
 #endif
             }
-            if (wave < 2) continue;
-            const int previous = wave - 2;
+            if (wave < lead) continue;
+            const int previous = wave - lead;
             LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, blocks + worker);
             LIQUID_TRACE_MARK(3 + 3 * previous);
             WaitProjection<true>(downFlag + previous);
@@ -3089,7 +3093,6 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
     asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : 0));
 #endif
-    constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
             Boundary first = cuts[wave];

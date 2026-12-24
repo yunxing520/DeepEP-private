@@ -56,7 +56,9 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
         const int count = boundaries[wave];
         return {count, static_cast<int>(ends[count - 1])};
     }
-    const int target = ((wave + 1) * rows + parts - 1) / parts;
+    const bool hot = experts == 24 && bf16Return && ends[0] * 3 >= rows && rows >= 2048;
+    constexpr int percent[] = {25, 50, 70};
+    const int target = hot ? (rows * percent[wave] + 99) / 100 : ((wave + 1) * rows + parts - 1) / parts;
     int e = 0;
     while (e + 1 < experts && ends[e] < target) ++e;
     const int begin = e ? ends[e - 1] : 0;
