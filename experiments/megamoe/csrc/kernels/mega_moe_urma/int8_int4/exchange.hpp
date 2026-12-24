@@ -1906,6 +1906,10 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         LIQUID_TRACE_MARK(2);
     }
     LIQUID_TRACE_SCOPE(TraceStage::Combine, owner);
+#ifdef DEEPEP_LIQUID_TRACE
+    // Graph replays may select a different path after routing changes.
+    asc_store_dev(timer.record + 12, static_cast<int64_t>(0));
+#endif
     PipeBarrier<PIPE_ALL>();
     const int begin = w.rank ? ends[w.rank * w.local - 1] : 0;
     auto* inbox = base + w.Return();
@@ -1996,6 +2000,11 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         uint32_t ready = 0, readyPrefixes = 0, savedPrefixes = 0;
         constexpr int earlySlots = 3;
         const bool prefixEnabled = src.valid == w.slots;
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(timer.record + 12, static_cast<int64_t>(1));
+        int observed = 0;
+        const bool sample = owner % 14 == 0;
+#endif
         LIQUID_TRACE_MARK(3);
         while (active) {
             if (!(ready | readyPrefixes)) {
@@ -2068,6 +2077,13 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             }
             readyPrefixes &= ~bit;
             const int cut = complete && (savedPrefixes & bit) ? earlySlots : 0;
+#ifdef DEEPEP_LIQUID_TRACE
+            auto* note = sample ? timer.record + 16 + 3 * observed++ : nullptr;
+            if (note) {
+                asc_store_dev(note, static_cast<int64_t>(complete ? (cut ? 3 : 2) : 1));
+                asc_store_dev(note + 1, asc_get_system_cycle());
+            }
+#endif
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
@@ -2082,6 +2098,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                 CombineRow<false, 0, earlySlots>(q, nullptr, mask, width, sum);
                 SetFlag<HardEvent::V_MTE2>(bank);
                 savedPrefixes |= bit;
+#ifdef DEEPEP_LIQUID_TRACE
+                if (note) asc_store_dev(note + 2, asc_get_system_cycle());
+#endif
                 continue;
             }
             WaitFlag<HardEvent::MTE3_V>(bank);
@@ -2096,7 +2115,13 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             WaitFlag<HardEvent::V_MTE3>(bank);
             DataCopy(dst[token * w.width], out, width);
             SetFlag<HardEvent::MTE3_V>(bank);
+#ifdef DEEPEP_LIQUID_TRACE
+            if (note) asc_store_dev(note + 2, asc_get_system_cycle());
+#endif
         }
+#ifdef DEEPEP_LIQUID_TRACE
+        asc_store_dev(timer.record + 13, static_cast<int64_t>(observed));
+#endif
         LIQUID_TRACE_MARK(6);
         for (int b = 0; b < banks; ++b) {
             WaitFlag<HardEvent::V_MTE2>(b);

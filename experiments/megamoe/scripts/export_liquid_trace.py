@@ -518,7 +518,33 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if fused_return and stage == "Combine":
+            if fused_return and stage == "Combine" and (rec[12] or (rec[3] and rec[6] and not (rec[4] or rec[5]))):
+                ticks = [start, *map(int, rec[[2, 3, 6, 7, 11, 8]]), stop]
+                if ticks != sorted(ticks):
+                    raise ValueError(f"{path}: inconsistent row-driven reduction on AIV {lane}")
+                events.append((stage, "Vector", lane, "Read routing", ticks[0], ticks[1]))
+                events.append((stage, "Vector", lane, "Initialize row frontiers", ticks[1], ticks[2]))
+                previous = ticks[2]
+                count = int(rec[13]) if rec[12] else 0
+                labels = ("TopK prefix · first 3", "TopK · all 8", "TopK suffix · last 5")
+                for pos in range(16, 16 + 3 * count, 3):
+                    kind, begin, end = map(int, rec[pos:pos + 3])
+                    if not 1 <= kind <= len(labels) or not previous <= begin <= end <= ticks[3]:
+                        raise ValueError(f"{path}: invalid row-driven sample on AIV {lane}")
+                    events.append((stage, "Vector", lane, "Check peers / wait rows", previous, begin))
+                    events.append((stage, "Vector", lane, labels[kind - 1], begin, end))
+                    previous = end
+                label = "Check peers / wait rows" if count else "Row readiness + ordered TopK"
+                events.append((stage, "Vector", lane, label, previous, ticks[3]))
+                suffix = ("Drain stores", "Wait remaining peer", "Quiet", "Exit")
+                for label, left, right in zip(suffix, ticks[3:-1], ticks[4:], strict=True):
+                    if lane >= 15 and label in ("Wait remaining peer", "Quiet"):
+                        label = "Exit"
+                    events.append((stage, "Vector", lane, label, left, right))
+                    if lane < 15 and label in ("Wait remaining peer", "Quiet"):
+                        peer = lane + int(lane >= rank)
+                        events.append(("Return", "Peer", peer, label, left, right))
+            elif fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[2:9]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: inconsistent fused reduction on AIV {lane}")
