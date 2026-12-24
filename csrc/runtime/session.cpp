@@ -183,7 +183,10 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
         if (options.dedicated_peer_qp && first) {
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1U), "aclshmemx_set_qp_num(MegaMoE)");
+            const char* get28 = std::getenv("DEEPEP_LIQUID_GET28");
+            const bool split_reads = size == 16 && get28 && std::strcmp(get28, "1") == 0;
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, split_reads ? 2U : 1U),
+                  "aclshmemx_set_qp_num(MegaMoE)");
 #ifndef shmem_config_state_t
             check(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, false), "aclshmemx_set_shared_jetty(MegaMoE)");
 #endif

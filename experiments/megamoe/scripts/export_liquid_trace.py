@@ -436,6 +436,7 @@ def decode(path, case, bs, rank):
     return_quant = raw[STAGES.index("Return quant")]
     inline_return = stream and bool(return_quant[56, 95])
     read_start = int(raw[STAGES.index("GMM1"), 0, 177]) if inline_return else 0
+    split_reads = read_start == 6 and bool(raw[STAGES.index("Gather"), 15, 82])
     return_parts = raw[STAGES.index("Return"), :15, 5]
     early_return = bool(return_quant[56:, 0].any())
     pipelined = bool(return_parts.any())
@@ -780,10 +781,15 @@ def decode(path, case, bs, rank):
                 # A worker may acquire multiple sources while the DMA queue
                 # handles earlier runs. Show the scalar wait on that worker.
                 vector = 2 * lane + 1
-                if lane < 15 and rec[82] and (read_start or rec[80] or raw[STAGES.index("Map"), 41, 6]) and not raw[STAGES.index("Map"), 41, 10]:
-                    peer = lane + int(lane >= rank)
+                reader = lane < 15 or (split_reads and lane < 28)
+                owner = lane % 15
+                read_peer = owner + int(owner >= rank)
+                if reader and rec[82] and (read_start or rec[80] or raw[STAGES.index("Map"), 41, 6]) and not raw[STAGES.index("Map"), 41, 10]:
                     groups = ("E3–5", f"E{read_start or 6}–10", "E11–15", "E16–20", "E21–23")
-                    if not inline_return:
+                    if split_reads and owner < 13:
+                        groups = (("E3–5", "E6–8", "E11–13", "E16–18", "E21–22") if lane < 15 else
+                                  ("E3–5", "E9–10", "E14–15", "E19–20", "E23"))
+                    elif not inline_return:
                         groups = ("E3–5", "E6–8", "E9–13", "E14–18", "E19–23")
                     first = 0 if rec[80] else 1
                     for group, name in enumerate(groups[first:], start=first):
@@ -792,8 +798,8 @@ def decode(path, case, bs, rank):
                         if not (0 if on_weight_lane else start) <= left <= right:
                             raise ValueError(f"{path}: invalid read submission on AIV {vector}")
                         label = f"Submit GET {name}"
-                        events.append((stage, "Peer", peer, label, left, right))
-                        events.append((stage, "Vector", vector - int(on_weight_lane), f"{label} · peer {peer}", left, right))
+                        events.append((stage, "Peer", read_peer, label, left, right))
+                        events.append((stage, "Vector", vector - int(on_weight_lane), f"{label} · peer {read_peer}", left, right))
                 rolling = stream and (rec[60] or read_start)
                 if rolling:
                     events.append((stage, "Vector", vector, "Copy local tail", int(rec[2]), int(rec[3])))
@@ -802,10 +808,9 @@ def decode(path, case, bs, rank):
                         if read_start and group == 0:
                             continue
                         left, right = map(int, rec[60 + 2 * group:62 + 2 * group])
-                        label = f"Wait GET E{first}" if lane < 15 else f"Queue GET dependency E{first}"
-                        if lane < 15:
-                            peer = lane + int(lane >= rank)
-                            events.append((stage, "Peer", peer, label, left, right))
+                        label = f"Wait GET E{first}" if reader else f"Queue GET dependency E{first}"
+                        if reader:
+                            events.append((stage, "Peer", read_peer, label, left, right))
                         events.append((stage, "Vector", vector, label, left, right))
                 segments = [(0, "head")] if rolling else list(enumerate(("head", "0", "1", "2")))
                 if read_start:
