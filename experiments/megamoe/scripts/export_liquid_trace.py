@@ -349,7 +349,8 @@ def split_stream_detail(events, records, maps):
             if not offsets[block] and maps[vector, 6] in (8, 10) and not maps[vector, 5]:
                 warm = int(maps[vector, 6])
                 left, right = map(int, maps[vector, :2])
-                weights(block, jobs[:warm], left, int(maps[vector, 10]) or right)
+                submitted = int(maps[vector, 23]) or int(maps[vector, 10]) or right
+                weights(block, jobs[:warm], left, submitted)
                 jobs = jobs[warm:]
             weights(block, jobs[:-3], start, stop)
             pending[block] = jobs[-3:]
@@ -529,6 +530,19 @@ def decode(path, case, bs, rank):
                     if lane < 15 and label in ("Wait prefix", "Wait return", "Wait remaining peer", "Quiet"):
                         peer = lane + int(lane >= rank)
                         events.append(("Return", "Peer", peer, label, left, right))
+            elif waves and stage == "Map" and rec[22] and lane % 2:
+                if rec[8]:
+                    peer = lane // 2 + int(lane // 2 >= rank)
+                    events.append(("Dispatch", "Vector", lane, f"Wait prefix · peer {peer}", int(rec[8]), int(rec[9])))
+                    for kind, track in (("Peer", peer), ("Vector", lane)):
+                        events.append(("Dispatch", kind, track, "Check / submit E3–5", int(rec[10]), int(rec[11])))
+                events.append((stage, "Vector", lane, "Wait AIV1 headers", int(rec[22]), start))
+                events.append((stage, "Vector", lane, "Build row map", start, int(rec[23])))
+                events.append((stage, "Vector", lane, "Wait row writers", int(rec[23]), stop))
+            elif waves and stage == "Map" and rec[23] and lane % 2 == 0:
+                if rec[6] and (len(words) == size or not stream):
+                    events.append(("GMM1", "Vector", lane, "Dequant preload to L1", start, int(rec[23])))
+                events.append((stage, "Vector", lane, "Wait paired Cube", int(rec[23]), stop))
             elif waves and stage == "Map" and rec[8] and not rec[5]:
                 peer = lane // 2 + int(lane // 2 >= rank)
                 events.append(("Dispatch", "Vector", lane, f"Wait prefix · peer {peer}", int(rec[8]), int(rec[9])))
@@ -780,15 +794,24 @@ def decode(path, case, bs, rank):
                 # A worker may acquire multiple sources while the DMA queue
                 # handles earlier runs. Show the scalar wait on that worker.
                 vector = 2 * lane + 1
-                if lane < 15 and rec[82] and (read_start or rec[80] or raw[STAGES.index("Map"), 41, 6]) and not raw[STAGES.index("Map"), 41, 10]:
+                owner = raw[STAGES.index("Map"), vector]
+                head_wait = int(owner[24])
+                # Older traces placed submissions on the Gather track.
+                submissions = owner if head_wait else rec
+                if head_wait:
+                    events.append((stage, "Vector", vector, "Wait head before GET", head_wait, int(submissions[82])))
+                legacy_get = (not owner[22] and lane < 15 and rec[82]
+                              and (read_start or rec[80] or raw[STAGES.index("Map"), 41, 6])
+                              and not raw[STAGES.index("Map"), 41, 10])
+                if head_wait or legacy_get:
                     peer = lane + int(lane >= rank)
                     groups = ("E3–5", f"E{read_start or 6}–10", "E11–15", "E16–20", "E21–23")
-                    if not inline_return:
+                    if not inline_return and not head_wait:
                         groups = ("E3–5", "E6–8", "E9–13", "E14–18", "E19–23")
-                    first = 0 if rec[80] else 1
+                    first = 0 if submissions[80] else 1
                     for group, name in enumerate(groups[first:], start=first):
-                        left, right = map(int, rec[80 + 2 * group:82 + 2 * group])
-                        on_weight_lane = group == 0 or (read_start and group == 1)
+                        left, right = map(int, submissions[80 + 2 * group:82 + 2 * group])
+                        on_weight_lane = not head_wait and (group == 0 or (read_start and group == 1))
                         if not (0 if on_weight_lane else start) <= left <= right:
                             raise ValueError(f"{path}: invalid read submission on AIV {vector}")
                         label = f"Submit GET {name}"
@@ -935,10 +958,11 @@ def decode(path, case, bs, rank):
             if (owners[:, 0] < pack[indices, 1]).any() or dispatch_end < pack_end:
                 raise ValueError(f"{path}: inconsistent fused dispatch markers")
             bounds["Dispatch"] = (pack_end, dispatch_end)
-    if waves and raw[STAGES.index("Map"), 0, 6]:
+    if waves and (raw[STAGES.index("Map"), 0, 6] or raw[STAGES.index("Map"), 1, 22]):
         # AIV0 is already feeding L1 while AIV1 dispatches the head.
         maps = raw[STAGES.index("Map"), 1:56:2]
-        bounds["Map"] = (int(maps[:, 0].min()), int(maps[:, 1].max()))
+        map_end = min(int(maps[:, 1].max()), bounds["GMM waves"][0])
+        bounds["Map"] = (int(maps[:, 0].min()), map_end)
     windows = {}
     stages = list(bounds)
     for index, stage in enumerate(stages):
@@ -954,6 +978,27 @@ def decode(path, case, bs, rank):
             events = split_stream_detail(events, details, raw[STAGES.index("Map")])
         else:
             events = split_vector_samples(events, activation, return_quant, raw[STAGES.index("GMM2")])
+    if waves and raw[STAGES.index("Map"), 1, 22]:
+        for block in range(28):
+            record = raw[STAGES.index("Map"), 2 * block]
+            if not record[15]:
+                continue
+            begin, first, finish, rows, expand, _, done, vector_rows = map(int, record[12:20])
+            expert = int(record[31])
+            if rows != vector_rows or not (begin <= (first or begin) <= finish and expand <= done):
+                raise ValueError(f"Invalid local E{expert} work on core {block}")
+            events.append(("GMM1", "Vector", 2 * block, f"Local E{expert} weight expansion + DMA", expand, done))
+            if first:
+                events.append(("GMM1", "Cube", block, f"Wait local E{expert} operands", begin, first))
+            posted, ready = map(int, record[33:35])
+            if posted:
+                if not (first <= posted <= ready <= finish):
+                    raise ValueError(f"Invalid local E{expert} map dependency on core {block}")
+                events.append(("GMM1", "Cube", block, f"Issue local E{expert} · {rows} rows", first, posted))
+                events.append(("GMM1", "Cube", block, "Wait Map for FIX address", posted, ready))
+                events.append(("GMM1", "Cube", block, f"Issue local E{expert} FIX", ready, finish))
+            else:
+                events.append(("GMM1", "Cube", block, f"Issue local E{expert} · {rows} rows + FIX", first or begin, finish))
     return windows, events
 
 

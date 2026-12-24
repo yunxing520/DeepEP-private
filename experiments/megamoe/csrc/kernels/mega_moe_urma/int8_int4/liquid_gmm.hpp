@@ -60,7 +60,11 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     int e = 0;
     while (e + 1 < experts && ends[e] < target) ++e;
     const int begin = e ? ends[e - 1] : 0;
-    const int aligned = begin + (target - begin + tile - 1) / tile * tile;
+    // Align hot E0 backwards so the short tile overlaps the local
+    // prefix. Every subsequent interval then contains full M tiles.
+    int aligned = begin + (target - begin + tile - 1) / tile * tile;
+    if (experts == 24 && rows >= 2048 && e == 0 && ends[0] * 3 >= rows)
+        aligned = ends[0] - (ends[0] - target) / tile * tile;
     if (aligned >= ends[e]) return {e + 1, static_cast<int>(ends[e])};
     return {e, aligned};
 }
@@ -69,7 +73,9 @@ __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
     // BuildMap supplies the common prefix, including locally packed rows.
     const int rows = ends[experts];
-    constexpr int limit = 3 * streamMaxRows;
+    // BuildMap bounds E0 by each sender's published head. Gather up
+    // to six M tiles from those packets before waiting for the suffix.
+    const int limit = experts == 24 && rows <= ends[0] ? 6 * static_cast<int>(tile) : 3 * streamMaxRows;
     return rows < limit ? rows : limit;
 }
 
@@ -438,6 +444,8 @@ __aicore__ inline int TailOrder(int lane)
     return (lane + 28 - tailStart) % 28;
 }
 constexpr int tailFlag = 15;
+// AIV1 -> Cube -> AIV0. Consumed before tailFlag reuses this slot.
+constexpr int mapDone = 15;
 constexpr uint32_t primedHalves = 2 * stages;
 // After the last L1 write, the next three K128 reads are pending in UB.
 // Their original MTE2_V events carry over into the first FC1 column.
@@ -471,7 +479,7 @@ __aicore__ inline int DownColumn(int expert, int lane)
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
 }
 
-template <uint32_t banks, bool single>
+template <uint32_t banks, bool single, bool local = false>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
 {
@@ -488,7 +496,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     const uint32_t startTile = (e * columns + col) * groups;
     // Keep a hot expert's shared weights across M tiles and waves.
-    const uint32_t expertBegin = e ? ends[e - 1] : 0;
+    const uint32_t expertBegin = !linear && e ? ends[e - 1] : 0;
     const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                      : asc_load_l2_cache_mode::NOTALLOC_KEEP;
     // Carry the MIX prefetch queue across column and wave boundaries.
@@ -513,6 +521,20 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     for (uint32_t g = 0; g < groups; ++g, ++sequence) {
         if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
         Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
+    }
+    if constexpr (local) {
+        // Keep the local result in L0C until the output offset is known.
+        // E0 starts at row zero and can go directly to FIX.
+        if (e) {
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            asc_store_dev(sample + 20, asc_get_system_cycle());
+#endif
+            asc_sync_intra_wait(PIPE_S, PeerFlag(1, mapDone));
+            row = ends[e - 1];
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+            asc_store_dev(sample + 21, asc_get_system_cycle());
+#endif
+        }
     }
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
@@ -657,7 +679,8 @@ enum class Pass { Standalone, Up, Down };
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
-    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false)
+    uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false,
+    __gm__ int32_t* localPrefix = nullptr)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -727,18 +750,27 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         for (; task < tasks; task += taskStride) {
             const uint32_t col = task % columns;
             const int e = linear ? first.expert + task / columns : outer;
-#ifdef __DAV_C310_CUBE__
-            const uint32_t row = linear ? (e ? ends[e - 1] : 0) : begin + task / columns * tile;
+            uint32_t row = linear ? (e ? ends[e - 1] : 0) : begin + task / columns * tile;
             const uint32_t rowEnd = linear ? ends[e] : end;
-            const uint32_t m = rowEnd - row < tile ? rowEnd - row : tile;
+            uint32_t m = rowEnd - row < tile ? rowEnd - row : tile;
+            if constexpr (pass == Pass::Up) {
+                // E0 was trimmed at the wave boundary. For E1 and E2
+                // trim only the columns computed by the local prologue.
+                if (localPrefix && e > 0 && e * columns + col < 28 && row == ends[e - 1]) {
+                    const uint32_t count = localPrefix[e] - localPrefix[e - 1];
+                    const uint32_t skip = count < firstRowsPerSource ? count : firstRowsPerSource;
+                    if (skip >= m) continue;
+                    row += skip;
+                    m -= skip;
+                }
+            }
+#ifdef __DAV_C310_CUBE__
             if (gathering && row + m > head) {
                 LIQUID_TRACE_MARK(189);
                 WaitInput(gatherFlag);
                 LIQUID_TRACE_MARK(190);
                 gathering = false;
             }
-#else
-            const uint32_t row = 0, m = 0;
 #endif
             IssueColumn<banks, single>(projection, ends, dot, e, col, row, m, sequence, firstPending, linear);
 #ifdef DEEPEP_LIQUID_TRACE

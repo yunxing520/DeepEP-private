@@ -9,7 +9,6 @@
 
 namespace liquid256 {
 constexpr int shortSlots = 16 * 8;
-constexpr int firstRowsPerSource = 112;
 
 // The warp scan and the two-producer GMM have different crossover points.
 // Only the static path switches to the four-wave protocol.
@@ -1192,19 +1191,24 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
          pair < local * 16; pair += writers * 8) {
         // Distribute the sixteen sources of a hot expert across blocks.
         const int e = gather ? pair % local : pair / 16;
-        const int src = gather ? pair / local : pair % 16;
+        // Place each local prefix first so FIX can write it directly.
+        // Both E0 head and tail use the same source permutation.
+        const int slot = gather ? pair / local : pair % 16;
+        const bool localFirst = merged && e < launchExperts;
+        const int src = localFirst ? (slot == 0 ? rank : slot - (slot <= rank)) : slot;
+        const int laneSlot = localFirst ? (lane == rank ? 0 : lane + (lane < rank)) : lane;
         int part = 0;
         if (lane < 16) {
             auto* ends = lane == rank ? selfEnds : summaries + (lane - (merged && lane > rank)) * stride;
             const int before = base ? ends[base - 1] : 0;
-            const int stop = base + e + (lane < src);
+            const int stop = base + e + (laneSlot < slot);
             part = stop ? ends[stop - 1] - before : 0;
         }
         const int row = Simt::WarpReduceAddSync(part);
 #ifdef DEEPEP_LIQUID_STATIC
-        // At src == 0, part spans [0, e) on each source. If any remote
+        // At slot == 0, part spans [0, e) on each source. If any remote
         // sender shortened its stripe, only expert 0 is safe to gather.
-        if (slots > StandaloneSlots(local) && src == 0 && e == local / gmm::headDivisor) {
+        if (slots > StandaloneSlots(local) && slot == 0 && e == local / gmm::headDivisor) {
             const bool trimmed = part > slots / gmm::headLoadDivisor &&
                                  (merged ? part > minHeadRows : lane != rank);
             const int anyTrimmed = Simt::WarpReduceAddSync(static_cast<int>(trimmed));
@@ -1230,10 +1234,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         // prefix area stores 16 exclusive source-row ends per expert.
         if (merged && lane == 0) {
             auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(wireQ) - 16 * experts;
-            rowEnds[16 * e + src] = row + count;
+            rowEnds[16 * e + slot] = row + count;
         }
 #endif
-        if (src == 15) {
+        if (slot == 15) {
             if (lane == 0) groupEnds[e] = row + count;
             // One warp per expert already sees all 16 source prefixes.
             if (stats != nullptr) {
@@ -1259,7 +1263,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
                 n = source[base] - (base ? source[base - 1] : 0);
             }
             const int head = n < firstRowsPerSource ? n : firstRowsPerSource;
-            headRow = Simt::WarpReduceAddSync(lane < src ? head : 0);
+            headRow = Simt::WarpReduceAddSync(laneSlot < slot ? head : 0);
             const int ownHead = count < firstRowsPerSource ? count : firstRowsPerSource;
             tailRow = row + Simt::WarpReduceAddSync(head) - headRow - ownHead;
         }
@@ -1553,13 +1557,17 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     const int source = last / slots;
     if (peer == source) return last % slots + 1;
     const int expert = expertIds[end - 1];
+    // In the merged path only remote peers are sent. A cut inside
+    // the local prefix has not completed any of this expert's peer rows.
+    const bool localFirst = merged && expert < launchExperts && source == begin / 24;
+    const bool afterPeer = !localFirst && peer < source;
     if (expert == 0) {
         const int count = ReadGmBypassDCache(prefix + begin) - first;
         const int head = count < firstRowsPerSource ? count : firstRowsPerSource;
-        if (last % slots < firstRowsPerSource) return peer < source ? head : 0;
-        return peer < source ? count : head;
+        if (last % slots < firstRowsPerSource) return afterPeer ? head : 0;
+        return afterPeer ? count : head;
     }
-    const int cut = begin + expert + (peer < source);
+    const int cut = begin + expert + afterPeer;
     return cut ? ReadGmBypassDCache(prefix + cut - 1) - first : 0;
 }
 
@@ -2246,7 +2254,9 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
     auto* output = reinterpret_cast<__gm__ uint8_t*>(x);
     const int begin = readCuts[group], end = readCuts[group + 1];
 #ifdef DEEPEP_LIQUID_TRACE
-    auto* marks = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker)
+    // All Gather slots can be filled by peer waits on skewed routes.
+    // Store queue submission times on the owning AIV1's Map track.
+    auto* marks = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1)
                            * TraceSpan::words + 80 + 2 * group;
     asc_store_dev(marks, asc_get_system_cycle());
 #endif
@@ -2400,7 +2410,8 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             if (final) {
                 asc_sync_inter_wait(PIPE_S, tailReady);
             } else {
-                const int pos = 16 * e + peer;
+                const int slot = e < launchExperts ? (peer == w.rank ? 0 : peer + (peer < w.rank)) : peer;
+                const int pos = 16 * e + slot;
                 const int begin = pos ? ReadGmBypassDCache(rowEnds + pos - 1) : 0;
                 const int end = ReadGmBypassDCache(rowEnds + pos);
                 row_quant::ReturnRowsPipelined<false, true>(dot, downChannels, scales, expertIds, txQ, txS,
@@ -2490,14 +2501,77 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // complete INT8 stripe and the source headers. Overlap dispatch and the
     // first five L1 weight tiles in parallel on the two vector subblocks.
     const bool fusedDispatch = w.merged;
+    constexpr int prefixDone = 14;
 #ifdef __DAV_C310_VEC__
-    if (get_subblockid() == 0) OpenRing<banks, true>();
+    const bool projectionLane = get_subblockid() == 0;
+    if (fusedDispatch && projectionLane) {
+        // Post the unused subblock's tickets before touching the L1 ring.
+        asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
+        asc_sync_inter_arrive(PIPE_MTE3, headFlag);
+        asc_sync_inter_arrive(PIPE_MTE3, mapDone);
+    }
 #else
-    OpenRing<banks, true>();
+    constexpr bool projectionLane = true;
 #endif
+    // A trimmed E0..2 stripe sets the first input boundary at most
+    // to the E0 end. With E1/E2 nonempty it cannot be a single-expert
+    // stream. Empty experts also force the multi-tile schedule.
+    constexpr int upColumns = 2560 / tile;
+    static_assert(launchExperts * upColumns >= 28);
+    const int localColumn = (worker + rotation) % 28;
+    const int localExpert = localColumn / upColumns;
+    const int localBase = w.rank * experts;
+    const int localFirst = fusedDispatch && localBase ? prefix[localBase - 1] : 0;
+    const int localStripe = fusedDispatch ? prefix[localBase + launchExperts - 1] - localFirst : 0;
+    const bool localWork = localStripe > minHeadRows && localStripe > w.slots / headLoadDivisor;
+    const bool prime = fusedDispatch && !localWork;
+    int localHead = 0;
+    int localRows = 0;
+    if (projectionLane) {
+        OpenRing<banks, true>();
+        if (localWork) {
+            const int count = prefix[localBase] - localFirst;
+            localHead = count < firstRowsPerSource ? count : firstRowsPerSource;
+            // E0/E1 have ten columns each. E2 keeps its last two columns
+            // for the regular FC1 loop. Use the already packed local rows.
+            const int id = localBase + localExpert;
+            const int start = localExpert ? prefix[id - 1] : localFirst;
+            const int rows = prefix[id] - start;
+            localRows = rows < firstRowsPerSource ? rows : firstRowsPerSource;
+            if (localRows) {
+                const int column = localColumn % upColumns;
+                Projection local{reinterpret_cast<__gm__ int8_t*>(localQ) + start * k, packed, params,
+                                 static_cast<uint32_t>(n), static_cast<uint32_t>(k),
+                                 static_cast<uint32_t>(k), static_cast<uint32_t>(column)};
+                uint32_t pos = 0;
+#ifdef DEEPEP_LIQUID_TRACE
+                auto* mark = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker)
+                                       * TraceSpan::words;
+#ifdef __DAV_C310_CUBE__
+                asc_store_dev(mark + 31, static_cast<int64_t>(localExpert));
+                mark += 12;
+                auto* sample = mark + 1;
+#else
+                mark += 16;
+                __gm__ int64_t* sample = nullptr;
+#endif
+                asc_store_dev(mark, asc_get_system_cycle());
+                asc_store_dev(mark + 3, static_cast<int64_t>(localRows));
+#endif
+                IssueColumn<banks, true, true>(local, ends, dot, localExpert, column, 0, localRows, pos, 0, true
+                                                LIQUID_SAMPLE_ARG(sample));
+#ifdef __DAV_C310_VEC__
+                FinishWeights<banks, true>(0, pos * 2);
+#endif
+                CloseRing<banks, true>();
+#ifdef DEEPEP_LIQUID_TRACE
+                asc_store_dev(mark + 2, asc_get_system_cycle());
+#endif
+                OpenRing<banks, true>();
+            }
+        }
+    }
     if (fusedDispatch) {
-        constexpr int prefixDone = 14;
-        constexpr int mapDone = 15;
 #ifdef __DAV_C310_VEC__
         const int vector = 2 * worker + get_subblockid();
         if (get_subblockid() == 1) {
@@ -2518,6 +2592,33 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(6);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(6);
             asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
+            // Keep all later operations on this peer's AIV1. Hot stripes
+            // already sent the suffix from Pack; only short stripes need it.
+            if (worker < 15) {
+#ifdef DEEPEP_LIQUID_TRACE
+                auto* submit = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + vector) * TraceSpan::words;
+                asc_store_dev(submit + 10, asc_get_system_cycle());
+#endif
+                const int peer = MegaMoeUrma::PeerForOwner(w.rank, worker);
+                const int peerBase = peer * w.local;
+                const int peerBegin = peerBase ? ReadGmBypassDCache(prefix + peerBase - 1) : 0;
+                const int start = ReadGmBypassDCache(prefix + peerBase + launchExperts - 1);
+                const int stripe = start - peerBegin;
+                if (stripe <= minHeadRows || stripe <= w.slots / headLoadDivisor) {
+                    const int stop = ReadGmBypassDCache(prefix + peerBase + pushedExperts - 1);
+                    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
+                    const int target = w.Inbox() + (w.rank * w.slots + start - peerBegin) * w.width;
+                    PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
+                        target, reinterpret_cast<__gm__ uint8_t*>(localQ) + start * w.width, (stop - start) * w.width);
+                }
+#ifdef DEEPEP_LIQUID_TRACE
+                asc_store_dev(submit + 11, asc_get_system_cycle());
+#endif
+            }
+#ifdef DEEPEP_LIQUID_TRACE
+            auto* mapMarks = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + vector) * TraceSpan::words;
+            asc_store_dev(mapMarks + 22, asc_get_system_cycle());
+#endif
             asc_sync_inter_wait(PIPE_S, prefixDone);
             auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
             auto* scale = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
@@ -2529,18 +2630,18 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(5);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(5);
             asc_sync_inter_arrive(PIPE_MTE3, mapDone);
+            LIQUID_TRACE_MARK(23);
+            asc_sync_inter_wait(PIPE_S, mapDone);
         } else {
-            asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
-            asc_sync_inter_arrive(PIPE_MTE3, headFlag);
-            asc_sync_inter_arrive(PIPE_MTE3, mapDone);
             LIQUID_TRACE_SCOPE(TraceStage::Map, vector);
             constexpr uint32_t ahead = inputBanks<banks, true> - 1;
-            const uint32_t column = (worker + rotation) % 28;
+            const uint32_t column = localColumn;
             const uint32_t first = column * (3840 / tile);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* detail = Detail(trace, worker);
 #endif
-            for (uint32_t i = 0; i < primedHalves + ahead; ++i) {
+            const uint32_t reads = prime ? primedHalves + ahead : 0;
+            for (uint32_t i = 0; i < reads; ++i) {
                 LoadWeight<banks, true>(packed, params, first + i / 2, i, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 if (i >= ahead) {
                     Produce<banks, true>(i - ahead LIQUID_SAMPLE_ARG(detail + i - ahead)
@@ -2548,54 +2649,29 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 }
             }
 #ifdef DEEPEP_LIQUID_TRACE
-            asc_store_dev(timer.record + 6, static_cast<int64_t>(primedHalves));
+            asc_store_dev(timer.record + 6, static_cast<int64_t>(prime ? primedHalves : 0));
 #endif
-            // The first packet already has a head epoch. Delay the second
-            // write until expansion is queued, giving E0..2 a head start.
-            if (worker < 15) {
-                LIQUID_TRACE_MARK(10);
-                const int peer = MegaMoeUrma::PeerForOwner(w.rank, worker);
-                const int begin = peer * w.local;
-                const int peerBegin = begin ? ReadGmBypassDCache(prefix + begin - 1) : 0;
-                const int start = ReadGmBypassDCache(prefix + begin + launchExperts - 1);
-                const int stripe = start - peerBegin;
-                if (stripe <= minHeadRows || stripe <= w.slots / headLoadDivisor) {
-                    const int stop = ReadGmBypassDCache(prefix + begin + pushedExperts - 1);
-                    const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
-                    const int target = w.Inbox() + (w.rank * w.slots + start - peerBegin) * w.width;
-                    PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_RO>(base, w, peer, middleSignal, sequence,
-                        target, reinterpret_cast<__gm__ uint8_t*>(localQ) + start * w.width, (stop - start) * w.width);
-                }
-                LIQUID_TRACE_MARK(11);
-            }
-            asc_sync_inter_wait(PIPE_S, prefixDone);
+            // Only the paired Cube gates the schedule choice on AIV0.
+            // Retire both empty tickets after Cube observed Map ready.
+            LIQUID_TRACE_MARK(23);
+            asc_sync_intra_wait(PIPE_S, mapDone);
+            asc_sync_inter_wait(PIPE_MTE3, prefixDone);
+            asc_sync_inter_wait(PIPE_MTE3, mapDone);
         }
-        asc_sync_inter_wait(PIPE_S, mapDone);
         if (get_subblockid() == 1) {
             asc_sync_intra_arrive(PIPE_S, mapDone);
-            asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
             LIQUID_TRACE_SCOPE(TraceStage::Gather, worker);
             auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
             auto* s = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
             GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales,
                        prefix, index, w, 0, HeadRows(ends, experts), worker, workers, base, headSignal, 0 LIQUID_TRACE_ARG);
             PublishInput(headFlag);
-        } else {
-            // The first five L1 tiles are resident. The matching AIV1 is
-            // gathering E0..2. Start E6..10 on this idle weight lane.
-            if (worker < 15) {
-                AscendC::InitSocState();
-                const int peer = MegaMoeUrma::PeerForOwner(w.rank, worker);
-                WaitSource(base, peer, headSignal);
-                PrefetchGroup(base, w, peer, x, 1, worker LIQUID_TRACE_ARG);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(6);
-            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(6);
-            asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
-            asc_sync_inter_wait(PIPE_MTE3, prefixDone);
         }
 #else
-        asc_sync_intra_wait(PIPE_S, PeerFlag(1, mapDone));
+        // Local E1/E2 already acquired Map before their FIX.
+        if (!localRows || !localExpert) asc_sync_intra_wait(PIPE_S, PeerFlag(1, mapDone));
+        // ID 15 is reused by the FC2 tail after the prologue is consumed.
+        asc_sync_intra_arrive(PIPE_S, PeerFlag(0, mapDone));
 #endif
     }
     Boundary cuts[parts + 1] = {};
@@ -2604,7 +2680,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #ifdef __DAV_C310_CUBE__
     // The fallback discards the speculative column and returns its
     // five L1 credits. The weight producer also reclaims the UB inputs.
-    if (fusedDispatch && !stream) {
+    if (prime && !stream) {
         for (uint32_t slot = 0; slot < primedHalves / 2; ++slot) {
             asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, slot));
             asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, 2 * stages + slot));
@@ -2613,7 +2689,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     }
 #endif
 #ifdef __DAV_C310_VEC__
-    if (fusedDispatch && !stream && get_subblockid() == 0) {
+    if (prime && !stream && get_subblockid() == 0) {
         for (uint32_t i = 0; i < primedReads; ++i) {
             const uint32_t bank = (primedHalves + i) % inputBanks<banks, true>;
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
@@ -2650,8 +2726,15 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         }
         const int owner = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
         const bool queueReads = w.merged && DirectPull(w.rank, owner, w.slots, w.local);
-        // Hand over the sole QP owner only after all initial SQ heads
-        // and CQ targets have been published. Head input is already ready.
+        // A single AIV1 owns the second push and every GET on its QP.
+        if (queueReads) {
+#ifdef DEEPEP_LIQUID_TRACE
+            auto* getMarks = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1) * TraceSpan::words;
+            asc_store_dev(getMarks + 24, asc_get_system_cycle());
+#endif
+            WaitSource(base, owner, headSignal);
+            PrefetchGroup(base, w, owner, x, 1, worker LIQUID_TRACE_ARG);
+        }
         if (stream) {
 #ifdef DEEPEP_LIQUID_TRACE
             auto* marks = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker)
@@ -2667,7 +2750,6 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             asc_store_dev(marks + 5, asc_get_system_cycle());
 #endif
         }
-        if (fusedDispatch) asc_sync_inter_wait(PIPE_S, 14);
         if (stream) {
 #ifdef DEEPEP_LIQUID_TRACE
             auto* record = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker)
@@ -2886,7 +2968,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     // Derive the schedule from this rank's map on both Cube and AIV0.
     // The contiguous FC2 quotas require one M tile per expert and complete
     // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
-    bool linear = w.merged && cuts[1].expert == 8 &&
+    bool linear = w.merged && !localWork && cuts[1].expert == 8 &&
                   cuts[2].expert == 14 && cuts[3].expert == 19 &&
                   cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
     if (linear) {
@@ -2905,8 +2987,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
-            RunGmm<banks, Pass::Up>(up, ends, dot, experts, cuts[wave], cuts[wave + 1],
-                                wave, sequence LIQUID_TRACE_ARG, nullptr, linear);
+            // Skip the precomputed E0 prefix in the first FC1 wave.
+            // Preserve the original row boundaries for activation and FC2.
+            Boundary first = cuts[wave];
+            if (first.row < localHead) first.row = localHead;
+            RunGmm<banks, Pass::Up>(up, ends, dot, experts, first, cuts[wave + 1],
+                                wave, sequence LIQUID_TRACE_ARG, nullptr, linear,
+                                localWork ? prefix + localBase : nullptr);
         }
         if (wave >= lead) {
             const int ready = wave - lead;
