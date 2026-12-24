@@ -1,0 +1,52 @@
+{
+  "baseline_so": "40e358ac8031f9de003910716a20e94d43296ad5e39d2a27dd87400eb6237f5e",
+  "new_so": "e8cd0a901ef3acec9cc22d66c55f681bf02d3d959f5c5e637f3f13d075078a53",
+  "coverage": {
+    "ship-int8": 3,
+    "ship-bf16": 3,
+    "ship-random": 11
+  },
+  "latency": [
+    [
+      1,
+      "balanced",
+      79.21549999999999,
+      81.24515,
+      80.47999999999999,
+      82.33004999999999
+    ],
+    [
+      10,
+      "balanced",
+      172.553,
+      175.39465,
+      163.8005,
+      165.7041
+    ],
+    [
+      10,
+      "p99",
+      155.44299999999998,
+      158.65179999999998,
+      150.9405,
+      152.94925
+    ]
+  ],
+  "ablation": {
+    "old_p99": 292.3695,
+    "guard_p99": 151.5865
+  },
+  "schema": "case3.routing.v1",
+  "columns": [
+    "bs",
+    "load",
+    "baseline_p50_us",
+    "baseline_p95_us",
+    "candidate_p50_us",
+    "candidate_p95_us"
+  ],
+  "base_commit": "01649c4066f3f68a5fc511cc072764e4952d6a8b",
+  "golden_sha256": "27a857aa68e08a7116c6b63d48447a61b8703a6a714067dbbc59e178b07acbde",
+  "protocol_sha256": "93f9698bfa8bcb87ba8dc18cd0031d30c722b7abef189a68b053a7e318b84b43",
+  "samples_per_arm_per_scene": 40
+}

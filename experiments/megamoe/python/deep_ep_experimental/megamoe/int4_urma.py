@@ -32,10 +32,10 @@ class UrmaKernels(LiquidKernels):
             func.restype = None
         if fused:
             if group_k == 64:
-                self.lib.liquid_short_forward.argtypes = [ctypes.c_void_p] * 22 + [ctypes.c_int] * 4
+                self.lib.liquid_short_input_quant.argtypes = list(self.lib.liquid_quant.argtypes)
+                self.lib.liquid_short_input_quant.restype = None
+                self.lib.liquid_short_forward.argtypes = [ctypes.c_void_p] * 24 + [ctypes.c_int] * 4
                 self.lib.liquid_short_forward.restype = None
-                self.lib.liquid_combine_packets.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 6
-                self.lib.liquid_combine_packets.restype = None
             self.lib.liquid_standalone_slots.argtypes = [ctypes.c_int]
             self.lib.liquid_standalone_slots.restype = ctypes.c_int
             self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 6
@@ -58,7 +58,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_combine.restype = None
         if trace:
             for function in (
-                *((self.lib.liquid_short_forward, self.lib.liquid_combine_packets) if group_k == 64 else ()),
+                *((self.lib.liquid_short_forward, self.lib.liquid_short_input_quant) if group_k == 64 else ()),
                 self.lib.liquid_route, self.lib.liquid_route_pack, self.lib.liquid_route_pack_int8,
                 self.lib.liquid_pack_dispatch, self.lib.liquid_smooth_dispatch,
                 self.lib.liquid_send, self.lib.liquid_map, self.lib.liquid_move, self.lib.liquid_return,
@@ -102,12 +102,14 @@ class UrmaPlan:
         if x is None:
             data, scale = buf.x[:self.bs], buf.x_sf[:self.bs]
         else:
-            data, scale = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
+            data, scale = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args, g64_dispatch=True)
         ids = buf.topk_idx[:self.bs]
         rows = 16 * slots
         ends = torch.empty(local, dtype=torch.int64, device=self.device)
-        index = torch.empty(rows, dtype=torch.int32, device=self.device)
-        experts = torch.empty_like(index)
+        # Forward slot descriptor, inverse row, and (BS10 only) per-hit weight bits.
+        map_words = (3 if self.bs == 10 else 2) * rows
+        index = torch.empty(map_words, dtype=torch.int32, device=self.device)
+        experts = torch.empty(rows, dtype=torch.int32, device=self.device)
         completion = index.new_empty(32)
         rx = data.new_empty((rows, width))
         sx = scale.new_empty(rows)
@@ -121,11 +123,7 @@ class UrmaPlan:
             weights.w2.smooth.data_ptr(), activation.data_ptr(), ratios.data_ptr(), completion.data_ptr(),
             self.base, data.data_ptr(), scale.data_ptr(), stats.data_ptr() if stats is not None else None,
             index.data_ptr(), weights.w2.tiles.data_ptr(), weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(),
-            ids.data_ptr(), rank, slots, capacity, ids.element_size(), *trace_args,
-        )
-        kernels.lib.liquid_combine_packets(
-            stream, self.base, ids.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), *self.wire,
-            ids.element_size(), *trace_args,
+            ids.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), rank, slots, capacity, ids.element_size(), *trace_args,
         )
 
     def run(self, buf, weights, x, y, stats, *, timer=None):

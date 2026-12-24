@@ -136,12 +136,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Quant(
 #ifdef DEEPEP_LIQUID_STATIC
 // Eight warps jointly quantize a row. Keep the rounded activation in registers
 // until the per-token maximum is known. Every warp runs both barriers.
-template <int stage, int width>
+template <int stage, int width, bool g64Dispatch = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
     __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
     __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
-    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count,
-    __ubuf__ float* partial, __gm__ const int32_t* destinations)
+    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count, __ubuf__ float* partial,
+    __gm__ const int32_t* destinations)
 {
     static_assert(width % threads == 0);
     constexpr int columns = width / threads;
@@ -153,7 +153,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
         const float rowScale = stage == Input ? 1.0f : rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
         float values[columns];
-        float maximum = 1.0e-12f;
+        float maximum = g64Dispatch ? 0.0f : 1.0e-12f;
 #pragma unroll
         for (int i = 0; i < columns; ++i) {
             values[i] = ReadValue<stage>(input, dot, channels, smooth, row, i * threads + tid,
@@ -166,31 +166,40 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
         maximum = Simt::WarpReduceMaxSync(partial[lane % (threads / 32)]);
         Simt::ThreadBarrier();
         const float scale = RowScale(maximum);
-        const float reciprocal = 1.0f / scale;
+        float reciprocal;
+        if constexpr (g64Dispatch) {
+            const float p = Simt::Max(maximum, 1.0e-32f);
+            const float estimate = 127.0f / p;
+            reciprocal = scale > 1.0e-32f ? Simt::Fma(Simt::Fma(-estimate, p, 127.0f), 1.0f / p, estimate) : 0.0f;
+        } else
+            reciprocal = 1.0f / scale;
         if (tid == 0) scales[target] = scale;
 #pragma unroll
         for (int i = 0; i < columns; ++i) {
-            codes[target * width + i * threads + tid] = RowCode(values[i], scale, reciprocal);
+            if constexpr (g64Dispatch)
+                codes[target * width + i * threads + tid] = static_cast<int8_t>(Simt::Rint(values[i] * reciprocal));
+            else
+                codes[target * width + i * threads + tid] = RowCode(values[i], scale, reciprocal);
         }
     }
 }
 
 // Match the host stub's BF16 pointer type so Bisheng resolves the device symbol.
 // QuantRow still takes a read-only input.
-template <int stage, int width>
-__global__ __aicore__ void LiquidQuantRow(
-    __gm__ bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
-    __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
-    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count,
-    __gm__ const int32_t* destinations LIQUID_TRACE_PARAM)
+template <int stage, int width, bool g64Dispatch = false>
+__global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const int32_t* dot,
+                                          __gm__ const float* channels, __gm__ const float* rowScales,
+                                          __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
+                                          __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
+                                          int count, __gm__ const int32_t* destinations LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
     LIQUID_TRACE_SCOPE(stage == Input ? TraceStage::InputQuant :
                        (stage == Activation ? TraceStage::ActivationQuant : TraceStage::ReturnQuant), GetBlockIdx());
     auto* partial = reinterpret_cast<__ubuf__ float*>(0);
-    Simt::VF_CALL<QuantRow<stage, width>>(Simt::Dim3{threads}, input, dot, channels, rowScales, expertIds,
-                                         ends, smooth, codes, scales, count, partial, destinations);
+    Simt::VF_CALL<QuantRow<stage, width, g64Dispatch>>(Simt::Dim3{threads}, input, dot, channels, rowScales, expertIds,
+                                                       ends, smooth, codes, scales, count, partial, destinations);
 #endif
 }
 
@@ -221,16 +230,22 @@ __simd_callee__ inline void RoundBF16(RegTensor<float>& v, MaskReg& mask)
     Cast<float, bfloat16_t, fromBf16>(v, rounded, mask);
 }
 
-__simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* dots,
-                                   __ubuf__ float* channels, float scale, MaskReg& mask)
+template <bool official = false>
+__simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* dots, __ubuf__ float* channels,
+                                    float scale, MaskReg& mask)
 {
     RegTensor<int32_t> dot;
     RegTensor<float> channel;
     LoadAlign(dot, dots);
     LoadAlign(channel, channels);
     Cast<float, int32_t, toFloat>(result, dot, mask);
-    Muls(result, result, scale, mask);
-    Mul(result, result, channel, mask);
+    if constexpr (official) {
+        Mul(result, result, channel, mask);
+        Muls(result, result, scale, mask);
+    } else {
+        Muls(result, result, scale, mask);
+        Mul(result, result, channel, mask);
+    }
     RoundBF16(result, mask);
 }
 
@@ -306,14 +321,53 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     }
 }
 
-template <int stage, bool expertStream = false>
+// Golden dispatch quantizes x * (127 / peak), not x / (peak / 127).
+// The rounded FP32 inverse matters for exactly half-integral INT8 codes.
+__simd_callee__ inline void EncodeDispatch(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
+                                           RegTensor<float>& peak, MaskReg& m, uint16_t vectors)
+{
+    RegTensor<float> den, sf, inv, c, rem, neg, recip, zero, one;
+    ReduceMax(peak, peak, m);
+    Duplicate(peak, peak, m);
+    Duplicate(c, 127.0f);
+    Duplicate(zero, 0.0f);
+    Duplicate(one, 1.0f);
+    Div(sf, peak, c, m);
+    Muls(neg, sf, -1.0f, m);
+    rem = peak;
+    MulAddDst(rem, neg, c, m);
+    RegTensor<float> r127;
+    Duplicate(r127, 1.0f / 127.0f);
+    MulAddDst(sf, rem, r127, m);
+    Maxs(den, peak, 1e-32f, m);
+    Div(inv, c, den, m);
+    Div(recip, one, den, m);
+    Muls(neg, inv, -1.0f, m);
+    rem = c;
+    MulAddDst(rem, neg, den, m);
+    MulAddDst(inv, rem, recip, m);
+    MaskReg valid;
+    Compares<float, CMPMODE::GT>(valid, sf, 1e-32f, m);
+    Select(inv, inv, zero, valid);
+    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, sf, m);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    for (uint16_t j = 0; j < vectors; ++j) {
+        RegTensor<float> x;
+        RegTensor<int32_t> q;
+        LoadAlign(x, values + j * 64);
+        Mul(x, x, inv, m);
+        Cast<int32_t, float, toInteger>(q, x, m);
+        StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(codes + j * 64, reinterpret_cast<RegTensor<int8_t>&>(q), m);
+    }
+}
+template <int stage, bool expertStream = false, bool official = false>
 __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* channels, __ubuf__ float* smooth,
                                    __ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                    float rowScale, uint16_t vectors)
 {
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> maximum, one;
-    Duplicate(maximum, 1.0e-12f);
+    Duplicate(maximum, official ? 0.0f : 1.0e-12f);
     Duplicate(one, 1.0f);
     for (uint16_t i = 0; i < vectors; ++i) {
         RegTensor<float> v, magnitude;
@@ -322,8 +376,8 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
             const uint32_t gate = (i / 2) * 256 + (i % 2) * 64;
             RegTensor<float> up, z, denom, numerator, sigmoid, multiplier;
             MaskReg positive;
-            Project(v, dots + gate, channels + gate, rowScale, mask);
-            Project(up, dots + gate + 128, channels + gate + 128, rowScale, mask);
+            Project<official>(v, dots + gate, channels + gate, rowScale, mask);
+            Project<official>(up, dots + gate + 128, channels + gate + 128, rowScale, mask);
             LoadAlign(multiplier, smooth + i * 64);
             Compares<float, CMPMODE::GE>(positive, v, 0.0f, mask);
             Abs(z, v, mask);
@@ -337,13 +391,16 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
             RoundBF16(v, mask);
             Mul(v, v, multiplier, mask);
         } else {
-            Project(v, dots + i * 64, channels + i * 64, rowScale, mask);
+            Project<official>(v, dots + i * 64, channels + i * 64, rowScale, mask);
         }
         StoreAlign(values + i * 64, v, mask);
         Abs(magnitude, v, mask);
         Max(maximum, maximum, magnitude, mask);
     }
-    Encode<stage == Return, expertStream>(values, codes, scales, maximum, mask, vectors);
+    if constexpr (official)
+        EncodeDispatch(values, codes, scales, maximum, mask, vectors);
+    else
+        Encode<stage == Return, expertStream>(values, codes, scales, maximum, mask, vectors);
 }
 #endif
 
@@ -567,7 +624,7 @@ struct LocalRowStore {
     static constexpr bool direct = false;
 };
 
-template <int stage, bool ahead = false, typename Store = LocalRowStore>
+template <int stage, bool ahead = false, typename Store = LocalRowStore, bool official = false>
 __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
                                    __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes,
                                    __gm__ float* scales, __gm__ int32_t* destinations, int begin, int end, int width,
@@ -648,8 +705,8 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
         if (probe) FinishVector();
         const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
-        ProjectRow<stage>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
-                          q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
+        ProjectRow<stage, false, official>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width,
+                                           temp, q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
         if (probe) FinishVector();
         if (record) RecordIssue(record, issuedAt);

@@ -2142,25 +2142,6 @@ namespace liquid256::gmm {
 // Short batches already have expert-ordered activations from BuildMap.
 // Both vector lanes expand each weight tile. Between projections AIV1
 // quantizes the activation while AIV0 primes its half of the FC2 ring.
-#ifdef __DAV_C310_VEC__
-struct PeerRowStore {
-    static constexpr bool direct = true;
-    __gm__ uint8_t* base;
-    Wire w;
-    __aicore__ inline void write(int target, LocalTensor<int8_t> packet, int width) const
-    {
-        const int peer = target / w.slots;
-        auto* inbox = peer == w.rank ? base : reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(base, peer));
-        GlobalTensor<int8_t> out;
-        out.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(inbox + w.Return()) + (target % w.slots) * (width + 32));
-        out.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        DataCopyPad(out, packet, {1U, static_cast<uint32_t>(width + sizeof(float)), 0U, 0U, 0U});
-    }
-};
-#endif
-// Short batches already have expert-ordered activations from BuildMap.
-// Both vector lanes expand each weight tile. Between projections AIV1
-// quantizes the activation while AIV0 primes its half of the FC2 ring.
 template <uint32_t width, uint32_t hidden, uint32_t banks, bool packets = false>
 __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
                                  __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
@@ -2178,6 +2159,7 @@ __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm_
     Projection up{x, packed, params, 2 * hidden, width, width, worker};
     Projection reduce{codes, down, downParams, width, hidden, width, worker};
     up.shortPrime = packets;
+    up.smallRank = reduce.smallRank = packets && banks == 5;
     uint32_t sequence = 0;
 #ifdef __DAV_C310_VEC__
     if (worker == 0 && get_subblockid() == 1) AscendC::WriteGmBypassDCache(completion, 0);
@@ -2193,8 +2175,9 @@ __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm_
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(timer.record + 2, static_cast<int64_t>(1));
 #endif
-        row_quant::ProjectRows<Activation>(dot, channels, rowScales, expertIds, smooth, codes,
-            scales, nullptr, 0, rows, hidden, worker, get_block_num(), width);
+        row_quant::ProjectRows<Activation, false, row_quant::LocalRowStore, packets>(
+            dot, channels, rowScales, expertIds, smooth, codes, scales, nullptr, 0, rows, hidden, worker,
+            get_block_num(), width);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
         AscendC::AtomicAdd(completion, 1);
@@ -2218,10 +2201,7 @@ __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm_
 #ifdef __DAV_C310_VEC__
     const int lane = 2 * worker + get_subblockid();
     LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, lane);
-    if constexpr (packets) {
-        row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS, index, 0, rows, width,
-                                       lane, 2 * get_block_num(), 0 LIQUID_SAMPLE_ARG(nullptr), PeerRowStore{base, w});
-    } else {
+    if constexpr (!packets) {
         row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS, index, 0, rows, width,
                                        lane, 2 * get_block_num());
     }

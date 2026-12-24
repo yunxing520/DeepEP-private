@@ -101,7 +101,7 @@ class LiquidKernels:
         self.fused = fused
         self.lib = _compile(urma, fused=fused, trace=trace, group_k=group_k)
 
-    def quantize(self, x, smooth=None, *, trace_args=()):
+    def quantize(self, x, smooth=None, *, trace_args=(), g64_dispatch=False):
         import torch
 
         rows, width = x.shape
@@ -115,6 +115,8 @@ class LiquidKernels:
         q = torch.empty_like(x, dtype=torch.int8)
         scale = torch.empty(rows, dtype=torch.float32, device=x.device)
         quant = self.lib.liquid_static_quant if self.fused and width in (3840, 4096) else self.lib.liquid_quant
+        if g64_dispatch:
+            quant = self.lib.liquid_short_input_quant
         quant(
             torch.npu.current_stream(x.device).npu_stream, x.data_ptr(),
             None if smooth is None else smooth.data_ptr(), q.data_ptr(), scale.data_ptr(), rows, width,

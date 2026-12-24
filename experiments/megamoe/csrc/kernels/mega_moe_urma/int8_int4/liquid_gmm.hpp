@@ -338,6 +338,7 @@ struct Projection {
     uint32_t stride;
     uint32_t task;
     bool shortPrime = false;
+    bool smallRank = false;
 #ifdef DEEPEP_LIQUID_TRACE
     int issued = 0;
 #endif
@@ -750,6 +751,36 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             taskStride = 1;
         }
     }
+    if constexpr (banks == 5 && !single && groupK == 64)
+        if (projection.smallRank) {
+            uint32_t previous = 0, mask = 0;
+#pragma unroll 4
+            for (int e = 0; e < 24; ++e) {
+                uint32_t x = static_cast<uint32_t>(ends[e]);
+                if (x != previous) mask |= 1U << e;
+                previous = x;
+            }
+            const uint32_t lane = get_block_idx();
+            uint32_t active = __builtin_popcount(mask);
+            for (uint32_t idx = lane; idx < active * columns; idx += 28) {
+                const uint32_t ordinal = idx / columns;
+                uint32_t msk = mask;
+                for (uint32_t skip = 0; skip < ordinal; ++skip) msk &= msk - 1;
+                const int e = __builtin_ctz(msk);
+                const uint32_t row = e ? static_cast<uint32_t>(ends[e - 1]) : 0;
+                const uint32_t end = static_cast<uint32_t>(ends[e]);
+                uint32_t c = idx % columns;
+
+                IssueColumn<banks, false>(projection, ends, dot, e, c, row, end - row, sequence, firstPending, true);
+#ifdef DEEPEP_LIQUID_TRACE
+                timer.mark(3 + projection.issued++);
+#endif
+            }
+#ifdef __DAV_C310_VEC__
+            FinishWeights<banks, false>(firstPending, sequence);
+#endif
+            return;
+        }
     for (int outer = first.expert; outer < experts && begin < last.row; ++outer) {
         // Short projections can jump directly to the next nonempty expert.
         if (activeExperts) outer = activeExperts[begin];
