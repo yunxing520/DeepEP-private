@@ -411,8 +411,9 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 
 #ifdef __DAV_C310_VEC__
 // FC2 restores BF16 before transport. One 64-lane vector owns one scale.
-__simd_vf__ inline void StoreGroupedRow(__ubuf__ int32_t* dots, __ubuf__ float* channels,
-    float rowScale, __ubuf__ int8_t* dst, uint16_t fragments)
+template<class Scale>
+__simd_callee__ inline void EncodeFragments(__ubuf__ int32_t* dots, __ubuf__ float* channels,
+    Scale rowScale, __ubuf__ int8_t* dst, uint16_t fragments)
 {
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> divisor, inv127, one;
@@ -426,7 +427,18 @@ __simd_vf__ inline void StoreGroupedRow(__ubuf__ int32_t* dots, __ubuf__ float* 
         for (int group = 0; group < 4; ++group) {
             const int col = f * 256 + group * 64;
             RegTensor<float> value, peak, scale, negative, reciprocal, ratio;
-            Project(value, dots + col, channels + col, rowScale, mask);
+            if constexpr (std::is_same_v<Scale, float>) {
+                Project(value, dots + col, channels + col, rowScale, mask);
+            } else {
+                RegTensor<int32_t> dot;
+                RegTensor<float> channel;
+                LoadAlign(dot, dots + col);
+                LoadAlign(channel, channels + col);
+                Cast<float, int32_t, toFloat>(value, dot, mask);
+                Mul(value, value, channel, mask);
+                Mul(value, value, rowScale, mask);
+                RoundBF16(value, mask);
+            }
             Abs(peak, value, mask);
             ReduceMax(peak, peak, mask);
             Duplicate(peak, peak, mask);
@@ -447,6 +459,22 @@ __simd_vf__ inline void StoreGroupedRow(__ubuf__ int32_t* dots, __ubuf__ float* 
             StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(block + group * 64,
                 reinterpret_cast<RegTensor<int8_t>&>(code), mask);
         }
+    }
+}
+
+__simd_vf__ inline void StoreGroupedRow(__ubuf__ int32_t* dots, __ubuf__ float* channels,
+    float scale, __ubuf__ int8_t* dst, uint16_t fragments)
+{
+    EncodeFragments(dots, channels, scale, dst, fragments);
+}
+
+__simd_vf__ inline void StoreGroupedColumn(__ubuf__ int32_t* dots, __ubuf__ float* channels,
+    __ubuf__ float* scales, __ubuf__ int8_t* dst, uint16_t rows)
+{
+    for (uint16_t i = 0; i < rows; ++i) {
+        AscendC::Reg::RegTensor<float> factor;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, scales + i);
+        EncodeFragments(dots + i * 256, channels, factor, dst + i * fragmentBytes, 1);
     }
 }
 

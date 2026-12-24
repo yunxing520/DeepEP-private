@@ -339,6 +339,8 @@ struct Projection {
     uint32_t k;
     uint32_t stride;
     uint32_t task;
+    int directColumn = -1;
+    bool directLast = false;
 #ifdef DEEPEP_LIQUID_TRACE
     int issued = 0;
 #endif
@@ -430,6 +432,15 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merge
     return fits;
 }
 
+__aicore__ inline bool DirectWaveTail(__gm__ int64_t* ends, int experts, bool merged)
+{
+    if (!groupReturn || !merged || experts != 24) return false;
+    if (WaveEnd(ends, experts, 0).expert == 8 && WaveEnd(ends, experts, 1).expert == 14 &&
+        WaveEnd(ends, experts, 2).expert == 19) return false;
+    const int last = ends[23] - ends[22];
+    return last > 0 && last <= streamMaxRows && WaveEnd(ends, experts, parts - 2).row <= ends[22];
+}
+
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
 // AIV0 workers 4..16 have no E23 column. Pair them with worker 17
@@ -459,7 +470,8 @@ static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 // FC1 advances by ten lanes per step. Retain the existing FC2 schedule
 // through expert 9. Then assign the least loaded idle lanes first,
 // charging peer owners one extra column for the FC2-only steps.
-// Each block still handles 190 or 195 K tiles.
+// Grouped return uses two complementary pairs for the last four experts.
+// The other formats keep their original assignments.
 constexpr int firstUpLane = 18;
 constexpr int rotation = 28 - firstUpLane;
 __aicore__ inline int DownColumn(int expert, int lane)
@@ -468,13 +480,14 @@ __aicore__ inline int DownColumn(int expert, int lane)
         0xff1f003, 0x7c00ffc, 0x03ff1f0, 0xfc7c00f, 0x8003fff, 0x0ffcec0,
         0xf1f003f, 0xc00ffc7, 0x3ff1f00, 0xc7c00ff, 0x003fff8, 0x3bffc00,
         0x3e003ff, 0x00fffc4, 0xdf3f003, 0xe000fff, 0x01fffc0, 0xfebc00b,
-        0x7003ffc, 0x07fff00, 0xf822ff0, 0x8fff003, 0x001fffc, 0xffe000f
+        0x7003ffc, 0x07fff00, groupReturn ? 0x0007fffU : 0xf822ff0U, groupReturn ? 0xfffe000U : 0x8fff003U,
+        groupReturn ? 0x0019fffU : 0x001fffcU, groupReturn ? 0xffe6030U : 0xffe000fU
     };
     const uint32_t bit = 1U << lane;
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
 }
 
-template <uint32_t banks, bool single>
+template <uint32_t banks, bool single, bool downStream = false>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
 {
@@ -520,6 +533,16 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
     const uint32_t stride = projection.stride;
+    if (groupReturn && e == streamExperts - 1 && (downStream || projection.directLast)) {
+        // AIV0 releases the weight ring after Cube consumes the last K tile.
+        asc_sync_intra_wait(PIPE_FIX, PeerFlag(0, tailFlag));
+        asc_copy_l0c2ub(reinterpret_cast<__ubuf__ int32_t*>(0),
+            reinterpret_cast<__cc__ int32_t*>(0), tile, m, tile, (m + 15) / 16 * 16, 0,
+            asc_dual_dst_mode::DUAL_DST_DISABLE, asc_unit_flag_mode::ENABLE_UPDATE,
+            asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+        asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
+        return;
+    }
     asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
         tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
@@ -615,24 +638,27 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #endif
         if (downColumn >= 0) {
             const int row = ready ? ends[ready - 1] : 0;
-            IssueColumn<banks, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
+            IssueColumn<banks, true, true>(down, ends, dot, ready, downColumn, row, ends[ready] - row, sequence, primedHalves, true LIQUID_SAMPLE_ARG(sample));
 #ifdef DEEPEP_LIQUID_TRACE
             ++down.issued;
 #endif
         }
 #ifdef __DAV_C310_CUBE__
-        if (ready >= 0) {
+        if (ready >= 0 && (!groupReturn || ready < streamExperts - 1)) {
             asc_sync_inter_arrive(PIPE_FIX, downFlag + ready % streamLead);
         }
         // AIV1 handles the preceding FC2 before publishing FC1 activation.
         // This also retires each slot before its next generation is issued.
         if (ready > 0 && ready < streamExperts - 1)
             ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
-        if (ready == streamExperts - 2) {
+        if (groupReturn && ready == streamExperts - 2) {
+            ReleaseExpert(downFlag + ready % streamLead, lane < 16);
+        }
+        if (!groupReturn && ready == streamExperts - 2) {
             asc_sync_inter_wait(PIPE_FIX, downFlag + ready % streamLead);
             if (TailOrder(lane) < tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
         }
-        if (ready == streamExperts - 1) {
+        if (!groupReturn && ready == streamExperts - 1) {
             ReleaseExpert(downFlag + ready % streamLead, lane >= 16);
             if (TailOrder(lane) >= tailLanes) asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, tailFlag));
         }
@@ -745,6 +771,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #else
             const uint32_t row = 0, m = 0;
 #endif
+            if (projection.directLast && e == streamExperts - 1) projection.directColumn = col;
             IssueColumn<banks, single>(projection, ends, dot, e, col, row, m, sequence, firstPending, linear);
 #ifdef DEEPEP_LIQUID_TRACE
             // At most ceil((256 + 40) * 16 / 28) = 170 tasks per lane.

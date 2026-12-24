@@ -1608,8 +1608,9 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
             sender.sent = ReturnPrefix(sender.prefix, expertIds, destinations, sender.first,
                                        sender.begin, sender.peer, w.slots, first, w.merged);
         }
+        const int stop = gmm::DirectWaveTail(groups, w.local, w.merged) ? groups[22] : groups[w.local - 1];
         row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
-            destinations, first, groups[w.local - 1], w.width, GetBlockIdx(), GetBlockNum(), -1);
+            destinations, first, stop, w.width, GetBlockIdx(), GetBlockNum(), -1);
         LIQUID_TRACE_MARK(2);
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
@@ -2498,12 +2499,65 @@ __aicore__ inline void ReleaseReadGroup(__gm__ uint8_t* base, int peer, int work
 constexpr int tailReady = 14;
 constexpr int peerOwners = 16;
 static_assert(tailLanes <= 28);
+__aicore__ inline void ReturnDirectTail(__gm__ int64_t* ends, __gm__ float* channels, __gm__ float* scales,
+    __gm__ int8_t* txQ, __gm__ int32_t* index, int width, int col)
+{
+    constexpr int last = streamExperts - 1;
+    asc_sync_intra_arrive(PIPE_MTE3, tailFlag);
+    constexpr int dstOffset = streamMaxRows * 256 * sizeof(int32_t);
+    constexpr int channelOffset = dstOffset + streamMaxRows * fragmentBytes;
+    static_assert(channelOffset + 1024 <= 248 * 1024);
+    LocalTensor<float> channel(TPosition::VECCALC, channelOffset, 256);
+    LocalTensor<int8_t> encoded(TPosition::VECCALC, dstOffset, streamMaxRows * fragmentBytes);
+    GlobalTensor<float> factors;
+    GlobalTensor<int8_t> tx;
+    factors.SetGlobalBuffer(channels);
+    tx.SetGlobalBuffer(txQ);
+    // Initialize padding in the aligned scale blocks.
+    Duplicate(encoded.ReinterpretCast<int32_t>(), 0, streamMaxRows * fragmentBytes / 4);
+    DataCopy(channel, factors[last * width + col * 256], 256);
+    const int start = ends[last - 1];
+    const int count = ends[last] - start;
+    constexpr int scaleOffset = channelOffset + 1024;
+    static_assert(scaleOffset + streamMaxRows * 4 + 32 <= 248 * 1024);
+    LocalTensor<float> ratios(TPosition::VECCALC, scaleOffset, streamMaxRows + 8);
+    GlobalTensor<float> scaleIn;
+    scaleIn.SetGlobalBuffer(scales);
+    DataCopyPad(ratios, scaleIn[start], {1U, static_cast<uint32_t>(count * 4), 0U, 0U, 0U},
+                {false, 0U, 0U, 0.0f});
+    SetFlag<HardEvent::MTE2_V>(6);
+    WaitFlag<HardEvent::MTE2_V>(6);
+    asc_sync_intra_wait(PIPE_V, tailFlag);
+    row_quant::StoreGroupedColumn(reinterpret_cast<__ubuf__ int32_t*>(0),
+        reinterpret_cast<__ubuf__ float*>(channelOffset), reinterpret_cast<__ubuf__ float*>(scaleOffset),
+        reinterpret_cast<__ubuf__ int8_t*>(dstOffset), count);
+    SetFlag<HardEvent::V_MTE3>(6);
+    WaitFlag<HardEvent::V_MTE3>(6);
+    for (int r = 0; r < count;) {
+        const int route = index[start + r];
+        const int target = route & routeMask;
+        const uint16_t run = (route & ~pullBit) >> routeBits;
+        const DataCopyParams plan{run, fragmentBytes / 32, 0,
+            static_cast<uint16_t>((returnRowBytes(width) - fragmentBytes) / 32)};
+        DataCopy(tx[target * returnRowBytes(width) + col * fragmentBytes], encoded[r * fragmentBytes], plan);
+        r += run;
+    }
+}
+
 __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     __gm__ float* channels, __gm__ float* scales, __gm__ int32_t* expertIds,
     __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int width LIQUID_TRACE_PARAM)
 {
     constexpr int last = streamExperts - 1;
     const int block = get_block_idx();
+    if constexpr (groupReturn) {
+        const int col = DownColumn(last, block);
+        if (get_subblockid() == 0 && col >= 0)
+            ReturnDirectTail(ends, channels, scales, txQ, index, width, col);
+        asc_sync_inter_arrive(PIPE_MTE3, tailReady);
+        asc_sync_inter_wait(PIPE_S, tailReady);
+        return;
+    }
     const bool activationLane = get_subblockid() == 1;
     const int lane = activationLane ? get_block_num() + block - peerOwners : TailOrder(block);
     const int expert = lane < tailLanes ? last - 1 : last;
@@ -2583,7 +2637,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             asc_sync_inter_arrive(PIPE_MTE3, rowFlag + upcoming % rowDepth);
         if (step >= streamLead && worker < 16) {
             const int e = step - streamLead;
-            if (e == streamExperts - 2) continue;
+            if (!groupReturn && e == streamExperts - 2) continue;
             const bool final = e == streamExperts - 1;
             const int mark = 3 + 4 * e;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -3110,6 +3164,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     auto* schedule = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
     asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : 0));
 #endif
+    reduce.directLast = DirectWaveTail(ends, experts, w.merged);
+    // FC1 assigns its remainder to low lanes. Start FC2 at the other
+    // end to avoid giving the same cores both projection remainders.
+    if (groupReturn && w.merged && !linear) reduce.task = workers - 1 - worker;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
             Boundary first = cuts[wave];
@@ -3152,6 +3210,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
         asc_sync_inter_arrive(PIPE_MTE3, sendFlag + sharedWave);
         asc_sync_inter_wait(PIPE_MTE3, sendFlag + sharedWave);
+    }
+    if (reduce.directColumn >= 0) {
+        PipeBarrier<PIPE_ALL>();
+        ReturnDirectTail(ends, downChannels, scales, txQ, index, k, reduce.directColumn);
     }
 #endif
 #endif
