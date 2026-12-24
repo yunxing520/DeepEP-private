@@ -1,5 +1,37 @@
 # 性能优化记录
 
+## 2026-12-24 · TopK ID 直发、接收端轮询就绪和连续 URMA GET
+
+归档当天实测的 `trial-tkidpoll`，基线为 `bdd6457`。源卡在 Route 期间用 MTE 向 15 个对端直发 TopK ID，同时按专家顺序打包 INT8 激活。写完后由 PublishLocal 更新源卡的代次。接收卡在 ReadHeader 中通过 AcquireSource 轮询远端代次，读本地收件区的 ID 并重建专家边界，再读取比例和激活。E0～2 每个非空来源合并一次 GET，后续每个非空的来源和专家组合发一次 GET。PrefetchGroup 提前提交，ReleaseReadGroup 按该组的完成位置放行。
+
+|case3 BS448 路由|基线 P50|直发 P50|差值|基线 P95|直发 P95|
+|---|---:|---:|---:|---:|---:|
+|均衡|282.013|282.327|+0.314|287.858|288.031|
+|合成 P99|574.027|570.620|−3.407|581.118|576.143|
+
+数据来自 `ep16-1224-get-extra1`。均衡另一批 `ep16-1224-get-trb1` 的普通库 P50 为 282.083 µs，逐核图位于该批的 `tkidpoll/pipeline.html`。归档时在独立工作树重新编译，库 SHA256 为 `9dc217a15828e433df6cedf929848870aaa5b6b01c2ce017b78e876bbd98a0c0`，与两批实测二进制相同。保留独立分支供复现，本次只覆盖 case3 BS448。性能差值来自单批样本。
+
+### 对照后续逐行 GET 实验
+
+对相同均衡路由按代码请求粒度统计，16 卡共有 53,730 个远端行。按专家打包时每卡 15 个对端各提交 1 次首批和 21 次后续 GET，全局共 5,280 次。后续 `c2509c6` 保留原始 token 顺序，每个目标卡按 token 去重后每行发一次 GET，均衡下仍需 53,730 次。两版搬运的远端激活字节数相同，GET 调用次数相差 10.18 倍。该计数依据路由和软件调用规则推算。逐行版还在 ReadPeer 中按组调用 Quiet，AIV1 继续执行 SwiGLU 的时间因此受后续专家读取影响。
+
+固定 `c2509c6` 的逐行 URMA GET，只切换元数据传输方式。批次 `ep16-1224-get-holdget1` 按 MTE、UDMA、UDMA、MTE 顺序测试，每种配置每个场景合并 40 个有效样本，两种配置都通过 token_quality。对比覆盖元数据与激活读取，回传按原有写式路径执行。
+
+|路由|MTE 元数据 P50|UDMA 元数据 P50|MTE 节省|MTE P95|UDMA P95|
+|---|---:|---:|---:|---:|---:|
+|均衡|528.680|531.811|3.131|533.939|535.334|
+|合成 P99|886.740|889.237|2.497|889.643|892.474|
+
+### 验收与复现
+
+运行环境为 Ascend 950PR × 16，CANN 9.2.T101，PyTorch 2.7.1+cpu，torch_npu 2.7.1.post11.dev20261111。私仓基线 `bdd6457`，case3 H/I/E = 3840/1280/384，TopK 8，W4A8 两层 G64，外部 INT8 输入，perToken INT8 回传，8 独立通道重复构造。DC/Mega 范式 SHA256 为 `93f9698bfa8bcb87ba8dc18cd0031d30c722b7abef189a68b053a7e318b84b43`。ACLGraph、StaticKernel，关闭 SuperKernel。先用 20 次矩阵乘拉频，预热算子 5 次。每次清 L2、回载激活、执行 64 KiB NOP、设备时钟拉齐。23 次回放逐次取 16 卡最大值，剔除前三次，保留全部 20 个样本。表中为耗时 µs，正差表示变慢。
+
+均衡使用 moe_comm_bench 的 ref-balanced，种子 20261014。P99 为合成路由，种子 20261207 + BS，case3 配额已同步到测试工程。BS448 路由哈希前缀分别为 `2bdf29c2eee4` 和 `3c7a5335747b`。P99 峰均比 1.70006，最忙卡热槽 51.40%，全局前 20% 占 87.50%，卡间 CV 29.73%，最忙卡前 20% 占 90.00%，重卡 18.75%，热槽合计 39.28%，最忙组 31.00%，跨卡去重比例 77.78%，单组跨组最大比例 18.87%。历史 P99 配额不同，采用同场基线。
+
+BS448 两种路由均与 perToken CPU 参考逐元素一致。与 BF16 Golden 比较，均衡和 P99 的全局余弦分别为 0.99998811、0.99998793，SNR 为 46.24、46.17 dB，通过 token_quality。CPU 测试 `tests/w4a8/test_liquid256.py` 9 项通过。
+
+工作区 `improve/DeepEP-gpt6.3/tmp/ep16-1223pm`。原始测试入口为 `bash gets24/launch.sh extra extra1`，打点为 `bash gets24/tracer.sh trb trb1`，逐行对照为 `DEEPEP_LIQUID_TOKEN_URMA=1 bash gets24/last448.sh holdget holdget1`。重跑时更换最后的输出批次名。归档后的独立分支可在 `experiments/megamoe` 下通过 `bash scripts/run_mega_ep16.sh --bs 448 --skew p99 --input-mode int8 --combine-mode int8 --golden token_quality` 运行仓库标准脚本，标准脚本还会覆盖 case4。
+
 ## 2026-12-24 · 恢复全读 Dispatch 与 perToken INT8 回传
 
 以私仓 `b84148e` 的全读分支为基础。使用现有 `--combine-mode int8`，每个专家输出行一个 FP32 scale，case3 每行 3840 B INT8 加 4 B 比例。回传方式从每 64 通道一个比例改回逐行，FC1/FC2 权重仍为 W4A8 GroupSize=64。切换后同时恢复原有的前缀通知、逐行量化和归并顺序。对比包含整条回传路径和调度变化。

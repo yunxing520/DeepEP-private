@@ -114,8 +114,8 @@ __aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, in
         nullptr, sizeof(uint64_t), peer, MegaMoeUrma::kCommunicationQp, 0U);
 }
 
-// No remote stores in Dispatch, including on empty edges. A receiver
-// acquires the matching source generation before reading the row bounds.
+// Every generation keeps activation reads receiver-initiated.
+// The ID broadcast reuses the receiver's scale stripe until the scan finishes.
 __aicore__ inline void PublishLocal(__gm__ uint8_t* base, int peer)
 {
     auto* epoch = LocalEpoch(base, peer);
@@ -139,35 +139,6 @@ __aicore__ inline __gm__ uint8_t* AcquireSource(__gm__ uint8_t* base, int rank, 
         WaitFlag<HardEvent::MTE2_S>(6);
     } while (stamp.GetValue(0) < generation);
     return remote;
-}
-
-__aicore__ inline void ReadHeader(__gm__ uint8_t* base, Wire w, int peer)
-{
-    auto* remote = AcquireSource(base, w.rank, peer);
-    GlobalTensor<int32_t> src, dst;
-    src.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(remote + w.SourceMeta(w.rank)));
-    src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)));
-    LocalTensor<int32_t> packet(TPosition::VECCALC, 32, w.slots + 32);
-    // Start the activation GET as soon as the small header is in UB.
-    DataCopy(packet, src, 32);
-    SetFlag<HardEvent::MTE2_S>(6);
-    WaitFlag<HardEvent::MTE2_S>(6);
-    const int first = packet.GetValue(7);
-    const int count = packet.GetValue(7 + firstReadExpert) - first;
-    const int rows = packet.GetValue(31) - first;
-    const int aligned = (rows + 7) / 8 * 8;
-    if (aligned) DataCopy(packet[32], src[32], aligned);
-    if (count) {
-        auto* stripe = base + w.Inbox() + peer * w.slots * w.width;
-        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
-            stripe, stripe + first * w.width, nullptr, count * w.width, peer, MegaMoeUrma::kCommunicationQp, 0U);
-    }
-    SetFlag<HardEvent::MTE2_MTE3>(6);
-    WaitFlag<HardEvent::MTE2_MTE3>(6);
-    DataCopy(dst, packet, aligned + 32);
-    SetFlag<HardEvent::MTE3_S>(6);
-    WaitFlag<HardEvent::MTE3_S>(6);
 }
 
 // Record the completion target for each group in the local signal slot.
@@ -471,6 +442,63 @@ __simd_vf__ inline void MergedRouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint1
     StoreAlign(counts, bank0, bins);
     StoreAlign(counts + 128, bank1, bins);
     StoreAlign(counts + 256, bank2, bins);
+}
+
+// Reconstruct just the 25 absolute row boundaries the destination consumes.
+// All source IDs, including invalid slots, use the same histogram as Pack.
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PeerRowBounds(
+    __ubuf__ const uint16_t* counts, __ubuf__ int32_t* packet, int rank)
+{
+    const int lane = Simt::GetThreadIdx<0>();
+    const int offset = rank * 24;
+    int earlier = 0;
+    for (int id = lane; id < offset; id += 32) earlier += counts[id];
+    const int origin = Simt::WarpReduceAddSync(earlier);
+    int sum = lane >= 8 ? counts[offset + lane - 8] : 0;
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const int left = Simt::WarpShflUpSync(sum, step);
+        if (lane >= step) sum += left;
+    }
+    packet[lane] = lane < 7 ? 0 : origin + sum;
+}
+
+__aicore__ inline void ReadHeader(__gm__ uint8_t* base, Wire w, int peer)
+{
+    auto* remote = AcquireSource(base, w.rank, peer);
+    GlobalTensor<int32_t> src, dst;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(remote + w.SourceMeta(w.rank)));
+    src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)));
+    LocalTensor<int32_t> packet(TPosition::VECCALC, 0, w.slots + 32);
+    LocalTensor<uint32_t> ids(TPosition::VECCALC, routeIdsOffset, maxSlots);
+    GlobalTensor<uint32_t> received;
+    received.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(base + w.MetaOffset(peer, w.rank)) + 32);
+    received.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    DataCopy(ids, received, w.slots);
+    SetFlag<HardEvent::MTE2_V>(6);
+    WaitFlag<HardEvent::MTE2_V>(6);
+    auto* counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
+    MergedRouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()), counts, 0, w.slots);
+    PipeBarrier<PIPE_V>();
+    Simt::VF_CALL<PeerRowBounds>(Simt::Dim3{32}, counts, reinterpret_cast<__ubuf__ int32_t*>(packet.GetPhyAddr()), w.rank);
+    SetFlag<HardEvent::V_S>(6);
+    WaitFlag<HardEvent::V_S>(6);
+    const int first = packet.GetValue(7);
+    const int count = packet.GetValue(7 + firstReadExpert) - first;
+    const int rows = packet.GetValue(31) - first;
+    const int aligned = (rows + 7) / 8 * 8;
+    if (aligned) DataCopy(packet[32], src[32], aligned);
+    if (count) {
+        auto* stripe = base + w.Inbox() + peer * w.slots * w.width;
+        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+            stripe, stripe + first * w.width, nullptr, count * w.width, peer, MegaMoeUrma::kCommunicationQp, 0U);
+    }
+    SetFlag<HardEvent::MTE2_MTE3>(6);
+    WaitFlag<HardEvent::MTE2_MTE3>(6);
+    DataCopy(dst, packet, aligned + 32);
+    SetFlag<HardEvent::MTE3_S>(6);
+    WaitFlag<HardEvent::MTE3_S>(6);
 }
 
 __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
@@ -914,6 +942,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
                 LocalTensor<uint32_t> inputKeys(TPosition::VECCALC, stripeIdsOffset, routeStripe);
                 DataCopy(inputKeys, source[first], tokens * 8);
                 DataCopy(data, source, slots);
+                if (block < 15) SetFlag<HardEvent::MTE2_MTE3>(2);
                 SetFlag<HardEvent::MTE2_V>(0);
             }
             DataCopy(rows, input[first / 8 * width], tokens * width);
@@ -926,6 +955,17 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
         asc_store_dev(timer.record + 2, static_cast<int64_t>(tokens));
         asc_store_dev(timer.record + 3, static_cast<int64_t>(stripe));
 #endif
+        if (base && block < 15) {
+            const int peer = MegaMoeUrma::PeerForOwner(rank, block);
+            const Wire w{rank, slots, width, 24, slots, 1};
+            auto* remote = reinterpret_cast<__gm__ uint8_t*>(aclshmem_ptr(base, peer));
+            GlobalTensor<uint32_t> mailbox;
+            mailbox.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(remote + w.MetaOffset(rank, peer)) + 32);
+            mailbox.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+            WaitFlag<HardEvent::MTE2_MTE3>(2);
+            DataCopy(mailbox, data, slots);
+            LIQUID_TRACE_MARK(4);
+        }
         if (shortRoute) {
             // Eight warps compute one token's packed positions. Other
             // blocks build the expert ends while this block packs the row.
@@ -1014,7 +1054,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             const int owner = (block + 1) % blocks;
             if (owner < 15) {
                 LIQUID_TRACE_SCOPE(TraceStage::Dispatch, owner);
-                PublishLocal(base, MegaMoeUrma::PeerForOwner(rank, owner));
+                const int peer = MegaMoeUrma::PeerForOwner(rank, owner);
+                PublishLocal(base, peer);
 #ifdef DEEPEP_LIQUID_TRACE
                 asc_store_dev(timer.record + 31, static_cast<int64_t>(block + 1));
                 asc_store_dev(timer.record + 32, static_cast<int64_t>(1));

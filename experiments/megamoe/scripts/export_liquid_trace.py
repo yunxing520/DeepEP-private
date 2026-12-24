@@ -434,6 +434,7 @@ def decode(path, case, bs, rank):
     if parts and (parts not in (4, 8, 24) or not np.all(activation[:28, 2] == parts)):
         raise ValueError(f"{path}: inconsistent activation partition count")
     read_only = int(raw[STAGES.index("Dispatch"), 0, 40]) in (1, 2)
+    id_broadcast = bool(raw[STAGES.index("Route"), 0, 4])
     short_get = read_only and raw[STAGES.index("GMM1"), 0, 180] == 7 and stream
     split_dispatch = bool(raw[STAGES.index("Dispatch"), :15, 6].any())
     source_waits = waves and bool(raw[STAGES.index("Dispatch"), 0, 29])
@@ -510,7 +511,12 @@ def decode(path, case, bs, rank):
         for lane in np.flatnonzero(mask).tolist():
             rec = records[lane]
             start, stop = map(int, rec[:2])
-            if return_mode in (1, 2) and fused_return and stage == "Combine":
+            if stage == "Route" and rec[4] and id_broadcast:
+                peer = lane + int(lane >= rank)
+                sent = int(rec[4])
+                events.append((stage, "Vector", lane, f"Submit TopK IDs · peer {peer}", start, sent))
+                events.append((stage, "Vector", lane, "Build pack offsets", sent, stop))
+            elif return_mode in (1, 2) and fused_return and stage == "Combine":
                 ticks = [start, *map(int, rec[[2, 3, 7, 8]]), stop]
                 if ticks != sorted(ticks):
                     raise ValueError(f"{path}: invalid ordered reduction on AIV {lane}")
@@ -565,6 +571,8 @@ def decode(path, case, bs, rank):
             elif waves and stage == "Map" and rec[8] and not rec[5]:
                 peer = lane // 2 + int(lane // 2 >= rank)
                 label = "Wait source + GET header + submit GET E0–2" if read_only else "Wait prefix"
+                if id_broadcast:
+                    label = "Receive IDs + histogram + submit GET E0–2 + scales"
                 events.append(("Dispatch", "Vector", lane, f"{label} · peer {peer}", int(rec[8]), int(rec[9])))
                 if read_only and rec[20]:
                     events.append((stage, "Vector", lane, "Enqueue row map", start, int(rec[20])))
@@ -616,7 +624,7 @@ def decode(path, case, bs, rank):
                 if stage == "Dispatch" and read_only:
                     if rec[40] == 2:
                         ticks = [start, stop]
-                        names = ("Publish local epoch",)
+                        names = ("Publish TopK + payload epoch",) if id_broadcast else ("Publish local epoch",)
                     else:
                         names = ("Stage local rows", "Wait source", "GET row bounds", "GET data + scales")
                 elif stage == "Dispatch" and split_dispatch:
