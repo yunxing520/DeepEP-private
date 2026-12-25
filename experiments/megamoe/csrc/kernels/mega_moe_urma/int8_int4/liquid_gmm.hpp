@@ -837,13 +837,33 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             if (begin < tailFrontier && tailFrontier < end) end = tailFrontier;
         }
         const uint32_t rowTiles = (end - begin + tile - 1) / tile;
-        const uint32_t tasks = linear ? stopTask : rowTiles * columns;
+        const uint32_t regular = linear ? stopTask : rowTiles * columns;
+        uint32_t spill = 0;
+        if constexpr (pass == Pass::Up) {
+            // Move half of the residual M work to idle Cubes in a
+            // sparse round. The first expert and later waves can use the
+            // split without changing the first wave's gather boundary.
+            if (!linear && experts == 24 && (outer == 0 || wave >= 2) &&
+                rowTiles >= 3 && (end - begin - 1) % tile + 1 >= 160) {
+                const uint32_t remaining = regular % 28;
+                if (remaining && remaining <= 4) spill = remaining;
+            }
+        }
+        const uint32_t tasks = regular + spill;
+        const uint32_t original = task;
         for (; task < tasks; task += taskStride) {
-            const uint32_t col = task % columns;
-            const int e = linear ? first.expert + task / columns : outer;
-            uint32_t row = linear ? (e ? ends[e - 1] : 0) : begin + task / columns * tile;
+            const bool suffix = task >= regular;
+            const uint32_t job = suffix ? task - spill : task;
+            const uint32_t col = job % columns;
+            const int e = linear ? first.expert + job / columns : outer;
+            uint32_t row = linear ? (e ? ends[e - 1] : 0) : begin + job / columns * tile;
             const uint32_t rowEnd = linear ? ends[e] : end;
             uint32_t m = rowEnd - row < tile ? rowEnd - row : tile;
+            if (spill && job >= regular - spill) {
+                const uint32_t part = ((m * 50 / 100 + 15) / 16) * 16;
+                if (suffix) { row += part; m -= part; }
+                else m = part;
+            }
             if constexpr (pass == Pass::Up) {
                 // E0 was trimmed at the wave boundary. For E1 and E2
                 // trim only the columns computed by the local prologue.
@@ -869,7 +889,9 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             timer.mark(3 + projection.issued++);
 #endif
         }
-        task -= tasks;
+        // The remainder jobs only use idle lanes in this stripe.
+        // Preserve the original downstream column rotation.
+        task = spill ? (original + 28 - regular % 28) % 28 : task - tasks;
         if constexpr (pass == Pass::Down) {
 #ifdef __DAV_C310_CUBE__
             if (tailFrontier && end == tailFrontier) PublishProjection(downFlag + parts - 1);
