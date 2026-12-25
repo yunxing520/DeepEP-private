@@ -1829,7 +1829,7 @@ struct ReturnRows {
 constexpr int metaBytes = 9 * 32;
 
 __aicore__ inline int FetchContributions(const ReturnRows& src, int token, LocalTensor<int8_t> codes,
-    int first, int last, __ubuf__ const int32_t* rows)
+    int first, int last, __ubuf__ const int32_t* rows, uint32_t selected = 255)
 {
     auto meta = codes[8 * src.length].ReinterpretCast<float>();
     GlobalTensor<float> weights;
@@ -1837,6 +1837,7 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
     DataCopy(meta[64], weights, 8);
     int active = 0;
     for (int s = first; s < last; ++s) {
+        if (!(selected & (1U << s))) continue;
         const int j = rows ? rows[s] : src.inverse[token * 8 + s];
         if (j >= src.valid) continue;
         const bool local = j >= src.begin && j < src.end;
@@ -1865,7 +1866,7 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
 #ifdef __DAV_C310_VEC__
 // Load each slot's scale and weight once for all channel vectors. BF16
 // rounding precedes weighting, so these two multipliers stay separate.
-template <bool masked, int first = 0, int last = 8>
+template <bool masked, int first = 0, int last = 8, bool resume = (first != 0), bool finish = (last == 8)>
 __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width,
                                  __ubuf__ float* partial = nullptr)
 {
@@ -1885,7 +1886,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
     Duplicate(exponent, 0x4b000080U);
     for (uint16_t v = 0; v < width / 64; ++v) {
         RegTensor<float> sum;
-        if constexpr (first == 0) Duplicate(sum, 0.0f);
+        if constexpr (!resume) Duplicate(sum, 0.0f);
         else LoadAlign(sum, partial + v * 64);
 #pragma unroll
         for (int s = first; s < last; ++s) {
@@ -1901,7 +1902,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
             Mul(value, value, weights[s], mask);
             Add(sum, sum, value, mask);
         }
-        if constexpr (last == 8) {
+        if constexpr (finish) {
             RegTensor<bfloat16_t> rounded;
             Cast<bfloat16_t, float, row_quant::toBf16>(rounded, sum, mask);
             StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(dst + v * 64, rounded, mask);
@@ -2040,9 +2041,11 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         }
         uint32_t finalPeers = 1U << w.rank;
         uint32_t active = (1U << tokens) - 1;
-        uint32_t ready = 0, readyPrefixes = 0, savedPrefixes = 0;
-        constexpr int earlySlots = 3;
-        const bool prefixEnabled = src.valid == w.slots;
+        // Keep a token on one lane. Its first pass can consume any ready
+        // slots, so changing peer arrival order can change the FP32 sum.
+        uint32_t ready = 0, partialReady = 0;
+        uint32_t consumed[maxTokens] = {};
+        constexpr unsigned minReady = 4;
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(timer.record + 12, static_cast<int64_t>(1));
         int observed = 0;
@@ -2050,7 +2053,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
 #endif
         LIQUID_TRACE_MARK(3);
         while (active) {
-            if (!(ready | readyPrefixes)) {
+            if (!(ready | partialReady)) {
                 uint32_t wanted = 0;
                 for (uint32_t candidates = active; candidates; candidates &= candidates - 1) {
                     const int i = GetBitCount<1>((candidates & -candidates) - 1);
@@ -2095,7 +2098,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                         continue;
                     }
                     if (!(pendingPeers[i] & progress)) continue;
-                    uint32_t waiting = 0, waitingForPrefix = 0;
+                    uint32_t waiting = 0, delayed = 0;
 #pragma unroll
                     for (int s = 0; s < 8; ++s) {
                         const uint32_t expert = targets.GetValue(i * 8 + s);
@@ -2104,19 +2107,21 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                         const uint32_t bit = 1U << peer;
                         if ((contenders & bit) && rows[i * 8 + s] >= readyUntil[peer]) {
                             waiting |= bit;
-                            if (s < earlySlots) waitingForPrefix |= bit;
+                            delayed |= 1U << s;
                         }
                     }
                     pendingPeers[i] = waiting;
                     const uint32_t tokenBit = 1U << i;
                     if (!waiting) ready |= tokenBit;
-                    else if (prefixEnabled && !waitingForPrefix && !(savedPrefixes & tokenBit))
-                        readyPrefixes |= tokenBit;
+                    else if (!consumed[i] && src.valid == w.slots && GetBitCount<1>(delayed) <= 8 - minReady) {
+                        consumed[i] = 255U ^ delayed;
+                        partialReady |= tokenBit;
+                    }
                 }
-                if (!(ready | readyPrefixes)) continue;
+                if (!(ready | partialReady)) continue;
             }
             const bool complete = ready != 0;
-            const uint32_t candidates = complete ? ready : readyPrefixes;
+            const uint32_t candidates = complete ? ready : partialReady;
             const uint32_t bit = candidates & -candidates;
             const int i = GetBitCount<1>(bit - 1);
             const int token = laneBegin + i * laneStride;
@@ -2124,12 +2129,13 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                 active &= ~bit;
                 ready &= ~bit;
             }
-            readyPrefixes &= ~bit;
-            const int cut = complete && (savedPrefixes & bit) ? earlySlots : 0;
+            partialReady &= ~bit;
+            const bool resume = complete && consumed[i];
+            const uint32_t selected = complete ? (255U ^ consumed[i]) : consumed[i];
 #ifdef DEEPEP_LIQUID_TRACE
             auto* note = sample ? timer.record + 16 + 3 * observed++ : nullptr;
             if (note) {
-                asc_store_dev(note, static_cast<int64_t>(complete ? (cut ? 3 : 2) : 1));
+                asc_store_dev(note, static_cast<int64_t>(complete ? (resume ? 3 : 2) : 1));
                 asc_store_dev(note + 1, asc_get_system_cycle());
             }
 #endif
@@ -2138,15 +2144,14 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
             LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
             WaitFlag<HardEvent::V_MTE2>(bank);
-            const int mask = FetchContributions(src, token, codes, cut, complete ? 8 : earlySlots, rows + i * 8);
+            const int mask = FetchContributions(src, token, codes, 0, 8, rows + i * 8, selected);
             SetFlag<HardEvent::MTE2_V>(bank);
             WaitFlag<HardEvent::MTE2_V>(bank);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
             auto* sum = partial + i * width;
             if (!complete) {
-                CombineRow<false, 0, earlySlots>(q, nullptr, mask, width, sum);
+                CombineRow<true, 0, 8, false, false>(q, nullptr, mask, width, sum);
                 SetFlag<HardEvent::V_MTE2>(bank);
-                savedPrefixes |= bit;
 #ifdef DEEPEP_LIQUID_TRACE
                 if (note) asc_store_dev(note + 2, asc_get_system_cycle());
 #endif
@@ -2154,9 +2159,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             }
             WaitFlag<HardEvent::MTE3_V>(bank);
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            if (cut) {
+            if (resume) {
                 PipeBarrier<PIPE_V>();
-                CombineRow<false, earlySlots, 8>(q, yRow, mask, width, sum);
+                CombineRow<true, 0, 8, true>(q, yRow, mask, width, sum);
             } else if (mask == 255) CombineRow<false>(q, yRow, mask, width);
             else CombineRow<true>(q, yRow, mask, width);
             SetFlag<HardEvent::V_MTE2>(bank);

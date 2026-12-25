@@ -23,6 +23,7 @@ def symmetric_bytes(capacity, hidden, experts):
 
 class UrmaKernels(LiquidKernels):
     # Used by cross-checkout benchmark drivers to select the matching reference.
+    unordered_return = True
     packet_batch_sizes = range(1, PACKET_MAX_BS + 1)
 
     def __init__(self, *, fused=False, trace=False, group_k=256):

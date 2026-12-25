@@ -78,6 +78,33 @@ def forward_spans(folder, count):
     return [times[i:i + CALLS] for i in range(0, len(times), CALLS)]
 
 
+def check_unordered(actual, inputs):
+    """Check that each token matches one legal two-pass FP32 addition order."""
+    from ep16_reference import expert_outputs, quant
+
+    x, ids, probs, m1, m2, w1, w2 = inputs
+    q, s = quant(expert_outputs(x, ids, m1, m2, w1, w2).float())
+    rows = (q.float() * s).bfloat16().float().view(x.size(0), TOPK, 8)
+    products = rows * probs[:, :, None]
+    # The fixture repeats eight output channels. A token uses one slot mask
+    # for all of them. Reject mixed orders within the same token.
+    result = actual.view(x.size(0), -1, 8)
+    matched = torch.zeros(x.size(0), dtype=torch.bool)
+    for selected in range(255, 0, -1):
+        if selected.bit_count() < 4:
+            continue
+        total = torch.zeros_like(products[:, 0])
+        for first in (True, False):
+            for slot in range(TOPK):
+                if bool(selected & (1 << slot)) == first:
+                    total += products[:, slot]
+        matched |= (result[:, 0] == total.bfloat16()).all(1)
+        if matched.all():
+            break
+    repeated = (result == result[:, :1]).flatten(1).all(1)
+    return int((~(matched & repeated)).sum())
+
+
 def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache, loads,
             trace_output=None, paired=False, *, route_fn=None):
     if route_fn is None:
@@ -149,8 +176,14 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         target = g64 if expected is None else expected
         mismatches = int((actual.view(torch.int16) != target.view(torch.int16)).sum())
         check = {}
+        if (getattr(buf._runtime.kernels, 'unordered_return', False) and buf._plan.hybrid
+                and INPUT_MODE == 'int8' and expected is not None):
+            check['ordered_mismatches'] = mismatches
+            check['max_error'] = float((actual.float() - target.float()).abs().max())
+            if mismatches:
+                mismatches = check_unordered(actual, inputs)
         if g64 is not None:
-            check = dict(golden_device='npu' if use_npu else 'cpu',
+            check.update(golden_device='npu' if use_npu else 'cpu',
                          g64_mismatches=int((actual.view(torch.int16) != g64.view(torch.int16)).sum()),
                          g64_max_abs=float((actual.float() - g64.float()).abs().max()),
                          golden_sha256=load_g64().sha256)
@@ -176,7 +209,8 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
 def collect_results(folder, records, output, library_hash, l2, icache):
     spans = forward_spans(folder, len(records))
     local = [(r['mismatches'], t, r['route']['route_sha256'], r.get('g64_mismatches'),
-              r.get('g64_max_abs'), r.get('golden_sha256')) for r, t in zip(records, spans, strict=True)]
+              r.get('g64_max_abs'), r.get('golden_sha256'), r.get('ordered_mismatches', 0), r.get('max_error', 0.0))
+             for r, t in zip(records, spans, strict=True)]
     reports = [None] * WORLD
     dist.all_gather_object(reports, local)
     for record, peers in zip(records, zip(*reports, strict=True), strict=True):
@@ -185,6 +219,8 @@ def collect_results(folder, records, output, library_hash, l2, icache):
         if any(errors) or len({(r[2], r[5]) for r in peers}) != 1:
             raise RuntimeError(f'Output or routing mismatch at {key}, per-rank errors {errors}')
         if dist.get_rank() == 0:
+            if 'ordered_mismatches' in record:
+                record.update(ordered_mismatches=[r[6] for r in peers], max_error=max(r[7] for r in peers))
             if 'g64_mismatches' in record:
                 record.update(g64_mismatches=[r[3] for r in peers], g64_max_abs=max(r[4] for r in peers))
             per_rank = [r[1] for r in peers]
@@ -421,9 +457,12 @@ def publish(output, builds, trace, batches, loads, *, board=False):
         raise ValueError('Mixed Golden contracts in the same report')
     (mode, golden_hash), = contracts
     if mode != 'legacy':
-        rule = '按 G64 逐元素验收' if mode in ('g64', 'npu') else 'case3 已修正短批按 NPU G64 逐位验收；旧路径按 legacy 验收并另列 G64 差异'
+        rule = '按 G64 逐元素验收' if mode in ('g64', 'npu') else 'case3 已修正短批按 NPU G64 逐位验收；大包按对应分支参考验收并另列 G64 差异'
         lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、INT8 量化和升序 FP32 归并。'
                       f'小算子脚本 SHA-256 `{golden_hash}`。'])
+    if mode in ('both', 'legacy'):
+        lines += ['', '非确定性分支的合并通信路径逐 token 枚举合法的两次 FP32 累加顺序验收。'
+                      'G64 差异仍按逐元素统计。']
     table = output / 'summary.csv'
     with table.open('w', newline='') as stream:
         csv.writer(stream).writerows(summary)
