@@ -435,9 +435,11 @@ def decode_wave_reads(events, owner, gather, vector, rank):
             label = f"FC1 rows [{target >> 32}, {target & 0xffffffff})"
             indexes = (cut + 1,)
         else:
-            # Group 1 is prefetched before the first Gather. Further
-            # groups can be posted in the preceding Gather's epilogue.
+            # A long first expert allows two groups up front and all
+            # remaining groups after the first publication.
             next_target = int(owner[offset + 4]) if cut < 2 else target
+            if owner[93] == 2:
+                next_target = len(groups)
             indexes = range(submitted + 1, max(1, target, next_target) + 1)
         for index in indexes:
             left, right = map(int, owner[80 + 2 * index:82 + 2 * index])
@@ -634,7 +636,7 @@ def decode(path, case, bs, rank):
                     peer = lane // 2 + int(lane // 2 >= rank)
                     events.append(("Dispatch", "Vector", lane, f"Wait prefix · peer {peer}", int(rec[8]), int(rec[9])))
                     pushed = raw[STAGES.index("Dispatch"), lane // 2, 33]
-                    label = "Check middle signal" if pushed == 3 else "Check / submit E3–5"
+                    label = "Check middle signal" if 0 < pushed <= 3 else "Check / submit E3–5"
                     for kind, track in (("Peer", peer), ("Vector", lane)):
                         events.append(("Dispatch", kind, track, label, int(rec[10]), int(rec[11])))
                 events.append((stage, "Vector", lane, "Wait AIV1 headers", int(rec[22]), start))
@@ -722,13 +724,13 @@ def decode(path, case, bs, rank):
                             names[6:10] = ["Exit"] * 4
                         elif read_start:
                             stop = int(rec[33]) or read_start
-                            post = "Middle signal" if stop == 3 else f"Submit E3–{stop - 1} + signal"
+                            post = "Middle signal" if stop <= 3 else f"Submit E3–{stop - 1} + signal"
                             names[6:10] = [post, "Peer GET", "Exit", "Exit"]
-                        elif rec[33] == 3:
+                        elif 0 < rec[33] <= 3:
                             names[6:10] = ["Peer GET", "Exit", "Wait prefix", "Exit"]
                         else:
                             names[8:10] = ["Submit tail + signal", "Exit"]
-                        if not read_start and rec[33] and rec[33] != 3:
+                        if not read_start and rec[33] > 3:
                             names[8] = "Peer GET"
                             if rec[33] == 8:
                                 names[7] = "Peer GET"

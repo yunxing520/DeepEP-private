@@ -634,7 +634,7 @@ __aicore__ inline void OwnerActivation(__gm__ int32_t* dot, __gm__ float* channe
         SetFlag<HardEvent::MTE2_V>(0);
         WaitFlag<HardEvent::MTE2_V>(0);
         for (int j = 0; j < count; ++j) {
-            row_quant::ProjectRow<Activation, false, true>(
+            row_quant::ProjectRow<Activation, true>(
                 reinterpret_cast<__ubuf__ int32_t*>(dx.GetPhyAddr()) + j * 2 * I,
                 reinterpret_cast<__ubuf__ float*>(co.GetPhyAddr()), reinterpret_cast<__ubuf__ float*>(sm.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(temp.GetPhyAddr()),

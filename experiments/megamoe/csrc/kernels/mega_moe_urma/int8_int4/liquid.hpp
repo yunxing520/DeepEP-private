@@ -361,7 +361,7 @@ __simd_callee__ inline void EncodeDispatch(__ubuf__ float* values, __ubuf__ int8
         StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(codes + j * 64, reinterpret_cast<RegTensor<int8_t>&>(q), m);
     }
 }
-template <int stage, bool expertStream = false, bool official = false>
+template <int stage, bool official = false>
 __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* channels, __ubuf__ float* smooth,
                                    __ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                    float rowScale, uint16_t vectors)
@@ -401,7 +401,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
     if constexpr (official)
         EncodeDispatch(values, codes, scales, maximum, mask, vectors);
     else
-        Encode<stage == Return, expertStream>(values, codes, scales, maximum, mask, vectors);
+        Encode<stage == Return, true>(values, codes, scales, maximum, mask, vectors);
 }
 #endif
 
@@ -487,7 +487,7 @@ __aicore__ inline void ReturnRowsPipelined(
             if (probe) FinishVector();
             const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
-            ProjectRow<Return, oneExpert>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
+            ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
                 reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
@@ -596,7 +596,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
             if (probe) FinishVector();
             const int64_t issuedAt = sample ? asc_get_system_cycle() : 0;
 #endif
-            ProjectRow<Activation, true>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
+            ProjectRow<Activation>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
                 reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(smoothRow.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(scratch),
@@ -702,7 +702,7 @@ __aicore__ inline void ProjectRows(
         if (probe) FinishVector();
         const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
-        ProjectRow<stage, false, official>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
+        ProjectRow<stage, official>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
                           q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
         if (probe) FinishVector();
