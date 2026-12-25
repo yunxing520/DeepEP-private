@@ -2508,6 +2508,50 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
 #endif
 }
 
+// Pull only the rows of the next FC1 wave. The map's row ends and
+// source packet prefix locate the intersection without scanning token IDs.
+__aicore__ inline uint32_t PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x,
+    __gm__ int64_t* ends, int begin, int end, int slot, int worker,
+    __gm__ aclshmemi_udma_queue_state_t* queue LIQUID_TRACE_PARAM)
+{
+    constexpr int qp = MegaMoeUrma::kCommunicationQp;
+    auto* table = reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)) + 8;
+    auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(base + 4096);
+    auto* input = base + w.Inbox() + peer * w.slots * w.width;
+    auto* output = reinterpret_cast<__gm__ uint8_t*>(x);
+    int expert = pushedExperts;
+    while (expert + 1 < w.local && ends[expert] <= begin) ++expert;
+    int first = ReadGmBypassDCache(table + expert - 1);
+#ifdef DEEPEP_LIQUID_TRACE
+    auto* marks = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1)
+                           * TraceSpan::words + 80 + 2 * slot;
+    asc_store_dev(marks, asc_get_system_cycle());
+#endif
+    for (; expert < w.local; ++expert) {
+        const int next = ReadGmBypassDCache(table + expert);
+        const int count = next - first;
+        if (count) {
+            const int tail = ReadGmBypassDCache(rowEnds + 16 * expert + peer);
+            const int start = tail - count;
+            const int lower = start > begin ? start : begin;
+            const int upper = tail < end ? tail : end;
+            if (lower < upper) {
+                auto* dst = output + lower * w.width;
+                auto* src = input + (first + lower - start) * w.width;
+                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+                    dst, src, nullptr, (upper - lower) * w.width, peer, qp, 0U);
+            }
+        }
+        if (end <= ends[expert]) break;
+        first = next;
+    }
+    const uint32_t target = queue->cqe_cnt;
+#ifdef DEEPEP_LIQUID_TRACE
+    asc_store_dev(marks + 1, asc_get_system_cycle());
+#endif
+    return target;
+}
+
 // Only retire the CQEs needed for the next FC1 group. The same owner
 // may already be posting earlier FC2 returns, so never wait for the QP
 // as a whole. Flags 0 and 1 can be reused after the first activation.
@@ -2959,6 +3003,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         const int owner = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
         const bool queueReads = w.merged && DirectPull(w.rank, owner, w.slots, w.local);
         const bool demandReads = queueReads && !stream && (ends[0] * 4 < ends[experts - 1]);
+        const int frontier = queueReads ? ends[pushedExperts - 1] : 0;
+        const int totalRows = ends[experts - 1];
+        // When the first push covers a wave but most remaining rows
+        // belong to later read groups, retain the one-wave lookahead.
+        const bool lateHeavy = frontier * 100 >= totalRows * 25 && ends[readCuts[3] - 1] * 100 < totalRows * 60;
+        const bool exact = demandReads && !lateHeavy;
+        auto* queue = exact ? ReadQueue(owner) : nullptr;
         int submittedGroup = 0;
         int settledGroup = 0;
         auto requiredFor = [&](int row) __aicore__ {
@@ -2972,9 +3023,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 PrefetchGroup(base, w, owner, x, ++submittedGroup, worker LIQUID_TRACE_ARG);
         };
         // A single AIV1 owns the second push and every GET on its QP.
-        if (demandReads) {
+        if (demandReads && !exact) {
             submitUntil(1);
-        } else if (queueReads) {
+        } else if (queueReads && !demandReads) {
 #ifdef DEEPEP_LIQUID_TRACE
             auto* getMarks = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1) * TraceSpan::words;
             asc_store_dev(getMarks + 24, asc_get_system_cycle());
@@ -3014,12 +3065,18 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             for (int g = 2; g < readGroups; ++g)
                 PrefetchGroup(base, w, owner, x, g, worker LIQUID_TRACE_ARG);
         }
-        const int frontier = queueReads ? ends[pushedExperts - 1] : 0;
         bool consumed = false;
         for (int cut = 0; !stream && cut < 3; ++cut) {
             const int end = cut == 2 ? cuts[parts].row : cuts[cut + 1].row;
-            const int required = demandReads ? requiredFor(end) : 0;
-            if (demandReads) submitUntil(required);
+            const int required = demandReads && !exact ? requiredFor(end) : 0;
+            if (demandReads && !exact) submitUntil(required);
+            const int from = begin > frontier ? begin : frontier;
+            const bool needsRead = exact && end > from;
+            uint32_t target = 0;
+            if (needsRead) {
+                if (from == frontier) WaitSource(base, owner, headSignal);
+                target = PrefetchRows(base, w, owner, x, ends, from, end, cut + 1, worker, queue LIQUID_TRACE_ARG);
+            }
             int signal = tailSignal;
             if (end <= headRows) signal = headSignal;
             else if (w.merged && end <= ends[0]) signal = expertZeroReady;
@@ -3035,7 +3092,15 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                            prefix, index, w, begin, end, worker, workers, base, signal, cut + 1 LIQUID_TRACE_ARG);
                 begin = end;
             }
-            if (demandReads) {
+            if (exact) {
+                if (needsRead) {
+                    const uint32_t pending = target - queue->cq_tail;
+                    if (pending && pending < (1U << 31))
+                        aclshmemi_udma_poll_cq(owner, MegaMoeUrma::kCommunicationQp, target);
+                    SetFlag<HardEvent::S_MTE3>(0);
+                    WaitFlag<HardEvent::S_MTE3>(0);
+                }
+            } else if (demandReads) {
                 if (required > settledGroup) {
                     const uint32_t goal = ReadGmBypassDCache(ReadTargets(base, owner) + required);
                     const uint32_t pending = goal - ReadQueue(owner)->cq_tail;
@@ -3060,7 +3125,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 consumed = true;
             }
             PublishInput(gatherFlag + cut);
-            if (demandReads && cut < 2) {
+            if (demandReads && !exact && cut < 2) {
                 const int next = cut + 1 + 1 >= 3 ? cuts[parts].row : cuts[cut + 1 + 1].row;
                 submitUntil(requiredFor(next));
             }
