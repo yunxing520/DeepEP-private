@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from contextlib import nullcontext
 from decimal import Decimal
 import hashlib
 import importlib.util
@@ -11,6 +12,7 @@ from pathlib import Path
 import socket
 import statistics
 import sys
+from tempfile import TemporaryDirectory
 import zipfile
 
 import torch
@@ -76,7 +78,10 @@ def forward_spans(folder, count):
     return [times[i:i + CALLS] for i in range(0, len(times), CALLS)]
 
 
-def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache, loads, trace_output=None, paired=False):
+def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache, loads,
+            trace_output=None, paired=False, *, route_fn=None):
+    if route_fn is None:
+        route_fn = routes
     rank = dist.get_rank()
     h, _, local = SHAPES[case]
     buf.prepare(bs)
@@ -110,7 +115,7 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
 
     records = []
     for load in loads:
-        ids, profile = routes(bs, local, load)
+        ids, profile = route_fn(bs, local, load)
         buf.topk_idx[:bs].copy_(ids[rank])
         inputs = (x, ids[rank], probs, *smooth, *cpu_weights)
         packet_bs = getattr(buf._runtime.kernels, 'packet_batch_sizes', (1, 10))
@@ -245,8 +250,12 @@ def trace_check(api, buf, weights, case, references, smooth, align, l2, icache, 
     print('TRACE OVERHEAD', metrics, errors, flush=True)
 
 
-def run_case(api, case, align, l2, icache, output, batches, loads, trace, check=0):
+def run_case(api, case, align, l2, icache, output, batches, loads, trace, check=0, *, board=False):
     rank = dist.get_rank()
+    route_fn = routes
+    if board:
+        from case3_board import replay
+        route_fn = replay
     h, i, local = SHAPES[case]
     golden = load_g64() if GOLDEN_MODE != 'legacy' else None
     w1, ref1 = projection(2 * i, h, local, rank, 100, golden=golden)
@@ -273,10 +282,15 @@ def run_case(api, case, align, l2, icache, output, batches, loads, trace, check=
             def run_group():
                 for bs in group:
                     records.extend(measure(api, buf, weights, case, bs, (ref1, ref2), (m1, m2),
-                                           align, l2, icache, loads))
+                                           align, l2, icache, loads, route_fn=route_fn))
 
-            profile_runner(run_group, str(folder), rank, level='Level0')
-            collect_results(folder, records, output, library_hash, l2, icache)
+            # Keep all per-rank samples, but bound temporary profiler data to one group.
+            if board:
+                output.mkdir(parents=True, exist_ok=True)
+            profile = TemporaryDirectory(dir=output) if board else nullcontext(folder)
+            with profile as profile_dir:
+                profile_runner(run_group, str(profile_dir), rank, level='Level0')
+                collect_results(Path(profile_dir), records, output, library_hash, l2, icache)
         if trace:
             measure(api, buf, weights, case, TRACE_BS, (ref1, ref2), (m1, m2), align, l2, icache,
                     ('balanced',), trace_output=output)
@@ -311,17 +325,17 @@ def export_traces(output):
     write_html(output / 'pipeline.html', [view])
 
 
-def latency_table(records, batches, skew):
+def latency_table(records, batches, skew, cases=('case3', 'case4')):
     results = {(r['case'], r['bs'], r['load']): r for r in records}
     lines = [
         '## 完整前向耗时', '',
         f'共 {len(results)} 个场景。每格为 P50 / P95，单位 µs。{skew.upper()} 表示路由负载。', '',
-        f'| BS | case3 均衡 | case3 {skew.upper()} | case4 均衡 | case4 {skew.upper()} |',
-        '|---:|---:|---:|---:|---:|',
+        '| BS |' + ''.join(f' {case} 均衡 | {case} {skew.upper()} |' for case in cases),
+        '|' + '---:|' * (1 + 2 * len(cases)),
     ]
     for bs in batches:
         cells = []
-        for case in ('case3', 'case4'):
+        for case in cases:
             for load in ('balanced', skew):
                 row = results[case, bs, load]
                 cells.append(f"{row['p50']:.2f} / {row['p95']:.2f}")
@@ -329,7 +343,17 @@ def latency_table(records, batches, skew):
     return lines
 
 
-def publish(output, builds, trace, batches, loads):
+def publish(output, builds, trace, batches, loads, *, board=False):
+    cases = ('case3',) if board else ('case3', 'case4')
+    shapes = 'case3 的 H/I/E 为 3840/1280/384' + ('' if board else '，case4 为 4096/1536/640')
+    route_note = (
+        'BS1 种子 20263208，BS2～10 使用固定短包样本，其余 P99 种子为 20261207 + BS。'
+        '77 个 P99 点符合范式十项约束。BS1 最忙卡 Top5 占 12/13，约 92.31%，超出 92% 上限。'
+        '图内放行间隔 30 ms。'
+    ) if board else (
+        'case3 BS2～10 的 P99 使用 fixtures 中的固定路由和种子，其他合成路由种子为 20261207 + BS。'
+        'BS1 的 case4 只有 128 条路由，前 20% 专家覆盖全部路由。'
+    )
     skew = loads[1]
     peak, hot, top = TARGETS[skew]
     lines = [
@@ -339,13 +363,11 @@ def publish(output, builds, trace, batches, loads):
         '舍弃前 3 次，对其余 20 次的 16 卡最大 Route 至 Combine 跨度计算分位数。单位为 µs。', '',
         ('输入为 INT8 和逐 token FP32 scale，BF16 平滑量化在图外完成。' if INPUT_MODE == 'int8'
          else '输入为 BF16，计时含平滑量化。'),
-        'case3 的 H/I/E 为 3840/1280/384，case4 为 4096/1536/640。采用合成 Liquid W4A8 权重，FC1 和 FC2 均为 GroupSize=64，TopK 为 8。'
+        f'{shapes}。采用合成 Liquid W4A8 权重，FC1 和 FC2 均为 GroupSize=64，TopK 为 8。'
         '输入种子 20261207 + rank + BS，两层权重种子 100 和 200。逐卡比对末次输出，参考设备和脚本哈希见 results.jsonl。'
         'StaticKernel 开启，SuperKernel 关闭。'
         f'均衡路由使用参考工程的 ref-balanced，种子 20261014。非均衡路由为合成 {skew.upper()}。'
-        'case3 BS2～10 的 P99 使用 fixtures 中的固定路由和种子，其他合成路由种子为 20261207 + BS。'
-        f'目标峰均比 {peak}，最热专家占比 {hot:.1%}，前 20% 专家占比 {top:.1%}。'
-        'BS1 的 case4 只有 128 条路由，前 20% 专家覆盖全部路由。', '',
+        f'{route_note}目标峰均比 {peak}，最热专家占比 {hot:.1%}，前 20% 专家占比 {top:.1%}。', '',
         f"代码 `{os.getenv('MEGA_HEAD')}`，内核与 Python 工作区差异 SHA-256 `{os.getenv('MEGA_WORKTREE')}`。", '',
         f"范式 SHA-256 `{os.getenv('MEGA_PROTOCOL_SHA')}`，moe-comm-bench `{os.getenv('MEGA_BENCH_REV')}`。", '',
         f'PyTorch `{torch.__version__}`，torch_npu `{torch_npu.__version__}`。', '',
@@ -357,17 +379,22 @@ def publish(output, builds, trace, batches, loads):
     summary = [['version', 'case', 'bs', 'load', 'p50_us', 'p90_us', 'p95_us', 'p99_us',
                 'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k',
                 'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256', 'input_mode']]
+    extra_fields = ()
+    if board:
+        from case3_board import BOUNDS
+        extra_fields = [key for key in BOUNDS if key not in summary[0]] + ['seed']
+        summary[0].extend([*extra_fields, 'outside', 'samples', 'commit'])
     contracts = set()
     for name in builds:
         path = output / name / 'results.jsonl'
         records = [json.loads(line) for line in path.read_text().splitlines()]
-        expected = [(c, b, l) for c in ('case3', 'case4') for b in batches for l in loads]
+        expected = [(c, b, l) for c in cases for b in batches for l in loads]
         if [(r['case'], r['bs'], r['load']) for r in records] != expected:
             raise ValueError(f'Incomplete or duplicate results in {path}')
         if any(r['group_k'] != 64 for r in records):
             raise ValueError(f'Expected GroupSize=64 in {path}')
         if name == 'current':
-            lines.extend(latency_table(records, batches, skew))
+            lines.extend(latency_table(records, batches, skew, cases))
         for key, row in zip(expected, records, strict=True):
             if routes_seen.setdefault(key, row['route']) != row['route']:
                 raise ValueError(f'Inconsistent routes for {key}')
@@ -385,6 +412,10 @@ def publish(output, builds, trace, batches, loads):
                             route['peak_mean'], route['hot_share'], route['top_fifth_share'],
                             sum(row['mismatches']), route['route_sha256'], row['binary_sha256'], row['group_k'],
                             mode, differences, maximum, row.get('golden_sha256', ''), row['input_mode']])
+            if board:
+                summary[-1].extend([*(route[k] for k in extra_fields),
+                                    ','.join(route['outside']) if row['load'] == 'p99' else '',
+                                    len(row['samples']), os.getenv('MEGA_HEAD') if name == 'current' else ''])
         files.append(path)
     if len(contracts) != 1:
         raise ValueError('Mixed Golden contracts in the same report')
@@ -421,6 +452,8 @@ def main():
                         help='Use prequantized INT8 + FP32 row scales or include BF16 quantization')
     parser.add_argument('--no-trace', action='store_true', help='Skip per-core instrumentation')
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--case3-board', action='store_true',
+                           help='Case3 INT8/G64, balanced + P99, BS 1..16 then 24..512 step 8')
     selection.add_argument('--trace-only', action='store_true', help='Only trace case3 BS=448 balanced')
     selection.add_argument('--full', action='store_true', help='128 performance cases, BS 1..16 and 32..512 step 32, balanced/P99')
     selection.add_argument('--bs', type=int, nargs='+', help='Profile selected batch sizes without per-core tracing')
@@ -431,6 +464,11 @@ def main():
     parser.add_argument('--golden', choices=('legacy', 'both', 'g64', 'npu'), default=GOLDEN_MODE,
                         help='npu requires bitwise official NPU G64 output. both/g64 also require it on the corrected short path')
     args = parser.parse_args()
+    if args.case3_board:
+        from case3_board import BATCHES, LOADS, board_routes, replay
+        if args.skew or args.input_mode != 'int8' or args.golden != 'both':
+            parser.error('--case3-board requires INT8, --golden both and a fixed balanced/P99 load pair')
+        board_routes()
     INPUT_MODE = args.input_mode
     GOLDEN_MODE = args.golden
     if GOLDEN_MODE != 'legacy':
@@ -446,7 +484,13 @@ def main():
     batches = FULL_BATCHES if args.full else args.bs or QUICK_BATCHES
     loads = ('balanced', 'p99' if args.full else args.skew or 'p90')
     trace_enabled = not (args.no_trace or args.full or args.bs or args.skew == 'p99')
-    if args.trace_only:
+    cases = ('case3', 'case4')
+    if args.case3_board:
+        cases = ('case3',)
+        batches, loads = BATCHES, LOADS
+        trace_enabled = False
+    elif args.trace_only:
+        cases = ('case3',)
         batches = ()
     output = args.output.resolve()
     builds = dict(versions(args.baseline))
@@ -461,10 +505,12 @@ def main():
                 print(name, trace, hashlib.sha256(Path(lib._name).read_bytes()).hexdigest())
         if trace_enabled:
             print('trace', TRACE_BS, routes(TRACE_BS, SHAPES['case3'][2], 'balanced')[1])
-        for case, (_, _, local) in SHAPES.items():
+        route_fn = replay if args.case3_board else routes
+        for case in cases:
+            local = SHAPES[case][2]
             for bs in batches:
                 for load in loads:
-                    print(case, bs, load, routes(bs, local, load)[1])
+                    print(case, bs, load, route_fn(bs, local, load)[1])
         return
     rank = int(os.environ['LOCAL_RANK'])
     torch.npu.set_device(rank)
@@ -484,6 +530,8 @@ def main():
         l2.cmo.random_()
         icache = ICacheFlusher(lib, torch.zeros(32, dtype=torch.uint8, device=device), l2.aic_count, l2.l2_bytes)
         align = ClockAlign(lib, lead_us=200_000)
+        if args.case3_board:
+            align.interval_us = 30_000
         align.calibrate()
         endpoint = [None]
         if rank == 0:
@@ -493,10 +541,12 @@ def main():
         dist.broadcast_object_list(endpoint, src=0)
         os.environ['DEEPEP_SHMEM_ENDPOINT'] = endpoint[0]
         for name, api in builds.items():
-            for case in ('case3',) if args.trace_only else ('case3', 'case4'):
+            for case in cases:
                 trace = name == 'current' and case == 'case3' and trace_enabled
                 if args.trace_check:
                     run_case(api, case, align, l2, icache, output / name, batches, loads, trace, args.trace_check)
+                elif args.case3_board:
+                    run_case(api, case, align, l2, icache, output / name, batches, loads, trace, board=True)
                 else:
                     run_case(api, case, align, l2, icache, output / name, batches, loads, trace)
         dist.barrier()
@@ -510,7 +560,10 @@ def main():
             if args.trace_check and not json.loads((output / 'current/trace-check.json').read_text())['accepted']:
                 raise SystemExit('Trace overhead exceeds 1% at P50 or P95')
         else:
-            publish(output, builds, trace_enabled, batches, loads)
+            if args.case3_board:
+                publish(output, builds, trace_enabled, batches, loads, board=True)
+            else:
+                publish(output, builds, trace_enabled, batches, loads)
 
 
 if __name__ == '__main__':
