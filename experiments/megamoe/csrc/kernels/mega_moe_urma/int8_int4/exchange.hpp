@@ -3375,7 +3375,6 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
     for (int flag = headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_wait(PIPE_MTE3, flag);
-    if (tailFrontier) asc_sync_inter_wait(PIPE_MTE3, sendFlag + parts - 1);
     if (split) asc_sync_inter_wait(PIPE_MTE3, packetFlag);
     WaitProjection(downFlag + sharedWave);
     if (shareReturn) {
@@ -3393,6 +3392,9 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_sync_inter_arrive(PIPE_MTE3, sendFlag + sharedWave);
         asc_sync_inter_wait(PIPE_MTE3, sendFlag + sharedWave);
     }
+    // AIV1 can publish the final prefix only after all shared-wave
+    // writers, including this AIV0, have finished their stores.
+    if (tailFrontier) asc_sync_inter_wait(PIPE_MTE3, sendFlag + parts - 1);
 #endif
 #endif
 }
