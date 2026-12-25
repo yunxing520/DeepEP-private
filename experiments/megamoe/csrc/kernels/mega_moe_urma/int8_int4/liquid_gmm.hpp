@@ -737,7 +737,7 @@ template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int experts, Boundary first, Boundary last, int wave,
     uint32_t& sequence LIQUID_TRACE_PARAM, __gm__ int32_t* activeExperts = nullptr, bool linear = false,
-    __gm__ int32_t* localPrefix = nullptr, int tailFrontier = 0)
+    __gm__ int32_t* localPrefix = nullptr, int tailFrontier = 0, int extraExpert = -1)
 {
     constexpr bool single = pass != Pass::Standalone;
     const uint32_t n = projection.n;
@@ -865,11 +865,11 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
                 else m = part;
             }
             if constexpr (pass == Pass::Up) {
-                // E0 was trimmed at the wave boundary. For E1 and E2
-                // trim only the columns computed by the local prologue.
-                if (localPrefix && e > 0 && e * columns + col < 28 && row == ends[e - 1]) {
+                // E0 is trimmed at the wave boundary. Skip only the
+                // local rows and columns that the prologue actually wrote.
+                if (localPrefix && e > 0 && (e == extraExpert || e * columns + col < 28) && row == ends[e - 1]) {
                     const uint32_t count = localPrefix[e] - localPrefix[e - 1];
-                    const uint32_t skip = count < firstRowsPerSource ? count : firstRowsPerSource;
+                    const uint32_t skip = count < tile ? count : tile;
                     if (skip >= m) continue;
                     row += skip;
                     m -= skip;

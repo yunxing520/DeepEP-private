@@ -39,7 +39,11 @@ def decode_wave_gmm(events, stage, track, number, rec, mix_gather, owner, starts
         wait = int(rec[189]) if wave == 0 and stage == "GMM1" and track == "Cube" else 0
         for i in range(issued, count):
             finish = int(rec[3 + i])
-            if starts is None:
+            if stage == "GMM1" and owner is None:
+                # A sparse FC1 round can split its final tile across two
+                # Cubes. Only per-lane issue order survives in this trace.
+                task = f"wave {wave} · local tile {i - issued}"
+            elif starts is None:
                 task = owner + 28 * i
             else:
                 task = int(starts[block, wave]) + i - issued
@@ -75,7 +79,9 @@ def decode_gmm(events, stage, lane, rec, tasks, mix_gather=False, short_mix=Fals
         events.append((stage, track, number, "Weight producer", start, stop))
         return
     owner = (block * 15 + 14) % 28 if rotation == 15 else (block + rotation) % 28
-    expected = len(range(owner, tasks, 28)) if starts is None else rec[188]
+    if rec[191] == 4 and stage == "GMM1":
+        owner = None
+    expected = len(range(owner, tasks, 28)) if owner is not None and starts is None else rec[188]
     if count != expected or not 0 <= count <= 185:
         raise ValueError(f"Bad tile count in {stage} on {track} {number}")
     if rec[191] == 4:
@@ -403,6 +409,51 @@ def split_stream_detail(events, records, maps):
     return result
 
 
+def decode_wave_reads(events, owner, gather, vector, rank):
+    """Return the completion intervals to split out of the three Gather spans."""
+    peer = vector // 2 + int(vector // 2 >= rank)
+    exact = owner[90] == 2
+    waits = {}
+    groups = (f"E{owner[92] or 6}–10", "E11–15", "E16–20", "E21–23")
+    head = int(owner[91])
+    settled = 0
+    submitted = 0
+    for cut in range(3):
+        offset = 96 + 4 * cut
+        target, begin, end, published = map(int, owner[offset:offset + 4])
+        if not gather[2 + cut * 2] <= published <= gather[3 + cut * 2]:
+            raise ValueError(f"Invalid GET publication on AIV {vector}, cut {cut}")
+        if target > settled:
+            if not gather[2 + cut * 2] <= begin <= end <= published:
+                raise ValueError(f"Invalid GET completion on AIV {vector}, cut {cut}")
+            waits[cut + 1] = (begin, end)
+            if not exact:
+                settled = target
+        if exact and not target:
+            continue
+        if exact:
+            label = f"FC1 rows [{target >> 32}, {target & 0xffffffff})"
+            indexes = (cut + 1,)
+        else:
+            # Group 1 is prefetched before the first Gather. Further
+            # groups can be posted in the preceding Gather's epilogue.
+            next_target = int(owner[offset + 4]) if cut < 2 else target
+            indexes = range(submitted + 1, max(1, target, next_target) + 1)
+        for index in indexes:
+            left, right = map(int, owner[80 + 2 * index:82 + 2 * index])
+            if not gather[1] <= left <= right:
+                raise ValueError(f"Invalid GET submission on AIV {vector}, group {index}")
+            if not submitted:
+                if not gather[1] <= head <= left:
+                    raise ValueError(f"Invalid GET header dependency on AIV {vector}")
+                events.append(("Gather", "Vector", vector, "Wait head + GET setup", head, left))
+            submitted = index
+            name = "Submit GET " + (label if exact else groups[index - 1])
+            events.append(("Gather", "Vector", vector, f"{name} · peer {peer}", left, right))
+            events.append(("Gather", "Peer", peer, name, left, right))
+    return waits
+
+
 def decode(path, case, bs, rank):
     """A standalone dump can contain arbitrary routes. The benchmark has known tile counts."""
     size = len(STAGES) * 84 * 192
@@ -486,6 +537,10 @@ def decode(path, case, bs, rank):
             mask[28:] = False
         rotation = 0
         starts = None
+        if parts == 4 and stage == "GMM1":
+            counts = records[:28, 176:189:4]
+            if not np.array_equal(counts, records[28::2, 176:189:4]):
+                raise ValueError(f"{path}: FC1 producer and consumer wave counts disagree")
         if waves and not stream and stage == "GMM2":
             # New traces store a layout marker. Older rotated traces can
             # be recognized when the last round has fewer than 28 columns.
@@ -578,8 +633,10 @@ def decode(path, case, bs, rank):
                 if rec[8]:
                     peer = lane // 2 + int(lane // 2 >= rank)
                     events.append(("Dispatch", "Vector", lane, f"Wait prefix · peer {peer}", int(rec[8]), int(rec[9])))
+                    pushed = raw[STAGES.index("Dispatch"), lane // 2, 33]
+                    label = "Check middle signal" if pushed == 3 else "Check / submit E3–5"
                     for kind, track in (("Peer", peer), ("Vector", lane)):
-                        events.append(("Dispatch", kind, track, "Check / submit E3–5", int(rec[10]), int(rec[11])))
+                        events.append(("Dispatch", kind, track, label, int(rec[10]), int(rec[11])))
                 events.append((stage, "Vector", lane, "Wait AIV1 headers", int(rec[22]), start))
                 events.append((stage, "Vector", lane, "Build row map", start, int(rec[23])))
                 events.append((stage, "Vector", lane, "Wait row writers", int(rec[23]), stop))
@@ -664,7 +721,9 @@ def decode(path, case, bs, rank):
                         if raw[STAGES.index("Map"), 0, 10] and raw[STAGES.index("Map"), 0, 6]:
                             names[6:10] = ["Exit"] * 4
                         elif read_start:
-                            names[6:10] = [f"Submit E3–{read_start - 1} + signal", "Peer GET", "Exit", "Exit"]
+                            stop = int(rec[33]) or read_start
+                            post = "Middle signal" if stop == 3 else f"Submit E3–{stop - 1} + signal"
+                            names[6:10] = [post, "Peer GET", "Exit", "Exit"]
                         elif rec[33] == 3:
                             names[6:10] = ["Peer GET", "Exit", "Wait prefix", "Exit"]
                         else:
@@ -858,7 +917,9 @@ def decode(path, case, bs, rank):
                 # handles earlier runs. Show the scalar wait on that worker.
                 vector = 2 * lane + 1
                 owner = raw[STAGES.index("Map"), vector]
-                head_wait = int(owner[24])
+                dynamic = not stream and lane < 15 and owner[90] in (1, 2)
+                cq_waits = decode_wave_reads(events, owner, rec, vector, rank) if dynamic else {}
+                head_wait = 0 if dynamic else int(owner[24])
                 # Older traces placed submissions on the Gather track.
                 submissions = owner if head_wait else rec
                 if head_wait:
@@ -868,7 +929,7 @@ def decode(path, case, bs, rank):
                               and not raw[STAGES.index("Map"), 41, 10])
                 if head_wait or legacy_get:
                     peer = lane + int(lane >= rank)
-                    groups = ("E3–5", f"E{read_start or 6}–10", "E11–15", "E16–20", "E21–23")
+                    groups = ("E3–5", f"E{owner[92] or read_start or 6}–10", "E11–15", "E16–20", "E21–23")
                     if not inline_return and not head_wait:
                         groups = ("E3–5", "E6–8", "E9–13", "E14–18", "E19–23")
                     first = 0 if submissions[80] else 1
@@ -899,6 +960,8 @@ def decode(path, case, bs, rank):
                 for segment, label in segments:
                     timing = 4 if read_start and segment == 3 else 2 * segment
                     cursor, end = map(int, rec[timing:timing + 2])
+                    if dynamic and segment:
+                        end = int(owner[99 + 4 * (segment - 1)])
                     offset = 8 + segment * 46
                     count = int(rec[offset])
                     if not 0 <= count <= 15 or not 0 < cursor <= end:
@@ -911,7 +974,14 @@ def decode(path, case, bs, rank):
                         events.append((stage, "Vector", vector, f"Gather {label}", cursor, entered))
                         events.append((stage, "Vector", vector, f"Wait source {peer} · {label}", entered, ready))
                         cursor = ready
-                    if lane < 15:
+                    if segment in cq_waits:
+                        wait, ready = cq_waits[segment]
+                        if wait < cursor:
+                            raise ValueError(f"{path}: GET completion overlaps source wait on AIV {vector}")
+                        events.append((stage, "Vector", vector, f"Gather {label}", cursor, wait))
+                        events.append((stage, "Vector", vector, f"Wait GET CQE {label}", wait, ready))
+                        cursor = ready
+                    elif lane < 15 and not dynamic:
                         wait, ready = map(int, raw[STAGES.index("Dispatch"), lane, 34:36])
                         if cursor <= wait <= ready <= end:
                             events.append((stage, "Vector", vector, f"Gather {label}", cursor, wait))
