@@ -169,8 +169,13 @@ def g64_fold(golden, ids, probs, outputs, local):
         valid = (expert >= 0) & (expert < WORLD * local)
         source = tokens[valid]
         partial[source, expert[valid] // local] += values[source, slots[valid, slot]]
-    codes, scales = golden.quantize_per_token_int8(partial, mode='combine')
-    peers = golden.dequantize_per_token_int8(codes, scales)
+    if golden is None:
+        scales = partial.abs().amax(dim=-1, keepdim=True) / 127.0
+        codes = (partial / scales.clamp_min(1e-30)).round().clamp(-127, 127)
+        peers = codes * scales
+    else:
+        codes, scales = golden.quantize_per_token_int8(partial, mode='combine')
+        peers = golden.dequantize_per_token_int8(codes, scales)
     folded = torch.zeros_like(peers[:, 0])
     for peer in range(WORLD):
         folded += peers[:, peer]

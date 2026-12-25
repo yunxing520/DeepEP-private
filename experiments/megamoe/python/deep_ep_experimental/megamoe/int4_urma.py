@@ -17,12 +17,15 @@ def symmetric_bytes(capacity, hidden, experts):
     # Direct short returns align the FP32 scale and next W4A8 packet independently.
     if hidden == 3840 and experts == 384:
         size += 28 * min(capacity, PACKET_MAX_BS) * 8
+        # The merged input carries four words per hit, including the scale.
+        size += 16 * capacity * 8 * 12
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
 
 class UrmaKernels(LiquidKernels):
     # Used by cross-checkout benchmark drivers to select the matching reference.
+    peer_fold = True
     packet_batch_sizes = range(1, PACKET_MAX_BS + 1)
 
     def __init__(self, *, fused=False, trace=False, group_k=256):
@@ -49,7 +52,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_route.restype = None
             self.lib.liquid_route_pack.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3
             self.lib.liquid_route_pack.restype = None
-            self.lib.liquid_route_pack_int8.argtypes = [*self.lib.liquid_route_pack.argtypes, ctypes.c_void_p, ctypes.c_int]
+            self.lib.liquid_route_pack_int8.argtypes = [*self.lib.liquid_route_pack.argtypes, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
             self.lib.liquid_route_pack_int8.restype = None
             self.lib.liquid_pack_dispatch.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3
             self.lib.liquid_pack_dispatch.restype = None
@@ -184,13 +187,13 @@ class UrmaPlan:
             # Each peer's scale slice starts with a 32-word route header.
             if send_in_pack:
                 dispatch_q = self.base + 4096 + 16 * experts * 4 + rank * slots * width
-                packed = None, scales.new_empty(slots + 16 * 32)
+                packed = None, scales.new_empty(4 * slots + 16 * 32)
             else:
                 packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
                 dispatch_q = packed[0].data_ptr()
             if route_pack:
                 pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
-                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
+                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank, buf.topk_weights.data_ptr())
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
                     data.data_ptr(), scales.data_ptr(), dispatch_q, packed[1].data_ptr(),
@@ -236,8 +239,8 @@ class UrmaPlan:
         # The fused large-batch map appends the common dispatch boundary.
         group_count = local + int(kernels.fused and not self.small)
         groups = torch.empty(group_count, device=self.device, dtype=torch.int64)
-        index = torch.empty(rows, device=self.device, dtype=torch.int32)
-        row_experts = torch.empty_like(index)
+        index = torch.empty(5 * rows if send_in_pack else rows, device=self.device, dtype=torch.int32)
+        row_experts = torch.empty_like(index[:rows])
         # Each map warp copies a single source/expert run. Longer hot runs
         # benefit from the row-parallel gather even on the standalone path.
         gather_in_map = kernels.fused and self.bs <= 8

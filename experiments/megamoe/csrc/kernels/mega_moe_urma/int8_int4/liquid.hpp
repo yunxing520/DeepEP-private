@@ -252,7 +252,7 @@ __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* 
 
 // Preserve compensated scale calculation for every row. Only the return
 // projection guarantees BF16-rounded inputs to the encoding step.
-template <bool bf16 = false, bool projection = false>
+template <bool bf16 = false, bool projection = false, bool peer = false>
 __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                   RegTensor<float>& maximum, MaskReg& mask, uint16_t vectors)
 {
@@ -268,9 +268,10 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     Muls(negative, scale, -1.0f, mask);
     MulAddDst(maximum, negative, divisor, mask);
     MulAddDst(scale, maximum, inverse127, mask);
+    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
+    if constexpr (peer) Maxs(scale, scale, 1.0e-30f, mask);
     Div(reciprocal, one, scale, mask);
     Muls(negative, scale, -1.0f, mask);
-    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
     if constexpr (bf16) {
         // With 8-bit significands m and f, a tie requires 254*f = odd*m*2^k.
         // Unless m == 254, the odd factor has to be 127, i.e. |x| = max/2.
@@ -416,11 +417,105 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
+// FC2 dots remain live until CombineReturn. A multi-hit token reads its
+// preceding FC2 rows only after the final expert for that token is ready.
+template <bool first>
+__simd_vf__ inline void AddExpert(__ubuf__ int32_t* dots, __ubuf__ float* channels,
+    __ubuf__ float* values, float scale, float weight)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t j = 0; j < 3840 / 64; ++j) {
+        RegTensor<float> value, prior;
+        Project(value, dots + j * 64, channels + j * 64, scale, mask);
+        Muls(value, value, weight, mask);
+        if constexpr (!first) {
+            LoadAlign(prior, values + j * 64);
+            Add(value, prior, value, mask);
+        }
+        StoreAlign(values + j * 64, value, mask);
+    }
+}
+
+__simd_vf__ inline void PackPeer(__ubuf__ float* values, __ubuf__ int8_t* out)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> peak;
+    Duplicate(peak, 0.0f);
+    for (uint16_t j = 0; j < 3840 / 64; ++j) {
+        RegTensor<float> value;
+        LoadAlign(value, values + j * 64);
+        Abs(value, value, mask);
+        Max(peak, peak, value, mask);
+    }
+    Encode<false, true, true>(values, out, reinterpret_cast<__ubuf__ float*>(out + 3840), peak, mask, 60);
+}
+
+__aicore__ inline void FoldRows(__gm__ int32_t* dot, __gm__ float* channels,
+    __gm__ float* rowScales, __gm__ int32_t* expertIds, __gm__ int8_t* codes,
+    __gm__ float* scales, __gm__ int32_t* index, int slots, int first, int limit)
+{
+    const int size = 16 * slots;
+    auto* weights = reinterpret_cast<__gm__ float*>(index + size);
+    auto* prior = index + 2 * size;
+    auto* packet = index + 3 * size;
+    auto* mapped = index + 4 * size;
+    constexpr int width = 3840;
+    GlobalTensor<int32_t> dots;
+    GlobalTensor<float> channel, resultScales;
+    GlobalTensor<int8_t> result;
+    dots.SetGlobalBuffer(dot);
+    channel.SetGlobalBuffer(channels);
+    result.SetGlobalBuffer(codes);
+    resultScales.SetGlobalBuffer(scales);
+    LocalTensor<int32_t> data(TPosition::VECCALC, 0, width);
+    LocalTensor<float> coeff(TPosition::VECCALC, 4 * width, width);
+    auto* values = reinterpret_cast<__ubuf__ float*>(8 * width);
+    LocalTensor<int8_t> out(TPosition::VECCALC, 12 * width, width + 32);
+    int cached = -1;
+    for (int row = first; row < limit; ++row) {
+        const int target = packet[row];
+        if (target < 0) continue;
+        int chain[8];
+        int count = 0;
+        int current = row;
+        do {
+            chain[count++] = current;
+            const int prev = prior[current];
+            current = prev < 0 ? -1 : mapped[prev];
+        } while (current >= 0 && count < 8);
+        for (int n = count - 1; n >= 0; --n) {
+            const int pos = chain[n];
+            const int expert = expertIds[pos];
+            DataCopy(data, dots[pos * width], width);
+            if (expert != cached) {
+                DataCopy(coeff, channel[expert * width], width);
+                cached = expert;
+            }
+            SetFlag<HardEvent::MTE2_V>(0);
+            WaitFlag<HardEvent::MTE2_V>(0);
+            auto* d = reinterpret_cast<__ubuf__ int32_t*>(data.GetPhyAddr());
+            auto* c = reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr());
+            if (n == count - 1) AddExpert<true>(d, c, values, rowScales[pos], weights[pos]);
+            else AddExpert<false>(d, c, values, rowScales[pos], weights[pos]);
+            SetFlag<HardEvent::V_MTE2>(0);
+            WaitFlag<HardEvent::V_MTE2>(0);
+            PipeBarrier<PIPE_V>();
+        }
+        PackPeer(values, reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()));
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        DataCopy(result[target * width], out, width);
+        DataCopyPad(resultScales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+        SetFlag<HardEvent::MTE3_V>(0);
+        WaitFlag<HardEvent::MTE3_V>(0);
+    }
+}
+
 template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
-    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum(),
+    int slots, int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum(),
     int expertIndex = -1 LIQUID_SAMPLE_PARAM)
 {
     const int first = begin + (end - begin) * worker / workers;
@@ -432,6 +527,11 @@ __aicore__ inline void ReturnRowsPipelined(
 #endif
     if (first == limit) {
         if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
+        return;
+    }
+    if (slots) {
+        if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
+        FoldRows(dot, channels, rowScales, expertIds, codes, scales, destinations, slots, first, limit);
         return;
     }
     constexpr int banks = 4;

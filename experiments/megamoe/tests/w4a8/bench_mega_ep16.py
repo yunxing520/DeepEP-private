@@ -129,7 +129,16 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             g64 = golden_y.cpu()
             expected = None
         else:
-            expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
+            if (getattr(buf._runtime.kernels, 'peer_fold', False) and buf._plan.hybrid
+                    and INPUT_MODE == 'int8' and GOLDEN_MODE != 'g64'):
+                # Preserve the caller's INT8 scales and FC1/FC2 arithmetic, and
+                # independently check the new peer order and INT8 quantization.
+                from ep16_reference import expert_outputs, g64_fold
+                fc2 = expert_outputs(x, ids[rank], *smooth, *cpu_weights)
+                golden = load_g64() if GOLDEN_MODE == 'both' else None
+                expected = g64_fold(golden, ids[rank], probs, fc2, local).repeat(1, h // 8)
+            else:
+                expected = reference(*inputs) if GOLDEN_MODE != 'g64' else None
             g64 = g64_reference(load_g64(), *inputs) if GOLDEN_MODE != 'legacy' else None
         if load == 'balanced':
             # Follow DC/Mega's prefetch-before-NOP order, using the benchmark's graph and clock kernels.
@@ -421,9 +430,12 @@ def publish(output, builds, trace, batches, loads, *, board=False):
         raise ValueError('Mixed Golden contracts in the same report')
     (mode, golden_hash), = contracts
     if mode != 'legacy':
-        rule = '按 G64 逐元素验收' if mode in ('g64', 'npu') else 'case3 已修正短批按 NPU G64 逐位验收；旧路径按 legacy 验收并另列 G64 差异'
+        rule = '按 G64 逐元素验收' if mode in ('g64', 'npu') else 'case3 已修正短批按 NPU G64 逐位验收；大包按对应分支参考验收并另列 G64 差异'
         lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、INT8 量化和升序 FP32 归并。'
                       f'小算子脚本 SHA-256 `{golden_hash}`。'])
+    if mode == 'both':
+        lines += ['', '合并通信路径按原有 FC2 数值和 Golden 的卡内加权、INT8 编码、按卡归并顺序验收。'
+                      '完整 G64 参考差异另列。']
     table = output / 'summary.csv'
     with table.open('w', newline='') as stream:
         csv.writer(stream).writerows(summary)
