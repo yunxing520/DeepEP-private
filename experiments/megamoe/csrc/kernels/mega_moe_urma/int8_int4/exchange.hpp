@@ -1709,10 +1709,10 @@ struct ReturnPeer {
         if (limit <= scalesSent) return;
         const auto epoch = ReadGmBypassDCache(LocalEpoch(base, peer));
         const uint64_t progress = (epoch << rowsProgressBits) | static_cast<uint32_t>(limit);
-        auto* data = reinterpret_cast<__gm__ uint8_t*>(scales + peer * w.slots + scalesSent);
-        const int offset = w.Return() + w.slots * w.width + (first + scalesSent) * 4;
+        auto* data = reinterpret_cast<__gm__ uint8_t*>(scales + 16 * (peer * w.slots + scalesSent));
+        const int offset = w.Return() + w.slots * w.width + (first + scalesSent) * 64;
         PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, rowsReady, progress,
-                                               offset, data, (limit - scalesSent) * 4);
+                                               offset, data, (limit - scalesSent) * 64);
         scalesSent = limit;
         window.Open(peer);
     }
@@ -1721,6 +1721,14 @@ struct ReturnPeer {
                                int limit, bool defer = false)
     {
         if (limit <= sent) return;
+#ifdef DEEPEP_TILE_REMOTE
+        if (w.merged) {
+            // The Cube's vector lane has already pushed the codes. Publish
+            // scales and completion only after all contributing writes drain.
+            sent = limit;
+            return;
+        }
+#endif
         const int src = peer * w.slots + sent;
         const int dst = first + sent;
         window.Push(base, w.Return() + dst * w.width,
@@ -1756,7 +1764,7 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
                                        w.merged ? static_cast<int>(groups[w.local] >> 32) - 1 : -1);
         }
         row_quant::ReturnRowsPipelined(dot, channels, rowScales, expertIds, codes, scales,
-            destinations, first, groups[w.local - 1], w.width, GetBlockIdx(), GetBlockNum(), -1);
+            destinations, w.merged, first, groups[w.local - 1], w.width, GetBlockIdx(), GetBlockNum(), -1);
         LIQUID_TRACE_MARK(2);
         SetFlag<HardEvent::S_MTE3>(6);
         WaitFlag<HardEvent::S_MTE3>(6);
@@ -1822,11 +1830,12 @@ struct ReturnRows {
     int width;
     int column;
     int length;
+    bool tiled = false;
 };
 
-// A queue entry holds eight Q rows, eight independently fetched FP32
-// scales (one 32-byte block each) and a contiguous row of TopK weights.
-constexpr int metaBytes = 9 * 32;
+// Reserve two 32-byte scale blocks per slot for fifteen N256 tiles and
+// one block for the eight TopK weights. Per-row inputs use the first half.
+constexpr int metaBytes = 17 * 32;
 
 __aicore__ inline int FetchContributions(const ReturnRows& src, int token, LocalTensor<int8_t> codes,
     int first, int last, __ubuf__ const int32_t* rows)
@@ -1834,7 +1843,7 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
     auto meta = codes[8 * src.length].ReinterpretCast<float>();
     GlobalTensor<float> weights;
     weights.SetGlobalBuffer(src.weights + token * 8);
-    DataCopy(meta[64], weights, 8);
+    DataCopy(meta[src.tiled ? 128 : 64], weights, 8);
     int active = 0;
     for (int s = first; s < last; ++s) {
         const int j = rows ? rows[s] : src.inverse[token * 8 + s];
@@ -1844,11 +1853,12 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
         GlobalTensor<int8_t> data;
         GlobalTensor<float> scale;
         data.SetGlobalBuffer((local ? src.localQ : src.remoteQ) + row * src.width + src.column);
-        scale.SetGlobalBuffer((local ? src.localScale : src.remoteScale) + row);
+        scale.SetGlobalBuffer((local ? src.localScale : src.remoteScale) + row * (src.tiled ? 16 : 1));
         // Packed return codes are consumed once per slot.
         if (rows) data.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopy(codes[s * src.length], data, src.length);
-        DataCopyPad(meta[s * 8], scale, {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
+        if (src.tiled) DataCopy(meta[s * 16], scale, 16);
+        else DataCopyPad(meta[s * 8], scale, {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
         active |= 1 << s;
     }
     return active;
@@ -1865,7 +1875,7 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
 #ifdef __DAV_C310_VEC__
 // Load each slot's scale and weight once for all channel vectors. BF16
 // rounding precedes weighting, so these two multipliers stay separate.
-template <bool masked, int first = 0, int last = 8>
+template <bool masked, int first = 0, int last = 8, bool tiled = false>
 __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width,
                                  __ubuf__ float* partial = nullptr)
 {
@@ -1876,8 +1886,8 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 #pragma unroll
     for (int s = first; s < last; ++s) {
         if (masked && !(active & (1 << s))) continue;
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
+        if constexpr (!tiled) LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + (tiled ? 128 : 64) + s);
     }
     // Flip the sign bit in each zero-extended byte. The FP32 mantissa
     // then represents 2^23 + 128 + signed_code exactly.
@@ -1896,6 +1906,8 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
             LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, codes + s * width + v * 64);
             Xor(decoded, reinterpret_cast<RegTensor<uint32_t>&>(packed), exponent, mask);
             Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
+            if constexpr (tiled)
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 16 + v / 4);
             Mul(value, value, scales[s], mask);
             row_quant::RoundBF16(value, mask);
             Mul(value, value, weights[s], mask);
@@ -1933,12 +1945,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         if (!gmm::ExpertStream(groups, w.local, w.merged)) {
             // If the third wave stopped inside an earlier expert, release
             // both notifications here, after the remaining scale writes.
-            const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-            auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots);
+            const int offset = w.Return() + w.slots * w.width + sender.first * 64;
+            auto* ratio = reinterpret_cast<__gm__ uint8_t*>(scales + sender.peer * w.slots * 16);
             const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
             const int sentScales = w.merged || early ? sender.sent : 0;
             sender.Post(base, w, codes, total, true);
-            sender.window.Push(base, offset + 4 * sentScales, ratio + 4 * sentScales, 4 * (total - sentScales), sender.peer);
+            sender.window.Push(base, offset + 64 * sentScales, ratio + 64 * sentScales, 64 * (total - sentScales), sender.peer);
             if (!early) PublishEpoch(base, w.rank, sender.peer, prefixReady);
             PublishEpoch(base, w.rank, sender.peer, returnSignal);
         }
@@ -1956,7 +1968,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     ReturnRows src{reinterpret_cast<__gm__ int8_t*>(inbox),
                    reinterpret_cast<__gm__ float*>(inbox + w.slots * width),
                    codes, scales, inverse, weights, begin, ends[(w.rank + 1) * w.local - 1],
-                   ends[w.Experts() - 1], w.rank * w.slots - begin, width, 0, width};
+                   ends[w.Experts() - 1], w.rank * w.slots - begin, width, 0, width, true};
     // AIVs take strided tokens, including a partial last round. Keep
     // TopK at eight independently of the number of tokens per AIV.
     constexpr int maxTokens = (maxSlots / 8 + blocks - 1) / blocks;
@@ -1964,7 +1976,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     constexpr int mapBytes = maxTokens * 8 * sizeof(int32_t);
     constexpr int partials = 2 * mapBytes + 16 * 32;
     constexpr int arena = partials + maxTokens * width * sizeof(float);
-    constexpr int bankBytes = 10 * width + 512;
+    constexpr int bankBytes = 10 * width + 576;
     constexpr int banks = 2;
     static_assert(arena + banks * bankBytes <= 248 * 1024);
     GlobalTensor<bfloat16_t> dst;
@@ -2136,7 +2148,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
-            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
+            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 576, width);
             WaitFlag<HardEvent::V_MTE2>(bank);
             const int mask = FetchContributions(src, token, codes, cut, complete ? 8 : earlySlots, rows + i * 8);
             SetFlag<HardEvent::MTE2_V>(bank);
@@ -2144,7 +2156,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
             auto* sum = partial + i * width;
             if (!complete) {
-                CombineRow<false, 0, earlySlots>(q, nullptr, mask, width, sum);
+                CombineRow<false, 0, earlySlots, true>(q, nullptr, mask, width, sum);
                 SetFlag<HardEvent::V_MTE2>(bank);
                 savedPrefixes |= bit;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2156,9 +2168,9 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
             if (cut) {
                 PipeBarrier<PIPE_V>();
-                CombineRow<false, earlySlots, 8>(q, yRow, mask, width, sum);
-            } else if (mask == 255) CombineRow<false>(q, yRow, mask, width);
-            else CombineRow<true>(q, yRow, mask, width);
+                CombineRow<false, earlySlots, 8, true>(q, yRow, mask, width, sum);
+            } else if (mask == 255) CombineRow<false, 0, 8, true>(q, yRow, mask, width);
+            else CombineRow<true, 0, 8, true>(q, yRow, mask, width);
             SetFlag<HardEvent::V_MTE2>(bank);
             SetFlag<HardEvent::V_MTE3>(bank);
             WaitFlag<HardEvent::V_MTE3>(bank);
@@ -2251,7 +2263,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
-            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
+            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 576, width);
             WaitFlag<HardEvent::V_MTE2>(bank);
             const int current = FetchContributions(src, token, codes, phase ? cut : 0, phase ? 8 : cut, rows + i * 8);
             SetFlag<HardEvent::MTE2_V>(bank);
@@ -2259,18 +2271,18 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
             auto* row = partial + i * width;
             if (!phase) {
-                CombineRow<false, 0, prefixSlots>(q, nullptr, current, width, row);
+                CombineRow<false, 0, prefixSlots, true>(q, nullptr, current, width, row);
                 SetFlag<HardEvent::V_MTE2>(bank);
                 continue;
             }
             WaitFlag<HardEvent::MTE3_V>(bank);
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
             if (cut) {
-                CombineRow<false, prefixSlots, 8>(q, yRow, current, width, row);
+                CombineRow<false, prefixSlots, 8, true>(q, yRow, current, width, row);
             } else if (current == 255) {
-                CombineRow<false>(q, yRow, current, width);
+                CombineRow<false, 0, 8, true>(q, yRow, current, width);
             } else {
-                CombineRow<true>(q, yRow, current, width);
+                CombineRow<true, 0, 8, true>(q, yRow, current, width);
             }
             SetFlag<HardEvent::V_MTE2>(bank);
             SetFlag<HardEvent::V_MTE3>(bank);
@@ -2666,7 +2678,7 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     auto* detail = Detail(trace, block) + returnOffset + (last - activationLane) * returnWords;
 #endif
     row_quant::ReturnRowsPipelined<false, true>(dot, channels, scales, expertIds, txQ, txS,
-        index, ends[expert - 1], ends[expert], width, lane < tailLanes ? lane : lane - tailLanes,
+        index, true, ends[expert - 1], ends[expert], width, lane < tailLanes ? lane : lane - tailLanes,
         lane < tailLanes ? tailLanes : blocks - peerOwners - tailLanes, expert LIQUID_SAMPLE_ARG(detail));
 #ifdef DEEPEP_LIQUID_TRACE
     asc_store_dev(markers + 2, asc_get_system_cycle());
@@ -2746,7 +2758,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                 const int begin = pos ? ReadGmBypassDCache(rowEnds + pos - 1) : 0;
                 const int end = ReadGmBypassDCache(rowEnds + pos);
                 row_quant::ReturnRowsPipelined<false, true>(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, begin, end, w.width, 0, 1, e
+                    index, true, begin, end, w.width, 0, 1, e
                     LIQUID_SAMPLE_ARG(Detail(trace, worker) + returnOffset + e * returnWords));
             }
             if (flush) {
@@ -2764,10 +2776,10 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                 const bool notify = e + 1 == notifyEnd || final;
                 sender.Post(base, w, txQ, limit, notify);
                 if (notify) {
-                    const int offset = w.Return() + w.slots * w.width + sender.first * 4;
-                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + peer * w.slots);
+                    const int offset = w.Return() + w.slots * w.width + sender.first * 64;
+                    auto* ratio = reinterpret_cast<__gm__ uint8_t*>(txS + peer * w.slots * 16);
                     const int prior = final ? ReadGmBypassDCache(sender.prefix + sender.begin + notifyEnd - 1) - sender.first : 0;
-                    sender.window.Push(base, offset + 4 * prior, ratio + 4 * prior, (limit - prior) * 4, peer);
+                    sender.window.Push(base, offset + 64 * prior, ratio + 64 * prior, (limit - prior) * 64, peer);
                     PublishEpoch(base, w.rank, peer, final ? returnSignal : prefixReady);
                     // The ordered notification advanced the SHMEM queue.
                     if (!final) sender.window.Open(peer);
@@ -3310,7 +3322,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
             if (split && previous == 1) {
                 row_quant::ReturnRowsPipelined<true>(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, cuts[1].row, splitRow, k, worker, workers);
+                    index, w.merged, cuts[1].row, splitRow, k, worker, workers);
                 LIQUID_TRACE_MARK(21);
                 asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
                 asc_sync_inter_wait(PIPE_S, packetFlag);
@@ -3325,10 +3337,10 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             const int producers = shareReturn && previous == sharedWave ? 2 * workers : workers;
             if (split && previous == 1) {
                 row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, splitRow, end, k, worker, producers);
+                    index, w.merged, splitRow, end, k, worker, producers);
             } else {
                 row_quant::ReturnRowsPipelined<true>(dot, downChannels, scales, expertIds, txQ, txS,
-                    index, previous == 1 ? splitRow : cuts[previous].row, end, k, worker, producers);
+                    index, w.merged, previous == 1 ? splitRow : cuts[previous].row, end, k, worker, producers);
             }
             LIQUID_TRACE_MARK(5 + 3 * previous);
             asc_sync_inter_arrive(PIPE_MTE3, sendFlag + previous);
@@ -3356,7 +3368,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
             asc_store_dev(last + 25, asc_get_system_cycle());
 #endif
             row_quant::ReturnRowsPipelined<true>(dot, downChannels, scales, expertIds, txQ, txS,
-                index, cuts[parts - 1].row, tailFrontier, k, worker, workers);
+                index, w.merged, cuts[parts - 1].row, tailFrontier, k, worker, workers);
 #ifdef DEEPEP_LIQUID_TRACE
             asc_store_dev(last + 26, asc_get_system_cycle());
 #endif
@@ -3392,11 +3404,27 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                   static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
+    uint32_t flushed = 0;
+    if (tileToUB && w.merged) {
+        up.flushed = reduce.flushed = &flushed;
+        reduce.index = index;
+        reduce.channels = downChannels;
+        reduce.rowScales = scales;
+        reduce.txQ = txQ;
+        reduce.txS = txS;
+#ifdef DEEPEP_TILE_REMOTE
+        reduce.base = base;
+        reduce.slots = w.slots;
+        reduce.rank = w.rank;
+        reduce.returnOffset = w.Return();
+        reduce.headers = reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(0, w.rank));
+#endif
+    }
     uint32_t sequence = 0;
     if (stream) {
         StreamGmm<banks>(up, reduce, ends, dot, sequence LIQUID_TRACE_ARG);
 #ifdef __DAV_C310_VEC__
-        FinishWeights<banks, true>(0, sequence * 2 LIQUID_SAMPLE_ARG(Detail(trace, worker)));
+        FinishWeights<banks, true>(flushed, sequence * 2 LIQUID_SAMPLE_ARG(Detail(trace, worker)));
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
         Tick(Detail(trace, worker) + sequence * 2);
 #endif
@@ -3460,7 +3488,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         }
     }
 #ifdef __DAV_C310_VEC__
-    FinishWeights<banks, true>(0, sequence * 2);
+    FinishWeights<banks, true>(flushed, sequence * 2);
 #endif
     CloseRing<banks, true>();
 #ifdef __DAV_C310_VEC__
@@ -3482,7 +3510,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
         asc_store_dev(helper + 1, asc_get_system_cycle());
 #endif
         row_quant::ReturnRowsPipelined(dot, downChannels, scales, expertIds, txQ, txS,
-            index, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers);
+            index, w.merged, cuts[sharedWave].row, cuts[sharedWave + 1].row, k, worker + workers, 2 * workers);
 #ifdef DEEPEP_LIQUID_TRACE
         asc_store_dev(helper + 2, asc_get_system_cycle());
 #endif

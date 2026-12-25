@@ -3,6 +3,9 @@
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
 #include "liquid_trace.hpp"
+#if defined(__NPU_DEVICE__) && defined(DEEPEP_TILE_REMOTE)
+#include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
+#endif
 
 namespace liquid256::gmm {
 constexpr uint32_t tile = 256;
@@ -369,6 +372,17 @@ struct Projection {
     uint32_t task;
     bool shortPrime = false;
     bool smallRank = false;
+    uint32_t* flushed = nullptr;
+    __gm__ int32_t* index = nullptr;
+    __gm__ float* channels = nullptr;
+    __gm__ float* rowScales = nullptr;
+    __gm__ int8_t* txQ = nullptr;
+    __gm__ float* txS = nullptr;
+    __gm__ uint8_t* base = nullptr;
+    int slots = 0;
+    int rank = 0;
+    int returnOffset = 0;
+    __gm__ int32_t* headers = nullptr;
 #ifdef DEEPEP_LIQUID_TRACE
     int issued = 0;
 #endif
@@ -505,6 +519,86 @@ __aicore__ inline int DownColumn(int expert, int lane)
     return (owners[expert] & bit) ? AscendC::GetBitCount<1>(owners[expert] & (bit - 1)) : -1;
 }
 
+// Reserve the high end of AIV0 UB above the INT4 weight ring. Each
+// sub-fragment contains complete rows of one N=256 output tile.
+// A separate Cube -> AIV0 event keeps the E22 release distinct from
+// the first E23 fragment. The reverse direction uses credit 15.
+constexpr int columnReady = 12;
+constexpr int fragmentRows = 48;
+constexpr int dotOffset = 168 * 1024;
+constexpr int codeOffset = dotOffset + fragmentRows * 256 * 4;
+constexpr int ratioOffset = codeOffset + fragmentRows * 256;
+constexpr int coeffOffset = ratioOffset + fragmentRows * 32;
+constexpr int scaleOffset = coeffOffset + 256 * 4;
+static_assert(4 * WeightLayout::inputBytes + 3 * halfBytes <= dotOffset);
+static_assert(scaleOffset + (fragmentRows + 8) * 4 <= 248 * 1024);
+
+#ifdef __DAV_C310_VEC__
+__simd_vf__ inline void QuantizeColumn(__ubuf__ int32_t* dot, __ubuf__ float* channels,
+    __ubuf__ float* inputScales, __ubuf__ int8_t* codes, __ubuf__ float* ratios, uint16_t rows)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t i = 0; i < rows; ++i) {
+        row_quant::EncodeTile(dot + i * 256, channels, inputScales[i], codes + i * 256,
+                              ratios + i * 8, mask);
+    }
+}
+
+__aicore__ inline void ReturnColumn(Projection& projection, int e, int col, int row, int m)
+{
+    LocalTensor<float> coeff(TPosition::VECCALC, coeffOffset, 256);
+    LocalTensor<float> inputScales(TPosition::VECCALC, scaleOffset, fragmentRows + 8);
+    LocalTensor<int8_t> encoded(TPosition::VECCALC, codeOffset, fragmentRows * 256);
+    LocalTensor<float> ratios(TPosition::VECCALC, ratioOffset, fragmentRows * 8);
+    GlobalTensor<float> factors, rowScales, scales;
+    factors.SetGlobalBuffer(projection.channels);
+    rowScales.SetGlobalBuffer(projection.rowScales);
+    scales.SetGlobalBuffer(projection.txS);
+    DataCopy(coeff, factors[e * 3840 + col * 256], 256);
+    for (int first = 0; first < m; first += fragmentRows) {
+        const int count = m - first < fragmentRows ? m - first : fragmentRows;
+        DataCopyPad(inputScales, rowScales[row + first], {1U, static_cast<uint32_t>(count * 4), 0U, 0U, 0U},
+                    {false, 0U, 0U, 0.0f});
+        SetFlag<HardEvent::MTE2_V>(6);
+        WaitFlag<HardEvent::MTE2_V>(6);
+        asc_sync_intra_wait(PIPE_V, columnReady);
+        QuantizeColumn(reinterpret_cast<__ubuf__ int32_t*>(dotOffset),
+            reinterpret_cast<__ubuf__ float*>(coeffOffset), reinterpret_cast<__ubuf__ float*>(scaleOffset),
+            reinterpret_cast<__ubuf__ int8_t*>(codeOffset), reinterpret_cast<__ubuf__ float*>(ratioOffset), count);
+        SetFlag<HardEvent::V_MTE3>(6);
+        WaitFlag<HardEvent::V_MTE3>(6);
+        for (int i = 0; i < count;) {
+            const uint32_t route = projection.index[row + first + i];
+            const int target = route & routeMask;
+            const int remaining = (route >> routeBits) & 16383;
+            const uint16_t run = remaining < count - i ? remaining : count - i;
+            GlobalTensor<int8_t> dst;
+#ifdef DEEPEP_TILE_REMOTE
+            const int peer = target / projection.slots;
+            if (peer == projection.rank) {
+                dst.SetGlobalBuffer(projection.txQ + target * 3840 + col * 256);
+            } else {
+                const int stripe = peer - (peer > projection.rank);
+                // Word 7 holds the original dispatch base in the source packet.
+                const int origin = ReadGmBypassDCache(projection.headers + stripe * (projection.slots + 32) + 7);
+                auto* remote = reinterpret_cast<__gm__ int8_t*>(aclshmem_ptr(projection.base, peer));
+                const int packet = target % projection.slots + origin;
+                dst.SetGlobalBuffer(remote + projection.returnOffset + packet * 3840 + col * 256);
+            }
+#else
+            dst.SetGlobalBuffer(projection.txQ + target * 3840 + col * 256);
+#endif
+            DataCopy(dst, encoded[i * 256], DataCopyParams{run, 8, 0, 112});
+            DataCopyPad(scales[target * 16 + col], ratios[i * 8], DataCopyExtParams{run, 4U, 0U, 60U, 0U});
+            i += run;
+        }
+        asc_sync_intra_arrive(PIPE_MTE3, tailFlag);
+        SetFlag<HardEvent::MTE3_MTE2>(6);
+        WaitFlag<HardEvent::MTE3_MTE2>(6);
+    }
+}
+#endif
+
 template <uint32_t banks, bool single, bool local = false>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot,
     int e, uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending, bool linear LIQUID_SAMPLE_PARAM)
@@ -559,6 +653,8 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         sequence += groups;
         return;
     }
+    if (tileToUB && projection.flushed && *projection.flushed > firstPending)
+        firstPending = *projection.flushed;
     const uint32_t firstHalf = sequence * halves;
     // A primed input is already in L1, with its original slot and sequence.
     const uint32_t skip = single && firstHalf == 0 && firstPending ? firstPending + ahead : 0;
@@ -573,6 +669,11 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         }
     }
     sequence += groups;
+    if (tileToUB && projection.index) {
+        FinishWeights<banks, single>(firstPending, sequence * halves LIQUID_SAMPLE_ARG(sample));
+        *projection.flushed = sequence * halves;
+        ReturnColumn(projection, e, col, row, m);
+    }
 #endif
 #ifdef __DAV_C310_CUBE__
     for (uint32_t g = 0; g < groups; ++g, ++sequence) {
@@ -595,6 +696,18 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     }
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
+    if (tileToUB && projection.index) {
+        for (int first = 0; first < m; first += fragmentRows) {
+            const int count = m - first < fragmentRows ? m - first : fragmentRows;
+            asc_copy_l0c2ub(reinterpret_cast<__ubuf__ int32_t*>(dotOffset),
+                reinterpret_cast<__cc__ int32_t*>(0) + first * 16, tile, count, tile, (m + 15) / 16 * 16, 0,
+                asc_dual_dst_mode::DUAL_DST_DISABLE, asc_unit_flag_mode::ENABLE_UPDATE,
+                asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+            asc_sync_intra_arrive(PIPE_FIX, PeerFlag(0, columnReady));
+            asc_sync_intra_wait(PIPE_FIX, PeerFlag(0, tailFlag));
+        }
+        return;
+    }
     const uint32_t stride = projection.stride;
     asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
         tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,

@@ -17,6 +17,8 @@ def symmetric_bytes(capacity, hidden, experts):
     # Direct short returns align the FP32 scale and next W4A8 packet independently.
     if hidden == 3840 and experts == 384:
         size += 28 * min(capacity, PACKET_MAX_BS) * 8
+        # Per-row N256 scale vector padded to two 32-byte blocks.
+        size += 60 * capacity * 8
     alignment = 2 << 20
     return (size + alignment - 1) // alignment * alignment
 
@@ -259,7 +261,8 @@ class UrmaPlan:
         if gather_in_mix or gather_in_map:
             # Outbound peer slots may alias still-live FC1 inputs in expert
             # order. Keep them separate until the final per-peer Quiet.
-            tx = torch.empty_like(rx_q), torch.empty_like(rx_s)
+            scale_count = 16 if send_in_pack else 1
+            tx = torch.empty_like(rx_q), rx_s.new_empty(rows * scale_count)
             intermediate = buf.intermediate_hidden
             qa = rx_q.new_empty((rows, intermediate))
             sa = torch.empty_like(rx_s)

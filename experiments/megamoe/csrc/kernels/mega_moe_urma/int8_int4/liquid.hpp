@@ -16,6 +16,13 @@ constexpr int blocks = 56;
 constexpr int firstReadExpert = 6;
 constexpr int firstRowsPerSource = 84;
 // A dispatch route's low half is the return address, including its source rank.
+// N256 return scales always travel with the codes. Choose whether the
+// owning Cube forwards its tile to AIV0 or the normal row epilogue reads GM.
+#ifdef DEEPEP_TILE_FIX_UB
+constexpr bool tileToUB = true;
+#else
+constexpr bool tileToUB = false;
+#endif
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;
 
@@ -416,11 +423,61 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
+// Each row of a Cube N tile has a separate scale. Keep the four
+// 64-element fragments live in registers through the local reduction.
+__simd_callee__ inline void EncodeTile(__ubuf__ int32_t* dots, __ubuf__ float* channel,
+    float rowScale, __ubuf__ int8_t* dst, __ubuf__ float* outScale, MaskReg& mask)
+{
+    RegTensor<float> values[4], magnitude, peak, scale, reciprocal, divisor, delta, neg;
+    Duplicate(peak, 1.0e-12f);
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        Project(values[v], dots + 64 * v, channel + 64 * v, rowScale, mask);
+        Abs(magnitude, values[v], mask);
+        Max(peak, peak, magnitude, mask);
+    }
+    ReduceMax(peak, peak, mask);
+    Duplicate(peak, peak, mask);
+    Duplicate(divisor, 127.0f);
+    Div(scale, peak, divisor, mask);
+    Muls(neg, scale, -1.0f, mask);
+    MulAddDst(peak, neg, divisor, mask);
+    Duplicate(delta, 1.0f / 127.0f);
+    MulAddDst(scale, peak, delta, mask);
+    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(outScale, scale, mask);
+    Duplicate(divisor, 1.0f);
+    Div(reciprocal, divisor, scale, mask);
+    Muls(neg, scale, -1.0f, mask);
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        RegTensor<float> ratio;
+        Mul(ratio, values[v], reciprocal, mask);
+        MulAddDst(values[v], ratio, neg, mask);
+        MulAddDst(ratio, values[v], reciprocal, mask);
+        RegTensor<int32_t> code;
+        Cast<int32_t, float, toInteger>(code, ratio, mask);
+        StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(dst + v * 64,
+            reinterpret_cast<RegTensor<int8_t>&>(code), mask);
+    }
+}
+
+__simd_vf__ inline void EncodeTileRow(__ubuf__ int32_t* dots, __ubuf__ float* channels,
+    float rowScale, __ubuf__ int8_t* dst)
+{
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    auto* scales = reinterpret_cast<__ubuf__ float*>(dst + 3840);
+    for (uint16_t j = 0; j < 15; ++j)
+        EncodeTile(dots + 256 * j, channels + 256 * j, rowScale, dst + 256 * j, scales + j, mask);
+    RegTensor<float> pad;
+    Duplicate(pad, 0.0f);
+    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales + 15, pad, mask);
+}
+
 template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* destinations,
-    int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum(),
+    bool tiled, int begin, int end, int width, int worker = GetBlockIdx(), int workers = GetBlockNum(),
     int expertIndex = -1 LIQUID_SAMPLE_PARAM)
 {
     const int first = begin + (end - begin) * worker / workers;
@@ -430,13 +487,13 @@ __aicore__ inline void ReturnRowsPipelined(
         asc_store_dev(sample + 2, static_cast<int64_t>(limit - first));
     }
 #endif
-    if (first == limit) {
+    if ((tileToUB && tiled) || first == limit) {
         if constexpr (ahead) WaitFlag<HardEvent::MTE2_S>(7);
         return;
     }
     constexpr int banks = 4;
     constexpr int vectorBytes = 4096 * sizeof(int32_t);
-    constexpr int bankBytes = 2 * vectorBytes + 4096 + 32;
+    constexpr int bankBytes = 2 * vectorBytes + 4096 + 64;
     static_assert(banks * bankBytes + vectorBytes <= 248 * 1024);
     auto* scratch = reinterpret_cast<__ubuf__ float*>(banks * bankBytes);
     GlobalTensor<int32_t> gDot;
@@ -473,7 +530,7 @@ __aicore__ inline void ReturnRowsPipelined(
                 }
             }
             const int target = destinations[source] & routeMask;
-            LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
+            LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 64);
             auto* q = reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr());
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             auto* record = sample ? sample + 4 + (source - first) : nullptr;
@@ -487,9 +544,11 @@ __aicore__ inline void ReturnRowsPipelined(
             if (probe) FinishVector();
             const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
-            ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
-                reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
+            auto* d = reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr());
+            auto* c = reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr());
+            if (tiled) EncodeTileRow(d, c, rowScales[source], q);
+            else ProjectRow<Return>(d, c, nullptr, scratch, q, reinterpret_cast<__ubuf__ float*>(q + width),
+                                    rowScales[source], width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             if (probe) FinishVector();
             if (record) RecordIssue(record, issuedAt);
@@ -498,7 +557,8 @@ __aicore__ inline void ReturnRowsPipelined(
             SetFlag<HardEvent::V_MTE3>(bank);
             WaitFlag<HardEvent::V_MTE3>(bank);
             DataCopy(gCodes[target * width], out, width);
-            DataCopyPad(gScales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
+            if (tiled) DataCopy(gScales[target * 16], out[width].ReinterpretCast<float>(), 16);
+            else DataCopyPad(gScales[target], out[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
             SetFlag<HardEvent::MTE3_V>(bank);
         }
         if (row < limit) {

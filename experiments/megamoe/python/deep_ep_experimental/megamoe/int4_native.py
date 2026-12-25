@@ -36,6 +36,15 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
         flags.append("-DDEEPEP_LIQUID_TRACE=1")
         if TRACE_DETAIL:
             flags.append("-DDEEPEP_LIQUID_TRACE_DETAIL=1")
+    if fused and urma:
+        # Build each variant separately. The flags also key the shared library cache.
+        mode = os.getenv("DEEPEP_MEGAMOE_TILE_RETURN", "gm")
+        if mode not in ("gm", "ub", "mte"):
+            raise ValueError("DEEPEP_MEGAMOE_TILE_RETURN must be gm, ub or mte")
+        if mode != "gm":
+            flags.append("-DDEEPEP_TILE_FIX_UB=1")
+        if mode == "mte":
+            flags.append("-DDEEPEP_TILE_REMOTE=1")
     if fused:
         flags.append("-DDEEPEP_LIQUID_STATIC=1")
         source_headers.append(header.with_name("liquid_gmm.hpp"))
