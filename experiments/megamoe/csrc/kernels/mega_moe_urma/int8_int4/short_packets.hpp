@@ -9,6 +9,7 @@
 #include "exchange.hpp"
 
 namespace liquid256 {
+// 按 G64 短包约定将输入转换为 INT8 及逐 token 比例。
 extern "C" void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows,
                                          int width LIQUID_TRACE_HOST_PARAM)
 {
@@ -22,6 +23,7 @@ extern "C" void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smo
 template <int bs>
 using MapId = std::conditional_t<(bs > 10), int16_t, int32_t>;
 
+// 将短批专家编号压缩到 16 位，让索引及统计表一同放入 SIMT 可用的 UB。
 __simd_vf__ inline void PackMapIds(__ubuf__ int32_t* src, __ubuf__ int16_t* dst, uint16_t vectors)
 {
     using namespace AscendC::Reg;
@@ -33,6 +35,7 @@ __simd_vf__ inline void PackMapIds(__ubuf__ int32_t* src, __ubuf__ int16_t* dst,
     }
 }
 
+// 按路由槽位分摊建表工作，防止大量 token 命中同一专家时集中到少数核。
 template <int bs>
 __simt_callee__ inline void SlotMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inbox, __gm__ int64_t* ends,
                                     __gm__ int32_t* map, __gm__ int32_t* experts, __gm__ int32_t* stats,
@@ -82,6 +85,7 @@ __simt_callee__ inline void SlotMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inb
     }
 }
 
+// 为本卡每个专家并行收集命中槽位，构造连续的投影输入和回传映射。
 template <int bs>
 __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inbox, __gm__ int64_t* ends,
                                       __gm__ int32_t* map, __gm__ int32_t* experts, __gm__ int32_t* stats,
@@ -149,6 +153,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
     }
 }
 
+// 统计本卡短包命中量，在按专家建表和按槽位建表之间选择。
 template <int bs>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inbox,
                                                                   __gm__ int64_t* ends, __gm__ int32_t* map,
@@ -180,6 +185,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ MapId
 #endif
 
 #ifdef __DAV_C310_VEC__
+// 直接向对称区写入轮次并等待对端确认，防止跨轮读取旧包。
 __aicore__ inline void DirectEpoch(__gm__ uint8_t* base, int rank, int peer)
 {
     auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * signalStride);
@@ -191,6 +197,7 @@ __aicore__ inline void DirectEpoch(__gm__ uint8_t* base, int rank, int peer)
     WriteGmBypassDCache(epoch, seq);
 }
 #endif
+// 把短批激活、专家编号、路由权重和比例打成一包，使接收卡能自行选出本地行。
 template <int bs, typename Id>
 __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__ int8_t* x, __gm__ float* scale,
                                   __gm__ int64_t* ends, __gm__ int32_t* map, __gm__ int32_t* expert,
@@ -304,6 +311,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
 #ifdef __DAV_C310_VEC__
 // Match the two explicit FP32 products, BF16 projection rounding and
 // separately rounded TopK weighting of the W4A8 G64 reference.
+// 还原 FC2 点积并按 BF16 舍入，再应用路由权重生成本卡贡献。
 template <bool first>
 __simd_vf__ inline void WeightedFC2(__ubuf__ int32_t* dots, __ubuf__ float* coeff, __ubuf__ float* values, float scale,
                                     float weight)
@@ -329,6 +337,7 @@ __simd_vf__ inline void WeightedFC2(__ubuf__ int32_t* dots, __ubuf__ float* coef
 }
 
 using namespace AscendC::Reg;
+// 用加权结果的峰值计算比例，把 INT8 行和比例写入同一回传包。
 __simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8_t* packet, RegTensor<float>& peak,
                                            MaskReg& m)
 {
@@ -356,6 +365,7 @@ __simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8
         StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(packet + 64 * v, reinterpret_cast<RegTensor<int8_t>&>(code), m);
     }
 }
+// 对本卡多个专家合并后的贡献做一次行量化，生成目标 token 的回传包。
 __simd_vf__ inline void EncodePeer(__ubuf__ float* values, __ubuf__ int8_t* packet)
 {
     using namespace AscendC::Reg;
@@ -371,6 +381,7 @@ __simd_vf__ inline void EncodePeer(__ubuf__ float* values, __ubuf__ int8_t* pack
     StorePeerCodes(values, packet, peak, m);
 }
 
+// 对仅命中一个本地专家的 token 直接加权并编码，省去多专家归并。
 __simd_vf__ inline void SinglePeer(__ubuf__ int32_t* dots, __ubuf__ float* ch, __ubuf__ float* values,
                                    __ubuf__ int8_t* packet, float scale, float weight)
 {
@@ -398,6 +409,7 @@ __simd_vf__ inline void SinglePeer(__ubuf__ int32_t* dots, __ubuf__ float* ch, _
 
 // kind=0: pool all return packets; kind=1: early singleton packets owned by
 // this expert; kind=2: the deferred multi-expert packets after the local join.
+// 按源卡组织回传，允许单命中行先发送，多命中行等本卡各专家结果齐备后发送。
 template <int bs, int kind = 0>
 __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t* map, __gm__ int32_t* dots,
                                     __gm__ float* coeffs, __gm__ float* scales, int rows, int lane, int start = 0,
@@ -500,6 +512,7 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
 }
 
 // Packets have already been weighted and quantized once per destination rank.
+// 在源卡按固定卡序反量化并累加各目标卡的加权结果。
 __simd_vf__ inline void FoldPeers(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int count, int width)
 {
     using namespace AscendC::Reg;
@@ -531,6 +544,7 @@ __simd_vf__ inline void FoldPeers(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* d
 }
 #endif
 
+// 按 token 和通道分配短包规约任务，将各卡的贡献合成为最终输出。
 template <typename Id>
 __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm__ bfloat16_t* y, Wire w,
                                       int block LIQUID_TRACE_PARAM)
@@ -607,6 +621,7 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm
 
 namespace liquid256::gmm {
 #ifdef __DAV_C310_VEC__
+// 将本核负责的 FC1 结果转换为门控激活和 FC2 所需的量化行。
 __aicore__ inline void OwnerActivation(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* sx,
                                        __gm__ float* smooth, __gm__ int8_t* q, __gm__ float* sf, int e, int begin,
                                        int end)
@@ -651,6 +666,7 @@ __aicore__ inline void OwnerActivation(__gm__ int32_t* dot, __gm__ float* channe
 }
 #endif
 
+// 在短批逐专家路径中协调两层投影、激活处理和回传任务。
 template <int bs, int banks>
 __aicore__ inline void OwnerBody(__gm__ int8_t* x, __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ int64_t* ends,
                                  __gm__ int32_t* dot, __gm__ float* c1, __gm__ float* sx, __gm__ int32_t* experts,
@@ -722,6 +738,7 @@ __aicore__ inline void OwnerBody(__gm__ int8_t* x, __gm__ uint8_t* w1, __gm__ ui
 #endif
 }
 
+// 组织短批分发、接收端建表、专家计算和卡内加权归并，返回后按卡序规约。
 template <int bs, typename Id>
 __schedmode__(1) __global__ __aicore__
     void LiquidRouteShortPeerFold(__gm__ int8_t* rx, __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ int64_t* ends,
@@ -794,6 +811,7 @@ __schedmode__(1) __global__ __aicore__
 #endif
 #endif
 }
+// 根据实际短批大小选择设备模板，确保只处理有效 token。
 extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint8_t* p1, int64_t* ends, int32_t* dot,
                                      float* c1, float* sx, int32_t* experts, float* smooth, int8_t* qa, float* sa,
                                      int32_t* completion, uint8_t* base, int8_t* input, float* inputScale,

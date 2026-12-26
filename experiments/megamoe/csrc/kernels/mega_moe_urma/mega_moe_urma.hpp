@@ -27,6 +27,7 @@ using namespace AscendC;
 constexpr uint32_t kCommunicationSignalOffset = kPackUbBase + kPackUbBytes;
 static_assert(kCommunicationSignalOffset % 32U == 0U);
 
+// 记录本卡核间同步所占的时间。
 __aicore__ inline void TraceLocalSync(Timer& timer, uint32_t stage)
 {
     TraceMeta meta;
@@ -44,6 +45,7 @@ __aicore__ inline void TraceLocalSync(Timer& timer, uint32_t stage)
 // receive/return consumers finished at the prior local join, and this call's
 // counter resets completed before the first local route join. Self pack and remote
 // PUTs address disjoint source intervals in receive storage.
+// 通知对应的远端发送方，本卡已允许写入本轮接收区域。
 template <class S>
 __aicore__ inline void PublishPeerStart(const Arguments& args, uint32_t owner, Timer& timer)
 {
@@ -59,6 +61,7 @@ __aicore__ inline void PublishPeerStart(const Arguments& args, uint32_t owner, T
     timer.End(Phase::Barrier);
 }
 
+// 在计算任务前后采集阶段时间。
 template <class S>
 __aicore__ inline void RunProfiledCompute(const Arguments& args, uint32_t block, Timer& timer)
 {
@@ -75,6 +78,7 @@ __aicore__ inline void RunProfiledCompute(const Arguments& args, uint32_t block,
     }
 }
 
+// 组织路由专家的分发、两层投影、回传和规约。
 template <class S>
 __aicore__ inline void ProcessRouted(Arguments& args)
 {
@@ -159,6 +163,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(originalOverflow);
 }
 
+// 按依赖顺序执行共享专家的投影和激活。
 template <class S, class T>
 __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T& timer, Timer& routeTimer,
                                                 bool decoupledShared = false)
@@ -192,6 +197,7 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
     RunSharedGmm<S, false>(a, block, timer);
 }
 
+// 调度共享专家并将结果交给最终归并。
 template <class S>
 __aicore__ inline void ProcessShared(Arguments& a)
 {

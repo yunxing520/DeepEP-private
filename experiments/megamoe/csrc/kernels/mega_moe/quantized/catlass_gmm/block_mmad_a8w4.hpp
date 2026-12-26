@@ -165,6 +165,7 @@ public:
     // to the initial state. if tow blockmmad instances need to be consecutively invoked at the kernel layer,
     // RestoreStatus() must be inserted between them.
     CATLASS_DEVICE
+    // 恢复矩阵计算前保存的硬件状态。
     void RestoreStatus()
     {
         for (uint32_t i = 0; i < L1A_STAGES; ++i) {
@@ -181,6 +182,7 @@ public:
 
     /// Construct
     CATLASS_DEVICE
+    // 为优化版 A8W4 乘加配置片上流水。
     MegaMoeOptimizedBlockMmadA8W4(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0, bool activate = true)
     {
         // L1: A[0,192KiB), B[192,448KiB), SA[448,480KiB), SB[480,512KiB).
@@ -247,6 +249,7 @@ public:
     // Buffer views/event IDs are initialized once; stages sharing this hardware
     // still acquire/release the event tokens at each problem boundary.
     CATLASS_DEVICE
+    // 启用当前分块的流水资源并准备首次读写。
     void Activate()
     {
         if (active_) {
@@ -284,6 +287,7 @@ public:
     // 调用者保证 next 不持有硬件资源；只交接同一物理布局的游标，不重新投放 credit。
     // 已发出的 DMA/MMAD/FIX 仍由原事件依赖保护，next 从准确的下一槽继续。
     CATLASS_DEVICE
+    // 向下一计算对象移交在途缓冲区和事件。
     void MovePipelineTo(MegaMoeOptimizedBlockMmadA8W4& next)
     {
         static_assert(ENABLE_UNIT_FLAG && L0C_STAGES == 1 && !ENABLE_L1_RESIDENT && !HAS_BIAS,
@@ -300,6 +304,7 @@ public:
     }
 
     CATLASS_DEVICE
+    // 回收流水事件，使同一组片上资源可交给下个任务。
     void Deactivate()
     {
         if (!active_) {
@@ -333,6 +338,7 @@ public:
     }
 
     CATLASS_DEVICE
+    // 回收优化版乘加流水占用的事件。
     ~MegaMoeOptimizedBlockMmadA8W4()
     {
         Deactivate();
@@ -676,6 +682,7 @@ protected:
         }
     }
 
+    // 为左矩阵尾块准备 L1 补零区。
     template <class TensorL1, class Shape>
     CATLASS_DEVICE void InitZeroInL1A(TensorL1& tensorL1, Shape actualShape)
     {
@@ -710,6 +717,7 @@ protected:
         }
     }
 
+    // 为右矩阵尾块准备 L1 补零区。
     template <class TensorL1, class Shape>
     CATLASS_DEVICE void InitZeroInL1B(TensorL1& tensorL1, Shape actualShape)
     {

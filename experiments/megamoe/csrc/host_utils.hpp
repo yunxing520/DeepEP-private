@@ -21,18 +21,21 @@ struct PlatformInfo {
     uint32_t system_workspace;
 };
 
+// 向上取整计算覆盖全部元素所需的分块数。
 template <typename T, typename U>
 constexpr auto CeilDiv(T value, U divisor)
 {
     return (value + divisor - 1) / divisor;
 }
 
+// 将长度向上补齐到指定的对齐边界。
 template <typename T, typename U>
 constexpr auto AlignUp(T value, U alignment)
 {
     return CeilDiv(value, alignment) * alignment;
 }
 
+// 获取设备平台信息，供主机确定可用核数和分块配置。
 inline PlatformInfo GetPlatformInfo()
 {
     auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
@@ -46,12 +49,14 @@ inline PlatformInfo GetPlatformInfo()
             platform->GetLibApiWorkSpaceSize()};
 }
 
+// 检查张量位于 NPU 且连续，保证内核能按线性偏移访问。
 inline void CheckNpuContiguous(const torch::Tensor& tensor, const char* name)
 {
     TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1, name, " must be an NPU tensor");
     TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
+// 校验输入张量是否满足内核的类型与布局约定。
 inline void CheckTensor(const torch::Tensor& t, int64_t dims, const char* name)
 {
     TORCH_CHECK(t.defined(), name, " must be defined");

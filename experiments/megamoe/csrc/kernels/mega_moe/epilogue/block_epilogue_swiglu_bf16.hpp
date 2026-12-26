@@ -44,6 +44,7 @@ struct NoSavedGateUpQuant {
 template <typename L0TileShape_, typename TopkWeightT = bfloat16_t, bool QuantizedSave = false>
 class BlockEpilogueSwigluForwardBF16 {
 public:
+    // 绑定后处理阶段使用的计时器。
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -92,6 +93,7 @@ public:
     using BlockCoord = AscendC::Coord<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
     using ProblemShape = AscendC::Shape<int64_t, int64_t, int64_t, int64_t>;
 
+    // 绑定门控投影的输入、激活输出和训练保存区。
     __aicore__ inline void Init(Params const& params)
     {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -99,6 +101,7 @@ public:
         }
     }
 
+    // 切换当前处理区间的全局张量地址。
     __aicore__ inline void UpdateGlobalAddr(const BlockCoord& baseOffset)
     {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -113,11 +116,13 @@ public:
         }
     }
 
+    // 切换到下一组矩阵时更新形状与偏移。
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
     {
         outputN_ = Get<1>(problemShape);
     }
 
+    // 在当前分块上计算 BF16 门控激活并按训练模式保存中间值。
     __aicore__ inline void Run(const BlockShape& blockShape, const BlockCoord& blockCoord)
     {
         if constexpr (g_coreType != AscendC::AIV) {
@@ -150,6 +155,7 @@ public:
         AscendC::AtomicAdd(groupFlagListGmAddr_ + tileRow / params_.baseM, 1);
     }
 
+    // 读取计算激活所需的原始投影块。
     __aicore__ inline void LoadRawTile(GM_ADDR gate, GM_ADDR up, uint64_t expertOffset, uint16_t mSize, uint16_t nSize)
     {
         AscendC::GlobalTensor<bfloat16_t> rawGate, rawUp;
@@ -166,6 +172,7 @@ public:
         AscendC::SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
+    // 将反向依赖的前向行写入保存区。
     template <uint32_t Mode>
     __aicore__ inline void SaveRows(uint32_t row, uint16_t rows, uint16_t cols, uint64_t dst)
     {
@@ -287,6 +294,7 @@ private:
         }
     }
 
+    // 直接使用当前分块中的 gate 和 up 计算 SwiGLU。
     __aicore__ inline void ComputeSwigluDirect(uint16_t mSize, uint16_t nSize, uint32_t tileRow)
     {
         constexpr uint16_t lanes = 256 / sizeof(float);

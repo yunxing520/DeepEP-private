@@ -21,6 +21,7 @@ constexpr int routeMask = (1 << routeBits) - 1;
 
 // One thread expands two K values. Each product plus offset fits a
 // byte by the checkpoint invariant, so the low byte cannot carry into the high.
+// 拆开一个字节中的两个 INT4 值，用分组步长和偏移恢复相邻的两个 INT8 权重。
 __simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
                                        __gm__ uint16_t* matrix, int j, int groups)
 {
@@ -43,6 +44,7 @@ __simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ cons
     }
 }
 
+// 按分组参数展开指定专家的压缩权重，稀疏模式跳过没有输入行的专家。
 template <bool sparse>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Decode(
     __gm__ const uint8_t* packed, __gm__ const uint8_t* params, __gm__ uint16_t* matrix,
@@ -65,6 +67,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Decode(
 
 enum Stage { Input, Activation, Return };
 
+// 依据量化阶段读取平滑输入、SwiGLU 激活或 FC2 投影值，统一各路径的舍入位置。
 template <int stage>
 __simt_callee__ inline float ReadValue(
     __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
@@ -91,12 +94,14 @@ __simt_callee__ inline float ReadValue(
     }
 }
 
+// 用行绝对最大值计算 INT8 反量化比例，并补偿除以 127 的舍入误差。
 __simt_callee__ inline float RowScale(float maximum)
 {
     const float approx = maximum / 127.0f;
     return Simt::Fma(Simt::Fma(-approx, 127.0f, maximum), 1.0f / 127.0f, approx);
 }
 
+// 将浮点值映射到 INT8，修正接近半整数时倒数乘法带来的舍入偏差。
 __simt_callee__ inline int8_t RowCode(float value, float scale, float reciprocal)
 {
     // Correct reciprocal lowering before RNE, including exact half-code ties.
@@ -106,6 +111,7 @@ __simt_callee__ inline int8_t RowCode(float value, float scale, float reciprocal
     return static_cast<int8_t>(Simt::Max(-127.0f, Simt::Min(127.0f, code)));
 }
 
+// 按行归约绝对最大值，生成 INT8 编码及对应的 FP32 比例。
 template <int stage>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Quant(
     __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
@@ -137,6 +143,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Quant(
 #ifdef DEEPEP_LIQUID_STATIC
 // Eight warps jointly quantize a row. Keep the rounded activation in registers
 // until the per-token maximum is known. Every warp runs both barriers.
+// 让多个 warp 协作量化同一行，在寄存器中保留中间值以复用峰值归约结果。
 template <int stage, int width, bool g64Dispatch = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
     __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
@@ -187,6 +194,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
 
 // Match the host stub's BF16 pointer type so Bisheng resolves the device symbol.
 // QuantRow still takes a read-only input.
+// 将行任务分给各向量核，调用对应阶段和宽度的量化程序。
 template <int stage, int width, bool g64Dispatch = false>
 __global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const int32_t* dot,
                                           __gm__ const float* channels, __gm__ const float* rowScales,
@@ -204,6 +212,7 @@ __global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const
 #endif
 }
 
+// 按矩阵宽度选择静态量化内核，输出每行的编码和比例。
 extern "C" void liquid_static_quant(void* stream, bfloat16_t* x, float* smooth,
                                     int8_t* q, float* s, int rows, int width LIQUID_TRACE_HOST_PARAM)
 {
@@ -224,6 +233,7 @@ constexpr CastTrait toBf16 = {RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::Z
 constexpr CastTrait fromBf16 = {RegLayout::ZERO, SatMode::UNKNOWN, MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
 constexpr CastTrait toInteger = {RegLayout::UNKNOWN, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
 
+// 将寄存器中的 FP32 值舍入到 BF16 精度，供后续计算复现投影的舍入边界。
 __simd_callee__ inline void RoundBF16(RegTensor<float>& v, MaskReg& mask)
 {
     RegTensor<bfloat16_t> rounded;
@@ -231,6 +241,7 @@ __simd_callee__ inline void RoundBF16(RegTensor<float>& v, MaskReg& mask)
     Cast<float, bfloat16_t, fromBf16>(v, rounded, mask);
 }
 
+// 把 INT32 点积与行比例、通道比例相乘，再将结果舍入到 BF16 精度。
 template <bool official = false>
 __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* dots, __ubuf__ float* channels,
                                     float scale, MaskReg& mask)
@@ -252,6 +263,7 @@ __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* 
 
 // Preserve compensated scale calculation for every row. Only the return
 // projection guarantees BF16-rounded inputs to the encoding step.
+// 将一行向量按峰值编码为 INT8，同步保存解码所需的比例。
 template <bool bf16 = false, bool projection = false>
 __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                   RegTensor<float>& maximum, MaskReg& mask, uint16_t vectors)
@@ -324,6 +336,7 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
 
 // Golden dispatch quantizes x * (127 / peak), not x / (peak / 127).
 // The rounded FP32 inverse matters for exactly half-integral INT8 codes.
+// 使用与 golden 一致的乘法顺序量化分发输入，减少临界值的编码差异。
 __simd_callee__ inline void EncodeDispatch(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                            RegTensor<float>& peak, MaskReg& m, uint16_t vectors)
 {
@@ -361,6 +374,7 @@ __simd_callee__ inline void EncodeDispatch(__ubuf__ float* values, __ubuf__ int8
         StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(codes + j * 64, reinterpret_cast<RegTensor<int8_t>&>(q), m);
     }
 }
+// 将单行点积还原为投影值，按所在层完成门控激活或回传编码。
 template <int stage, bool official = false>
 __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* channels, __ubuf__ float* smooth,
                                    __ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
@@ -405,6 +419,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
 }
 #endif
 
+// 将指定行的 INT32 点积搬入 UB，供向量核做投影后处理。
 __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
                                const GlobalTensor<int32_t>& gDot, int row, int inputWidth, int rowStride)
 {
@@ -416,6 +431,7 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs,
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
+// 轮换 UB 缓冲区，让 FC2 点积搬入、逐行量化和按回传地址写出相互重叠。
 template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
@@ -521,6 +537,7 @@ __aicore__ inline void ReturnRowsPipelined(
 // Each expert is split across at least 12 lanes on the streamed path.
 // Prefetch the next channel vector on the same MTE2 pipe as this
 // expert's dot rows. The first MTE2_V of its successor covers both.
+// 处理当前核负责的专家行段，恢复 gate 和 up 后执行 SwiGLU 并量化成 FC2 输入。
 __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channels,
     __gm__ float* rowScales, __gm__ float* smooth, __gm__ int8_t* codes,
     __gm__ float* scales, int begin, int end, int worker, int workers, int expert,
@@ -621,6 +638,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
 }
 
 // Split expert-major rows into contiguous stripes to reuse channel multipliers.
+// 按专家连续行分配投影后处理任务，在相邻行之间复用通道比例。
 template <int stage, bool ahead = false, bool official = false>
 __aicore__ inline void ProjectRows(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
@@ -722,6 +740,7 @@ __aicore__ inline void ProjectRows(
 }
 #endif
 
+// 对分组矩阵乘的输出执行向量后处理，生成下一层或回传所需的量化行。
 template <int stage>
 __global__ __aicore__ void LiquidProjection(
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
@@ -737,6 +756,7 @@ __global__ __aicore__ void LiquidProjection(
 }
 }  // namespace row_quant
 
+// 根据层次和宽度提交静态投影后处理内核。
 extern "C" void liquid_static_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
     int32_t* expertIds, int64_t* ends, float* smooth, int8_t* q, float* s, int32_t* destinations,
     int local, int width, int largeBatch LIQUID_TRACE_HOST_PARAM)
@@ -763,6 +783,7 @@ extern "C" void liquid_static_epilogue(void* stream, int32_t* dot, float* channe
 }
 #endif
 
+// 按输出通道分工，按原始 TopK 顺序累加反量化后的专家贡献。
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Reduce(
     __gm__ const int8_t* codes, __gm__ const float* scales, __gm__ const float* weights,
     __gm__ bfloat16_t* output, int rows, int width)
@@ -783,6 +804,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Reduce(
     }
 }
 
+// 分配权重解码工作，根据是否有专家边界选择完整或稀疏展开。
 extern "C" __global__ __aicore__ void DecodeKernel(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
                                         __gm__ uint16_t* matrix, __gm__ const int64_t* ends,
                                         int pairs, int groups, int experts)
@@ -797,6 +819,7 @@ extern "C" __global__ __aicore__ void DecodeKernel(__gm__ const uint8_t* packed,
 #endif
 }
 
+// 为输入行启动 SIMT 量化，写出量化值和逐行比例。
 extern "C" __global__ __aicore__ void QuantKernel(__gm__ const bfloat16_t* x, __gm__ const float* smooth,
                                        __gm__ int8_t* q, __gm__ float* s, int rows, int width)
 {
@@ -810,6 +833,7 @@ extern "C" __global__ __aicore__ void QuantKernel(__gm__ const bfloat16_t* x, __
 #endif
 }
 
+// 根据投影阶段选择 SIMT 后处理逻辑，将点积转换为下游量化输入。
 extern "C" __global__ __aicore__ void LiquidEpilogue(
     __gm__ const int32_t* dot, __gm__ const float* channels, __gm__ const float* rowScales,
     __gm__ const int32_t* expertIds, __gm__ const int64_t* ends, __gm__ const float* smooth,
@@ -828,6 +852,7 @@ extern "C" __global__ __aicore__ void LiquidEpilogue(
 #endif
 }
 
+// 在多个向量核上并行归并 TopK 结果，写出最终 BF16 激活。
 extern "C" __global__ __aicore__ void ReduceKernel(__gm__ const int8_t* q, __gm__ const float* s,
                                         __gm__ const float* weights, __gm__ bfloat16_t* y, int rows, int width)
 {
@@ -838,22 +863,26 @@ extern "C" __global__ __aicore__ void ReduceKernel(__gm__ const int8_t* q, __gm_
 }
 }  // namespace liquid256
 
+// 提交 INT4 权重解码任务，可按有效专家边界跳过空组。
 extern "C" void liquid_decode(void* stream, uint8_t* packed, uint8_t* params, uint16_t* matrix,
                               int64_t* ends, int pairs, int groups, int experts)
 {
     liquid256::DecodeKernel<<<liquid256::blocks, nullptr, stream>>>(packed, params, matrix, ends, pairs, groups, experts);
 }
 
+// 将输入量化任务提交到调用者的流，按需应用平滑系数。
 extern "C" void liquid_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows, int width)
 {
     liquid256::QuantKernel<<<liquid256::blocks, nullptr, stream>>>(x, smooth, q, s, rows, width);
 }
 
+// 提交按路由权重归并各槽位输出的任务。
 extern "C" void liquid_reduce(void* stream, int8_t* q, float* s, float* weights, bfloat16_t* y, int rows, int width)
 {
     liquid256::ReduceKernel<<<liquid256::blocks, nullptr, stream>>>(q, s, weights, y, rows, width);
 }
 
+// 为独立 GMM 提交点积反量化和下一阶段编码任务。
 extern "C" void liquid_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
                                  int32_t* expertIds, int64_t* ends, float* smooth, int8_t* q,
                                  float* s, int local, int width, int activation)

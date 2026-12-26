@@ -13,6 +13,7 @@ import statistics
 DEFAULT_ALIGNMENT = dict(rows=100000, cols=30000, repeats=20)
 
 
+# 根据设备类型选择各卡起跑前的对齐方式。
 def alignment_config(config):
     value = dict(config.get("alignment", DEFAULT_ALIGNMENT))
     if set(value) != set(DEFAULT_ALIGNMENT) or any(type(n) is not int or n < 1 for n in value.values()):
@@ -115,6 +116,7 @@ def summarize_rounds(per_rank, ranks_per_node=None):
     return report
 
 
+# 运行采样并提取当前配置下的内核耗时。
 def collect_profile(call, group, torch, config, prefix, directory, bs):
     import torch_npu
 

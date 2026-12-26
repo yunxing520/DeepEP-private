@@ -16,6 +16,7 @@ template <class Base>
 struct MxStageTileCopy : Base {
     template <class TensorC>
     struct CopyL0CToDst {
+        // 将 MX 矩阵乘的累加结果从 L0C 交付给输出张量。
         template <class TensorL0C>
         __aicore__ inline void operator()(const TensorC& dst, const TensorL0C& src, uint8_t unitFlag = 0)
         {
@@ -60,6 +61,7 @@ class CatlassMxMatmul {
     uint32_t k_ = 0;
     uint32_t n_ = 0;
 
+    // 将全局内存地址按矩阵布局包装成张量视图。
     template <class Element, class Tensor, class Layout>
     __aicore__ inline auto GlobalView(const Tensor& src, const Layout& layout)
     {
@@ -80,18 +82,22 @@ public:
         uint32_t l1BufNum = 2;
     };
 
+    // 建立带分组比例的 MX 矩阵乘对象。
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
+    // 回收 MX 矩阵乘的流水资源。
     __aicore__ inline ~CatlassMxMatmul()
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
     }
+    // 根据当前矩阵形状配置 MX 乘加与写回布局。
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {
         n_ = AscendC::Std::get<1>(shape);
         k_ = AscendC::Std::get<2>(shape);
     }
 
+    // 让 MX 操作数与各自的分组比例一起参与矩阵乘并写出结果。
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
     __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
     {

@@ -103,6 +103,7 @@ private:
     __aicore__ inline bool NextGmm2CompletionSlice(AivTaskCursor& cursor);
     __aicore__ inline bool TryReceiveGmm2Completion(const AivTaskCursor& cursor, int32_t& completedSequence);
     __aicore__ inline void ProcessAiv1PriorityStages(int32_t& readySequence);
+    // 检查波次缓冲区是否还有可用于下一段的容量。
     __aicore__ inline bool HasWaveCapacity(const ExpertTokenPosition& position, uint32_t waveMGroupCount) const
     {
         return MegaMoeOptimizedImpl::HasWaveCapacity(position, commonConfig_.moeExpertPerRank, waveMGroupCount,
@@ -331,6 +332,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     return true;
 }
 
+// 尝试回传已就绪的第二层结果。
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(const AivTaskCursor& cursor)
 {
@@ -679,6 +681,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
 }
 
+// 调度 A8W4 的分发、权重展开、两层矩阵乘及回传。
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process()
 {

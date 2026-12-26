@@ -67,6 +67,7 @@ public:
     static_assert(L1B_STAGES == Buffers::BStages, "AIC/AIV0 must share the B stage count");
 
     CATLASS_DEVICE
+    // 准备优化版 A8W4 权重预处理流水。
     MegaMoeOptimizedBlockPrologueA8W4(const Params& params, bool activate = true)
     {
         // Persistent GMM1 contexts also exist on AIV1, which owns no prologue resources.
@@ -103,6 +104,7 @@ public:
     }
 
     CATLASS_DEVICE
+    // 启用当前分块的流水资源并准备首次读写。
     void Activate()
     {
         if (active_ || AscendC::GetSubBlockIdx() != 0) {
@@ -125,6 +127,7 @@ public:
     }
 
     CATLASS_DEVICE
+    // 向下一计算对象移交在途缓冲区和事件。
     void MovePipelineTo(MegaMoeOptimizedBlockPrologueA8W4& next)
     {
         // 输入三槽与输出两槽独立轮转；交接必须同时保留两个游标和未消费的 credit。
@@ -136,6 +139,7 @@ public:
     }
 
     CATLASS_DEVICE
+    // 回收流水事件，使同一组片上资源可交给下个任务。
     void Deactivate()
     {
         if (!active_) {
@@ -157,11 +161,13 @@ public:
     }
 
     CATLASS_DEVICE
+    // 等待权重搬运结束并释放片上资源。
     ~MegaMoeOptimizedBlockPrologueA8W4()
     {
         Deactivate();
     }
 
+    // 将当前权重块转换为矩阵乘所需的布局并送到 L1。
     template <class TensorBIn, class ActualBlockShape>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
                                    const Params& params, bool allowDynamicB = false, uint32_t weightN = 0U)
@@ -198,6 +204,7 @@ public:
         }
     }
 
+    // 把 FP8 的 NZ 权重块复制到 L1。
     template <class TensorOut, class TensorIn>
     __aicore__ inline void CopyFp8NzToL1(const TensorOut& out, const TensorIn& in, uint32_t fullN, uint32_t startN,
                                          uint32_t startK, uint32_t tileK, uint32_t tileN)
@@ -221,6 +228,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
     }
 
+    // 处理送入 L1 的 NZ 权重分块。
     template <class TensorOut, class TensorIn>
     __aicore__ inline void ProcessL1Nz(const TensorOut& tensorOut, const TensorIn& tensorIn, uint32_t fullK,
                                        uint32_t startK, uint32_t startN)
@@ -259,6 +267,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
     }
 
+    // 从权重张量中读取当前 NZ 分块。
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void CopyNzInWeightTensor(TensorDst const& dstTensor, TensorSrc const& srcTensor, uint32_t fullK,
                                                 uint32_t startK, uint32_t startN, uint32_t tileK, uint32_t tileN)
@@ -274,6 +283,7 @@ public:
         AscendC::DataCopyPad(dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], repeatParams, padParams);
     }
 
+    // 对 NZ 排列的权重执行反量化。
     template <class TensorCastOut, class TensorCastIn>
     __aicore__ inline void AntiQuantComputeNz(const TensorCastOut& tensorCastOut, const TensorCastIn& tensorCastIn)
     {
@@ -291,6 +301,7 @@ public:
         RegComputeNz<TensorCastOut, TensorCastIn>(params);
     }
 
+    // 在向量寄存器中展开 NZ 分块的量化值。
     template <class TensorCastOut, class TensorCastIn>
     CATLASS_DEVICE_SIMD_VF void RegComputeNz(VfParamsNz params)
     {
@@ -338,6 +349,7 @@ public:
         }
     }
 
+    // 把向量核生成的权重从 UB 送到 L1。
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor)
     {

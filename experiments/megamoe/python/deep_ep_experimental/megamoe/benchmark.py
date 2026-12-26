@@ -14,6 +14,7 @@ from .timer.w4a8.__main__ import parse_ranks
 from .performance import alignment_config, collect_profile, enqueue_batch, summarize_rounds
 
 
+# 读取测试用的模型形状及运行配置。
 def load_config(name, bs_values=None):
     path = Path(name)
     if not path.is_file():
@@ -44,6 +45,7 @@ def load_config(name, bs_values=None):
     return config
 
 
+# 按配置生成本卡输入和路由数据。
 def inputs(config, rank, bs, routing="balanced", *, world):
     import numpy as np
     from .reference import bf16
@@ -75,6 +77,7 @@ def inputs(config, rank, bs, routing="balanced", *, world):
     return x, ids.astype(np.int32), weights
 
 
+# 将算子输出与参考结果比较并报告误差。
 def accuracy(
     config,
     rank,
@@ -117,6 +120,7 @@ def accuracy(
     return group.all_gather(report, f"accuracy reports BS={bs}")
 
 
+# 解析基准测试参数并启动分布式测量。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
@@ -157,6 +161,7 @@ def main():
         raise
 
 
+# 按模型配置执行分布式精度检查和耗时采样。
 def run(args, config, group):
     import torch
     from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
@@ -231,6 +236,7 @@ def run(args, config, group):
         **model,
     )
 
+    # 将配对的测试张量放到目标设备。
     def device_pair(pair, *, fp8=False):
         data, scale = pair
         weight = torch.from_numpy(data).npu()
@@ -286,6 +292,7 @@ def run(args, config, group):
         )
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
+        # 按当前配置执行一次待测前向。
         def call(timer=None, stats=None):
             fp8_fp4_mega_moe(
                 result,

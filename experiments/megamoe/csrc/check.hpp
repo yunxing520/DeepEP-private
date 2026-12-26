@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+// 将 ACL 调用的错误码转换为包含操作名称的异常。
 inline void CheckAclStatus(aclError status, const char* expression, const char* file, int line)
 {
     if (status == ACL_SUCCESS) {
@@ -19,6 +20,7 @@ inline void CheckAclStatus(aclError status, const char* expression, const char* 
     throw std::runtime_error(oss.str());
 }
 
+// 将 SHMEM 失败状态和对应操作一并报告给主机调用方。
 inline void CheckShmemStatus(int status, const char* expression, const char* file, int line)
 {
     if (status == ACLSHMEM_SUCCESS) {

@@ -60,6 +60,7 @@ struct Gmm1WorkSet {
     TensorMetaInfo& metaInfoGm;
 };
 
+// 在激活写回后通知第二层计算可以开始。
 template <bool IsWaveFlagGrained>
 __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t flagSlotIdx = 0U)
 {
@@ -72,6 +73,7 @@ __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t f
     AscendC::AtomicAdd(flagBase, 1);
 }
 
+// 发布第一层分块的处理状态。
 __aicore__ inline void NotifyGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
@@ -567,6 +569,7 @@ __aicore__ inline void Gmm1Aiv0PrologueA8W4(BlockPrologue& blockPrologue, Schedu
     }
 }
 
+// 等待第一层分块达到后处理需要的状态。
 __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
@@ -846,6 +849,7 @@ __aicore__ inline void Gmm1ExecA8W4(Scheduler& scheduler, const Params& params, 
 
 }  // namespace GmmKernel
 
+// 按专家形状组织通用第一层投影。
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool TopkWeightsPrefetch = false, bool IsShared = false,
@@ -897,6 +901,7 @@ __aicore__ inline void RunGmm1Generic(
     startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
 }
 
+// 按专家形状组织通用第一层投影。
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool TopkWeightsPrefetch = false, bool IsShared = false,
@@ -998,6 +1003,7 @@ __aicore__ inline void RunGmm1A8W4(BlockEpilogueActivationMxQuant<ElementA, Elem
     startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
 }
 
+// 协调 A8W4 权重展开、第一层矩阵乘和门控激活。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, uint32_t EpilogueTileM = Gmm1TileM, bool TopkWeightsPrefetch = false,
           bool IsShared = false, bool IsWaveFlagGrained = false, bool FuseGateUp = false>
@@ -1016,6 +1022,7 @@ __aicore__ inline void RunGmm1A8W4(BlockEpilogueActivationMxQuant<ElementA, Elem
         expertBeforeCnt, expertIdx);
 }
 
+// 切换到当前路由专家的第一层输入和权重地址。
 template <typename ActivationType, typename WeightType, typename ActivationOutType, typename QuantScaleType,
           uint32_t ActivationElementsPerByte, bool EnableA8W4, bool TopkWeightsPrefetch, typename BlockEpilogue>
 __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
@@ -1094,6 +1101,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     }
 }
 
+// 按权重格式选择第一层分组矩阵乘实现。
 template <typename QuantOutType, typename ActivationOutType, typename QuantScaleType, uint32_t Gmm1TileM,
           uint32_t EpilogueTileM, bool TopkWeightsPrefetch, bool IsGmm1Interleaved = false,
           bool IsWaveFlagGrained = false, bool IsShared = false, typename BlockEpilogue>

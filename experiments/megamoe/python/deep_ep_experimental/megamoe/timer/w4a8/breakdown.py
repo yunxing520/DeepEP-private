@@ -83,6 +83,7 @@ def rank_breakdown(events, rank):
     if sum(b - a for a, b in merge_intervals(lane_intervals)) != total:
         raise ValueError(f"rank={rank} AIC={lane}: overlapping GMM1/GMM2 intervals")
 
+    # 将时钟差换算为微秒。
     def us(cycles):
         return cycles / p.CYCLE_TO_US
 
@@ -107,6 +108,7 @@ def rank_breakdown(events, rank):
     )
 
 
+# 保存逐阶段的运行时间与等待时间统计。
 def write_breakdown(records, output_dir, case_label):
     records = sorted(records, key=lambda r: r["rank"])
     notes = (

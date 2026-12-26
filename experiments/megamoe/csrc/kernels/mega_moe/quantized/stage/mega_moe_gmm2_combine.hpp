@@ -45,6 +45,7 @@ struct CombineTokenRoute {
     uint32_t topkIdx;
 };
 
+// 读取回传 token 对应的源卡和路由位置。
 __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int32_t>& metaInfoTensor,
                                                           uint32_t recordIdx)
 {
@@ -251,6 +252,7 @@ __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
 
 // 使用行级流水发送当前逻辑 AIV 任务负责的已就绪 token 区间。
 
+// 确定当前波次需要回传的 token 区间。
 __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                                              const WaveCombineBufferConfig& bufferConfig, WaveCombineScratch& scratch,
                                              const Params& params, GM_ADDR gmm2OutGlobal, uint32_t tokenStart,
@@ -338,6 +340,7 @@ __aicore__ inline void PublishSharedExpertTileCompletion(uint32_t rowTileOffset,
     AscendC::AtomicAdd(GetCombineSyncCounterAddress(sharedExpertCounterBase, tokenGroupIndex), int32_t(1));
 }
 
+// 发布共享专家当前输出块的完成信号。
 __aicore__ inline void NotifySharedExpertTileCompletion(uint32_t rowTileOffset, __gm__ int32_t* sharedExpertCounterBase)
 {
     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
@@ -598,6 +601,7 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
     startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }
 
+// 执行 A8W4 第二层投影并交付回传结果。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, bool IsShared = false, bool IsWaveFlagGrained = false,
           bool NotifyCombineTileReady = false>
@@ -658,6 +662,7 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
 
 // Combine 只消费当前专家的 GMM2 输出；避免复用完整 GMM2 绑定接口时计算无关的输入、权重和 flag 地址。
 
+// 切换到共享专家第二层投影所需的张量地址。
 template <typename ActivationType, typename WeightType, typename QuantScaleType, uint32_t Gmm1TileM>
 __aicore__ inline void UpdateSharedExpertGmm2GlobalBuffer(const MoeStageCommonConfig& commonConfig,
                                                           const GmmExecutionConfig& gmmConfig,

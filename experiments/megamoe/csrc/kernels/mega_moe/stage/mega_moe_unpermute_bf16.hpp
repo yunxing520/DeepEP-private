@@ -19,6 +19,7 @@ struct UnpermutePlan {
     uint32_t rowBytes = 0;
     uint32_t batchTokens = 0;
 
+    // 根据隐藏维和缓冲区容量规划反排列。
     __host_aicore__ constexpr UnpermutePlan(uint32_t hidden, uint32_t topK, uint32_t ubBytes)
     {
         const uint64_t bytes = uint64_t{hidden} * sizeof(uint16_t);
@@ -32,12 +33,14 @@ struct UnpermutePlan {
         batchTokens = kIndexElements / topK;
     }
 
+    // 计算覆盖全部权重行需要的批次数。
     __host_aicore__ constexpr uint32_t BatchCount(uint32_t remaining) const
     {
         return remaining < batchTokens ? remaining : batchTokens;
     }
 };
 
+// 从回传区读取当前 token 的专家贡献。
 __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input,
                                           AscendC::GlobalTensor<bfloat16_t> expandedX, int32_t row, uint32_t hidden,
                                           uint32_t slot)
@@ -49,6 +52,7 @@ __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input
     SetFlag<HardEvent::MTE2_V>(event);
 }
 
+// 将一条路由的加权结果累加到输出。
 __aicore__ inline void AccumulateUnpermuteRoute(AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> converted,
                                                 AscendC::LocalTensor<bfloat16_t> input, uint32_t length, bool first,
                                                 bool applyWeight = false, float weight = 1.0F)
@@ -64,6 +68,7 @@ __aicore__ inline void AccumulateUnpermuteRoute(AscendC::LocalTensor<float> sum,
     PipeBarrier<PIPE_V>();
 }
 
+// 取得当前路由对应的权重值。
 template <typename TopkWeightT>
 __aicore__ inline float RouteWeight(GM_ADDR address, uint64_t route)
 {
@@ -177,6 +182,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     return true;
 }
 
+// 按隐藏维切片还原 token 顺序并规约。
 template <typename TopkWeightT = bfloat16_t>
 __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr,
                                               uint32_t hidden, uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount,

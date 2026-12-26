@@ -44,6 +44,7 @@ struct CombineTokenRoute {
     uint32_t topkIdx;
 };
 
+// 读取回传 token 对应的源卡和路由位置。
 __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int32_t>& metaInfoTensor,
                                                           uint32_t recordIdx)
 {
@@ -845,6 +846,7 @@ __aicore__ inline void Gmm2ExecA8W4(Scheduler& scheduler, const GMMAddrInfo& gmm
 
 // RunGmm2Generic：执行 Generic GMM2，支持量化和非量化 Combine 模式。
 // =================================================================================================
+// 按通用分块策略执行第二层矩阵乘并准备回传。
 template <uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, bool IsLayered = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           bool TopkWeightsPrefetch = false, bool IsShared = false, bool IsGmm1Interleaved = false,
@@ -883,6 +885,7 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
     startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
 }
 
+// 按通用分块策略执行第二层矩阵乘并准备回传。
 template <uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, bool IsLayered = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           bool TopkWeightsPrefetch = false, bool IsShared = false, bool IsGmm1Interleaved = false,
@@ -945,6 +948,7 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
     startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
 }
 
+// 执行 A8W4 第二层投影并交付回传结果。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, bool TopkWeightsPrefetch = false, bool IsShared = false,
           bool IsLayered = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
@@ -1012,6 +1016,7 @@ __aicore__ inline void UpdateMoeExpertCombineGlobalBuffer(const WorkspaceInfo& w
     gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
 }
 
+// 切换到共享专家第二层投影所需的张量地址。
 template <typename ActivationType, typename WeightType, typename QuantScaleType, uint32_t Gmm1TileM>
 __aicore__ inline void UpdateSharedExpertGmm2GlobalBuffer(const MoeStageCommonConfig& commonConfig,
                                                           const GmmExecutionConfig& gmmConfig,
@@ -1088,6 +1093,7 @@ constexpr uint32_t WAVE_GMM2_READY_REDUCE_TMP_UB_ADDR =
     WAVE_GMM2_READY_SCAN_UB_ADDR + ((WAVE_GMM2_READY_MAX_SCAN_BYTES + ALIGN_512 - 1U) / ALIGN_512) * ALIGN_512;
 constexpr uint32_t WAVE_GMM2_READY_SUM_UB_ADDR = WAVE_GMM2_READY_REDUCE_TMP_UB_ADDR + ALIGN_512;
 
+// 计算相邻波次第二层就绪标志的槽位间隔。
 __aicore__ inline uint64_t GetWaveGmm2ReadySlotStride(const AivJobContext& job)
 {
     return static_cast<uint64_t>(job.totalJobs) * INT_CACHELINE;
@@ -1140,6 +1146,7 @@ __aicore__ inline void WaitWaveGmm2Ready(const AivJobContext& job, const Params&
     }
 }
 
+// 对当前波次已就绪的输出执行回传。
 template <uint8_t CombineMode, bool IncludeAiv0 = false>
 __aicore__ inline void RunWaveCombineStage(const MoeStageCommonConfig& common, const AivJobContext& job,
                                            const WaveCombineBufferConfig& bufferConfig, WaveCombineScratch& scratch,

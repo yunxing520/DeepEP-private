@@ -38,6 +38,7 @@ private:
     AscendC::LocalTensor<int8_t> upHigh_{AscendC::TPosition::VECOUT, Layout::upHigh, Layout::maskPlaneBytes};
 
 public:
+    // 为反向传播保存当前分块的 gate 和 up 值。
     __aicore__ inline void Save(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
                                 GM_ADDR gateGm, GM_ADDR upGm, GM_ADDR gateScaleGm, GM_ADDR upScaleGm,
                                 GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, float limit, uint16_t rows,
@@ -58,6 +59,7 @@ public:
     }
 
 private:
+    // 分段压缩并保存超出单次搬运范围的投影行。
     __aicore__ inline void SaveChunk(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
                                      GM_ADDR gateGm, GM_ADDR upGm, GM_ADDR gateScaleGm, GM_ADDR upScaleGm,
                                      GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, float limit, uint16_t rows,
@@ -96,6 +98,7 @@ private:
     }
 
 private:
+    // 记录 gate 和 up 中被裁剪的元素。
     __aicore__ inline void ComputeClipMasks(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
                                             uint16_t rows, uint16_t columns, float limit)
     {
@@ -150,6 +153,7 @@ private:
         }
     }
 
+    // 将量化后的投影数据写入保存区。
     __aicore__ inline void Store(GM_ADDR base, AscendC::LocalTensor<int8_t> src, uint16_t rows, uint16_t columns,
                                  uint32_t width, uint64_t offset)
     {
@@ -161,6 +165,7 @@ private:
         AscendC::DataCopyPad(dst, src, p);
     }
 
+    // 将 BF16 门控投影压缩成 MXFP8 供反向读取。
     __aicore__ inline void Quantize(AscendC::LocalTensor<bfloat16_t> src, AscendC::LocalTensor<int8_t> data,
                                     AscendC::LocalTensor<int8_t> scales, uint16_t rows, uint16_t columns)
     {
@@ -190,6 +195,7 @@ private:
             }
         }
     }
+    // 提取分组最大指数以确定量化范围。
     __aicore__ inline void ComputeMaxExp(__ubuf__ bfloat16_t* srcAddr, __ubuf__ uint16_t* maxExpAddr,
                                          uint32_t totalCountInUB, uint16_t loopNum)
     {
@@ -232,6 +238,7 @@ private:
         return;
     }
 
+    // 由最大指数求出分组缩放因子。
     __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint16_t* mxScaleLocalAddr,
                                         __ubuf__ uint16_t* halfScaleLocalAddr, uint32_t totalScaleInUB,
                                         uint16_t loopNumScale)  // 128*8  8
@@ -297,6 +304,7 @@ private:
         return;
     }
 
+    // 按目标 FP8 范围缩放并编码输入。
     __aicore__ inline void ComputeDataForQuantTargetFp8(__ubuf__ bfloat16_t* srcAddr,
                                                         __ubuf__ uint16_t* halfScaleLocalAddr,
                                                         __ubuf__ int8_t* outLocalAddr, uint32_t totalCountInUB,

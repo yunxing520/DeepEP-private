@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 class TimerCapture:
+    # 记录待采集的训练算子和计时开关。
     def __init__(self, op, *, enabled=True):
         self.op = op
         self.enabled = enabled
@@ -18,6 +19,7 @@ class TimerCapture:
         self._claimed = False
         self._backward_started = False
 
+    # 进入采集范围并登记本次算子的计时上下文。
     def __enter__(self):
         self.op._check_ready()
         if self.enabled:
@@ -30,15 +32,18 @@ class TimerCapture:
             self.op._timer_capture = self
         return self
 
+    # 退出采集范围并恢复此前的计时状态。
     def __exit__(self, exc_type, exc_value, traceback):
         if getattr(self.op, "_timer_capture", None) is self:
             self.op._timer_capture = None
 
+    # 将当前计时缓冲区交给对应的一次算子调用。
     def claim(self):
         if self._claimed:
             raise RuntimeError("Use one forward per training Timer capture")
         self._claimed = True
 
+    # 切换到反向计时阶段以区分前向记录。
     def begin_backward(self):
         if self._backward_started:
             raise RuntimeError("Use one backward per training Timer capture")

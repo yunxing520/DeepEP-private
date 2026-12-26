@@ -20,6 +20,7 @@ struct BackwardWorkspaceLayout {
     uint64_t controlOffset, totalBytes;
     uint64_t stagedReadyOffset, wideDpOffset;
     bool gmDataGrad, recompute;
+    // 按保存与重算策略安排梯度、中间结果和就绪标志的位置。
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
                                                             uint32_t vectorCores)
@@ -79,6 +80,7 @@ struct BackwardWorkspaceLayout {
             totalBytes = stagedReadyOffset + ((r + 127U) / 128U + e) * 64;
         }
     }
+    // 按保存与重算策略安排梯度、中间结果和就绪标志的位置。
     template <typename Tiling>
     MEGA_MOE_WORKSPACE_HD explicit BackwardWorkspaceLayout(const Tiling& t, uint32_t splitExperts, uint32_t vectorCores)
         : BackwardWorkspaceLayout(t.expertPerRank, t.maxOutputSize, t.k, t.n, splitExperts, t.savedGateUpMode,

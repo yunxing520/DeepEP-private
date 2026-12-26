@@ -9,6 +9,7 @@ namespace Catlass::Gemm::Block {
 // per slice would reset events used by the surrounding persistent kernel.
 template <AscendC::TPosition Position, uint32_t Bytes>
 struct MegaMoeBuffer {
+    // 按字节偏移获取指定类型的片上缓冲区。
     template <class Element>
     __aicore__ inline AscendC::LocalTensor<Element> GetBufferByByte(uint32_t offset) const
     {

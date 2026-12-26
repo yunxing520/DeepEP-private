@@ -15,12 +15,14 @@ constexpr int shortSlots = 16 * 8;
 
 // The warp scan and the two-producer GMM have different crossover points.
 // Only the static path switches to the four-wave protocol.
+// 按每卡专家数和权重分组大小确定独立算子的路由槽位上限，供主机和设备选择同一条流水。
 __host__ __aicore__ constexpr inline int StandaloneSlots(int local)
 {
     if (local != 24) return 80 * 8;
     return (groupK == 64 ? 16 : 24) * 8;
 }
 
+// 向 Python 调度器返回设备侧使用的槽位阈值，避免两端分别判断批量大小。
 extern "C" int liquid_standalone_slots(int local)
 {
     return StandaloneSlots(local);
@@ -45,6 +47,8 @@ constexpr int readCuts[readGroups + 1] = {launchExperts, pushedExperts, 11, 16, 
 #ifdef DEEPEP_LIQUID_STATIC
 // The expected row count is the equal share of E0..2 on one edge.
 // Both the SIMT map and the scalar QP owner must infer the same cut.
+// 依据首专家和前三个专家的命中行数，确定这条链路从哪个专家开始由接收端 GET。
+// 发送侧和建表侧必须使用同一个分界。
 __aicore__ constexpr inline int ReadBegin(int stripe, int e0, int slots)
 {
     const int expected = slots / (16 * gmm::headDivisor);
@@ -66,19 +70,24 @@ struct Wire {
     // stay in the local pack, so this fits the original sixteen scale stripes.
     int merged = 0;
     bool splitReads = false;
+    // 跳过接收卡自身，定位指定源卡的专家前缀和量化比例在收件区中的字节偏移。
     __aicore__ inline int MetaOffset(int source, int receiver) const
     {
         const int stripe = source - (source > receiver);
         return Inbox() + 16 * slots * width + stripe * (slots + 32) * sizeof(int32_t);
     }
 
+    // 计算 16 张卡的专家总数，作为全局路由表的行跨度。
     __aicore__ inline int Experts() const { return 16 * local; }
+    // 越过同步区和全局专家计数表，定位 Dispatch 收件区。
     __aicore__ inline int Inbox() const { return 4096 + 16 * Experts() * 4; }
     // Combine may still be reading the previous return while a faster peer
     // starts Dispatch with a different batch size. Keep the two ranges disjoint.
+    // 用最大容量划定回传区起点，避免下一批改变 BS 后覆盖尚在归并的结果。
     __aicore__ inline int Return() const { return Inbox() + 16 * capacitySlots * (width + 4); }
 };
 
+// 让各卡在复用对称窗口前交换就绪状态。
 extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int rank)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -98,6 +107,7 @@ extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int ra
 // One AIV owns both directions of a peer edge. The first 2 KiB hold
 // incoming epochs, the next 2 KiB hold local counters, one cache line per
 // peer. They outlive all graphs and batch sizes sharing this workspace.
+// 对指定对端递增并交换本轮序号，避免将上一次图回放的完成信号当成本次数据。
 __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer,
                                      AscendC::LocalTensor<uint64_t> signal)
 {
@@ -134,6 +144,7 @@ constexpr int secondSignal = 104;
 static_assert(headSignal >= MegaMoeUrma::kSignalCopyBytes &&
               secondSignal + sizeof(uint64_t) <= signalStride);
 
+// 定位本卡为该对端保存的轮次计数，供发通知和验收对端数据时共用。
 __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
 {
     return reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * signalStride + headSignal);
@@ -141,6 +152,7 @@ __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
 
 // Match the data path's QP and write opcode. SO orders the flag after the
 // preceding RO payloads. The source stays live until the final Return Quiet.
+// 在同一 QP 上用有序写发布本轮序号，让对端据此消费之前提交的数据。
 __aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, int offset)
 {
     aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
@@ -150,6 +162,8 @@ __aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, in
 
 // WRITE_WITH_NOTIFY ties the signal to these bytes. Empty intervals
 // still need an epoch, as a receiver may check a source with no rows.
+// 把数据和就绪序号一起发给对端。
+// 空区间仍要发布序号，否则接收方会一直等待。
 template <const aclshmemx_udma_op_config_t& config>
 __aicore__ inline void PutWithEpoch(__gm__ uint8_t* base, Wire w, int peer, int signal, uint64_t sequence,
                                    int dst, __gm__ uint8_t* src, int bytes)
@@ -164,11 +178,13 @@ __aicore__ inline void PutWithEpoch(__gm__ uint8_t* base, Wire w, int peer, int 
         nullptr, 0U);
 }
 
+// 根据专家布局、路由槽位数和源卡身份判断是否由本卡直接拉取后续行。
 __aicore__ inline bool DirectPull(int rank, int peer, int slots, int local)
 {
     return local == 24 && slots >= 15 * 32 && rank != peer;
 }
 
+// 根据实际推送的行段选择需要等待的信号，避免等候由本卡 GET 的数据。
 __aicore__ inline int RequiredSignal(Wire w, int peer, int signal)
 {
     if (!w.merged || !DirectPull(w.rank, peer, w.slots, w.local)) return signal;
@@ -177,6 +193,7 @@ __aicore__ inline int RequiredSignal(Wire w, int peer, int signal)
 
 // Keep lightly loaded packets contiguous. A heavy expert in the
 // launch group releases the bounded E0 head before the rest is posted.
+// 判断首批是否过重，决定能否先发送专家 0 的一部分让 FC1 启动。
 __aicore__ inline bool TrimFirstPacket(int stripe, int e0, int e1, int e2, int slots)
 {
     const int limit = slots / gmm::headLoadDivisor;
@@ -186,6 +203,7 @@ __aicore__ inline bool TrimFirstPacket(int stripe, int e0, int e1, int e2, int s
 
 // A merged prefix is published only after all SIMT writers have retired.
 // Packing the INT8 rows on MTE3 can continue while the metadata is sent.
+// 专家前缀生成后立即发送建表所需的元数据，允许 INT8 行打包继续执行。
 __aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends,
     __gm__ uint8_t* scales, Wire w, int peer, int first, int rows)
 {
@@ -206,6 +224,8 @@ __aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends
     return sequence;
 }
 
+// 按对端切分激活和比例，依次发布首批和后续可读区间。
+// 接收方会用同一分界定位需要 GET 的行。
 __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
     __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int peer, bool packing LIQUID_TRACE_PARAM)
 {
@@ -294,6 +314,7 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends,
 }
 
 // Check all dependencies once. A successful probe still needs an S to MTE2 fence.
+// 非阻塞检查源卡所需的就绪序号，供当前核选择先搬哪一段。
 __aicore__ inline bool SourceReady(__gm__ uint8_t* base, int peer, int signal)
 {
     const auto epoch = ReadGmBypassDCache(LocalEpoch(base, peer));
@@ -308,6 +329,7 @@ __aicore__ inline bool SourceReady(__gm__ uint8_t* base, int peer, int signal)
 // The head signal also covers scales. Middle and second can arrive out
 // of order, so a cumulative cut must acquire the preceding ranges too.
 // The final SO signal covers the whole queue, including empty ranges.
+// 等到依赖的源卡数据全部可读，再让搬运流水读取对应行段。
 __aicore__ inline void WaitSource(__gm__ uint8_t* base, int peer, int offset)
 {
     const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, peer));
@@ -323,6 +345,7 @@ __aicore__ inline void WaitSource(__gm__ uint8_t* base, int peer, int offset)
 
 // The source buffers live through this MIX launch. Only incoming signals
 // gate Gather. Retire the outgoing queue while Cube is processing FC2.
+// 回收当前核负责的 Dispatch 请求，确保发送缓冲区可以安全复用。
 __aicore__ inline void DrainDispatch(Wire w, int owner LIQUID_TRACE_PARAM)
 {
 #ifdef DEEPEP_LIQUID_TRACE
@@ -341,6 +364,7 @@ constexpr int shortPacketRows = 8;
 constexpr int prefixBytes = (40 + 8) * sizeof(int32_t);
 constexpr int packetBytes = prefixBytes + shortPacketRows * (4096 + sizeof(float));
 
+// 将单个报文字段从源地址复制到目标地址，供小包传输逐字段组装。
 __aicore__ inline void CopyPacketField(__gm__ uint8_t* remote, __gm__ uint8_t* source,
     AscendC::LocalTensor<uint8_t> scratch, uint32_t bytes, int event)
 {
@@ -356,6 +380,7 @@ __aicore__ inline void CopyPacketField(__gm__ uint8_t* remote, __gm__ uint8_t* s
 }
 #endif
 
+// 按对端发送已打包的量化行及比例，根据分发或回传方向选择接收区和通知方式。
 extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ int32_t* ends,
     __gm__ uint8_t* codes, __gm__ uint8_t* scales, Wire w, int returning LIQUID_TRACE_PARAM)
 {
@@ -446,11 +471,13 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
 }
 }  // namespace liquid256
 
+// 在调用者的流上发起跨卡握手，协调对称窗口的复用。
 extern "C" void liquid_barrier(void* stream, uint8_t* base, int rank)
 {
     liquid256::LiquidBarrier<<<1, nullptr, stream>>>(base, rank);
 }
 
+// 在当前流提交独立通信内核，按方向传入分发或回传的量化数据。
 extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes,
                              uint8_t* scales, int rank, int slots, int width, int local, int capacitySlots,
                              int returning LIQUID_TRACE_HOST_PARAM)
@@ -462,6 +489,7 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
 // One warp scans the input for each packed position or expert prefix.
+// 用 SIMT 线程为小批量 TopK 计算专家分段和每个槽位的打包位置。
 template <typename Index, bool saveRows = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(
     __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts, int slots,
@@ -518,6 +546,7 @@ static_assert(stripeIdsOffset + routeStripe * sizeof(uint32_t) <= routeIdsOffset
 #ifdef __DAV_C310_VEC__
 // Each match mask selects just the low byte of matching INT32 IDs. Group
 // by the upper bits before narrowing so masked IDs never alias valid bins.
+// 从一组向量寄存器中提取当前专家区间的计数，累加到局部直方图。
 __simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::RegTensor<uint32_t>& bank,
                                       Reg::RegTensor<uint32_t>& keys, uint32_t index, Reg::MaskReg& words)
 {
@@ -530,6 +559,7 @@ __simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::Reg
 
 // Count both sides of the stripe separately. The boundary is always
 // 32-byte aligned, but either side can end part-way through a vector.
+// 对融合打包路径的专家编号分组计数，供同一批线程扫描路由位置。
 __simd_vf__ inline void MergedRouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
                                     uint32_t first, uint32_t slots)
 {
@@ -571,6 +601,7 @@ __simd_vf__ inline void MergedRouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint1
     StoreAlign(counts + 256, bank2, bins);
 }
 
+// 统计分片内每个专家的命中次数，为大批量路由的前缀扫描准备输入。
 __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts,
                                     uint32_t experts, uint32_t slots, uint32_t first)
 {
@@ -615,6 +646,7 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
 }
 #endif
 
+// 扫描分片直方图，生成专家行边界、槽位映射和随包发送的比例。
 __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
     __gm__ int32_t* inverse, __gm__ int32_t* ends,
     __ubuf__ int32_t* starts, __ubuf__ uint16_t* counts, __gm__ int32_t* scales, __ubuf__ const int32_t* rowScales,
@@ -697,6 +729,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
     }
 }
 
+// 合并各分片的专家计数，将原始 TopK 槽位映射为按专家排列的行号。
 template <typename Index, int stripe = routeStripe, bool saveRows = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
     __gm__ const Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends,
@@ -793,6 +826,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(
     }
 }
 
+// 按路由规模选择计数和扫描路径，写出各专家结束位置及反向索引。
 template <typename Index>
 __global__ __aicore__ void LiquidRoute(__gm__ Index* ids, __gm__ int32_t* inverse,
                                        __gm__ int32_t* ends, int experts, int slots LIQUID_TRACE_PARAM)
@@ -826,6 +860,7 @@ __global__ __aicore__ void LiquidRoute(__gm__ Index* ids, __gm__ int32_t* invers
 #endif
 }
 
+// 为当前批次提交路由建表内核，供后续按专家打包。
 extern "C" void liquid_route(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
                              int experts, int slots, int bytes LIQUID_TRACE_HOST_PARAM)
 {
@@ -839,6 +874,7 @@ extern "C" void liquid_route(void* stream, int32_t* ids, int32_t* inverse, int32
 
 // Both hidden widths fit four 256-word stripes. Issue the row loads before
 // stores, including the partial fourth stripe for H=3840.
+// 在线程间分摊一行量化激活的复制，避免逐字节搬运。
 __simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_t* dst, int words)
 {
     const int lane = Simt::GetThreadIdx<0>();
@@ -856,6 +892,7 @@ __simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_
 }
 
 // Both ends of the exchange use the same original-slot to packed-row map.
+// 根据路由槽位的目标行号同步排列 INT8 激活与 FP32 比例。
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void PackDispatch(
     __gm__ const uint32_t* q, __gm__ const float* scale, __gm__ const int32_t* inverse,
     __gm__ const int32_t* ends, __gm__ uint32_t* packed, __gm__ float* packedScale,
@@ -885,6 +922,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void PackDispatch(
     }
 }
 
+// 将已量化输入整理成按对端和专家连续存放的发送区。
 extern "C" __global__ __aicore__ void LiquidPackDispatch(__gm__ uint32_t* q, __gm__ float* scale,
     __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ uint32_t* packed, __gm__ float* packedScale,
     int experts, int slots, int width LIQUID_TRACE_PARAM)
@@ -897,6 +935,7 @@ extern "C" __global__ __aicore__ void LiquidPackDispatch(__gm__ uint32_t* q, __g
 #endif
 }
 
+// 在当前流提交独立打包步骤，复用已生成的路由映射。
 extern "C" void liquid_pack_dispatch(void* stream, uint32_t* q, float* scale, int32_t* inverse,
     int32_t* ends, uint32_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
 {
@@ -906,6 +945,7 @@ extern "C" void liquid_pack_dispatch(void* stream, uint32_t* q, float* scale, in
 
 namespace row_quant {
 #ifdef __DAV_C310_VEC__
+// 对单行 BF16 激活应用通道平滑系数，计算量化所需的行峰值。
 __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth,
                                  __ubuf__ float* values, __ubuf__ int8_t* codes, uint16_t vectors)
 {
@@ -929,6 +969,8 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
 
 // Each AIV computes the inverse for a whole number of tokens and retains
 // the destinations in its own UB. The packer only reads this local stripe.
+// 在分片内完成路由计数、前缀扫描和激活打包。
+// 已有 INT8 输入时直接复用行比例，融合发送时允许先发布表头。
 template <typename Input>
 __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
     __gm__ int32_t* ends, __gm__ Input* x, __gm__ float* smooth, __gm__ int8_t* packed,
@@ -1126,6 +1168,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
 #endif
 }
 
+// 提交 BF16 输入的融合建表和量化打包任务。
 extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
     bfloat16_t* x, float* smooth, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
 {
@@ -1133,6 +1176,7 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
         ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width, nullptr, 0 LIQUID_TRACE_ARG);
 }
 
+// 将已有 INT8 激活及比例接入融合路由流程，允许在打包时向对端发布元数据。
 extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
     int8_t* x, float* scales, int8_t* packed, float* packedScale, int experts, int slots, int width,
     uint8_t* base, int rank LIQUID_TRACE_HOST_PARAM)
@@ -1143,6 +1187,7 @@ extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inve
 
 // The layer shares one Smooth vector. Quantize once per token and fan out
 // the same UB row and FP32 scale directly into all valid expert segments.
+// 每个 token 只做一次平滑量化，再按路由把结果写入各命中专家的发送区。
 extern "C" __global__ __aicore__ void LiquidSmoothDispatch(__gm__ bfloat16_t* x, __gm__ float* smooth,
     __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ int8_t* packed, __gm__ float* packedScale,
     int experts, int slots, int width LIQUID_TRACE_PARAM)
@@ -1200,6 +1245,7 @@ extern "C" __global__ __aicore__ void LiquidSmoothDispatch(__gm__ bfloat16_t* x,
 }
 }  // namespace row_quant
 
+// 在指定流提交平滑量化和按槽位分发的独立内核。
 extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smooth, int32_t* inverse,
     int32_t* ends, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
 {
@@ -1210,6 +1256,7 @@ extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smoot
 
 // For each (expert, source), assign the intersection of its source-major
 // wire interval and its expert-major GMM interval. Only valid rows get a map.
+// 根据各源卡的专家前缀构造本地 GMM 行号和回传地址，标记由 GET 直接填充的行。
 template <bool gather, int writers = blocks>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     __gm__ int32_t* summaries, __gm__ int32_t* selfEnds, __gm__ int64_t* groupEnds,
@@ -1363,6 +1410,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     }
 }
 
+// 分配建表工作并生成专家分组边界，供投影内核按本卡接收量调度。
 extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int32_t* ends,
     __gm__ int64_t* groups, __gm__ int32_t* index, __gm__ int32_t* expert, __gm__ int32_t* stats,
     __gm__ uint32_t* localQ, __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS,
@@ -1398,6 +1446,7 @@ enum Move { Gather, Scatter, Unpack };
 #if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
 // The map is expert-major, with consecutive rows from the same source.
 // Coalesce runs inside an eight-row stripe without crossing a source boundary.
+// 合并同一源卡的连续行，先搬运已经就绪的区间，并跳过直接拉到目标位置的行。
 __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
     __gm__ uint32_t* localQ, __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS,
     __gm__ int32_t* ends, __gm__ int32_t* index, Wire w, int firstRow, int rows, int worker, int workers,
@@ -1518,6 +1567,7 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS,
 }
 #endif
 
+// 按映射同步搬运量化值与比例，完成专家顺序和来源顺序之间的转换。
 template <int phase>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void MoveRows(
     __gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* srcQ, __gm__ float* srcS,
@@ -1554,6 +1604,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void MoveRows(
     }
 }
 
+// 按当前阶段选择行搬运方向，将激活与对应比例写入下游需要的布局。
 extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ uint32_t* srcQ,
     __gm__ float* srcS, __gm__ uint32_t* dstQ, __gm__ float* dstS, __gm__ int32_t* ends,
     __gm__ int64_t* groups, __gm__ int32_t* index, Wire w, int phase LIQUID_TRACE_PARAM)
@@ -1579,6 +1630,7 @@ extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ ui
 }
 }  // namespace liquid256
 
+// 启动接收侧建表，可在建表时直接收集小批量输入。
 extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* groups,
                            int32_t* index, int32_t* expert, int32_t* stats,
                            uint32_t* localQ, float* localS, uint32_t* dstQ, float* dstS,
@@ -1589,6 +1641,7 @@ extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* 
         base, ends, groups, index, expert, stats, localQ, localS, dstQ, dstS, w LIQUID_TRACE_ARG);
 }
 
+// 提交指定阶段的行重排任务，保持量化数据和行比例一一对应。
 extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ,
                             float* dstS, int32_t* ends, int64_t* groups, int32_t* index,
                             int rank, int slots, int width, int local, int capacitySlots, int phase LIQUID_TRACE_HOST_PARAM)
@@ -1604,6 +1657,7 @@ namespace liquid256 {
 // BuildMap orders rows by (expert, source, slot). At an arbitrary cut,
 // earlier sources have finished this expert, later ones have not started
 // it, and the source at the boundary has an exact packed offset.
+// 将 FC2 已完成的行边界换算成该对端可连续发送的行数，处理切点落在专家内部的情况。
 __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* expertIds,
     __gm__ int32_t* destinations, int first, int begin, int peer, int slots, int end, bool merged,
     int extraExpert = -1)
@@ -1637,6 +1691,7 @@ struct ReturnPeer {
     int scalesSent;
     __gm__ int32_t* prefix;
 
+    // 为当前通信核选定对端，定位其路由前缀并重置已发送行数和比例游标。
     __aicore__ inline void Init(__gm__ uint8_t* base, Wire w, int owner)
     {
         peer = MegaMoeUrma::PeerForOwner(w.rank, owner);
@@ -1651,6 +1706,7 @@ struct ReturnPeer {
         scalesSent = 0;
     }
 
+    // 从上次发送位置到当前就绪边界追加回传 INT8 行，空区间直接跳过。
     __aicore__ inline void Post(__gm__ uint8_t* base, Wire w, __gm__ int8_t* codes, int limit)
     {
         if (limit <= sent) return;
@@ -1660,6 +1716,7 @@ struct ReturnPeer {
         sent = limit;
     }
 
+    // 发送新增行的比例并发布有序通知，使接收方能同时读取对应的 INT8 行和比例。
     __aicore__ inline void PublishScales(__gm__ uint8_t* base, Wire w, __gm__ float* scales,
                                         int limit, int signal, uint64_t sequence)
     {
@@ -1670,6 +1727,7 @@ struct ReturnPeer {
         scalesSent = limit;
     }
 
+    // 把轮次和累计可读行数编码进进度标志，让对端在最终回传前开始规约。
     __aicore__ inline void PostProgress(__gm__ uint8_t* base, Wire w, __gm__ float* scales, int limit)
     {
         if (limit <= scalesSent) return;
@@ -1681,6 +1739,8 @@ struct ReturnPeer {
 
 // The last FC2 stripe is produced by all AIVs. Read the peer's packet
 // header before the barrier: a later dispatch may use a different stride.
+// 确定尾部尚未发送的行，组织各核量化并同步。
+// 逐专家流水已在计算阶段完成回传。
 __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, __gm__ uint8_t* base,
     __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
     __gm__ int64_t* groups, __gm__ int32_t* destinations, __gm__ int8_t* codes, __gm__ float* scales
@@ -1717,6 +1777,7 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
 }
 #endif
 
+// 收尾独立回传路径，发送剩余行和比例并等待双方完成本轮数据交换。
 extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
     __gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
@@ -1744,6 +1805,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidReturn(
 #endif
 }
 
+// 在当前流提交尾部量化与回传，供后续独立 Combine 读取。
 extern "C" void liquid_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
     int32_t* expertIds, int64_t* groups, int32_t* destinations, int8_t* codes, float* scales,
     int rank, int slots, int width, int local, int capacitySlots, int merged LIQUID_TRACE_HOST_PARAM)
@@ -1775,6 +1837,7 @@ struct ReturnRows {
 // scales (one 32-byte block each) and a contiguous row of TopK weights.
 constexpr int metaBytes = 9 * 32;
 
+// 按原 TopK 槽位收集指定区间的量化行和比例，本卡专家直接读取本地结果。
 __aicore__ inline int FetchContributions(const ReturnRows& src, int token, LocalTensor<int8_t> codes,
     int first, int last, __ubuf__ const int32_t* rows)
 {
@@ -1801,6 +1864,7 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
     return active;
 }
 
+// 将一个 token 的有效贡献装入规约所需的缓冲区。
 __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<QuePosition::VECIN, 2>& inputs)
 {
     auto codes = inputs.AllocTensor<int8_t>();
@@ -1812,6 +1876,7 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
 #ifdef __DAV_C310_VEC__
 // Load each slot's scale and weight once for all channel vectors. BF16
 // rounding precedes weighting, so these two multipliers stay separate.
+// 对每个有效槽位先反量化并按 BF16 舍入，再乘路由权重，按槽位顺序累加到 FP32。
 template <bool masked, int first = 0, int last = 8>
 __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width,
                                  __ubuf__ float* partial = nullptr)
@@ -1862,6 +1927,8 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 // A prefix notification covers the first notifyEnd local experts. Reduce
 // an available leading run of TopK entries in original order, keeping its
 // FP32 sum in UB. Rows without a complete prefix use the one-pass path.
+// 在回传尾部并行处理已就绪的 token。
+// 先保留连续 TopK 前缀的 FP32 部分和，等剩余行到齐再顺序累加。
 extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     __gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
@@ -2243,6 +2310,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
 #endif
 }
 
+// 提交融合回传和规约内核，复用路由索引将结果写回原 token。
 extern "C" void liquid_combine_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
     int32_t* expertIds, int64_t* groups, int32_t* destinations, int8_t* codes, float* scales,
     int32_t* inverse, int32_t* ends, float* weights, bfloat16_t* y, int32_t* ids,
@@ -2253,6 +2321,7 @@ extern "C" void liquid_combine_return(void* stream, uint8_t* base, int32_t* dot,
         base, dot, channels, rowScales, expertIds, groups, destinations, codes, scales, inverse, ends, weights, y, ids, w LIQUID_TRACE_ARG);
 }
 
+// 从回传区和本地结果中按 token 收集专家输出，应用路由权重后写出最终激活。
 extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__ int8_t* localQ,
     __gm__ float* localScale, __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ float* weights,
     __gm__ bfloat16_t* y, Wire w LIQUID_TRACE_PARAM)
@@ -2307,6 +2376,7 @@ extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__
 }
 }  // namespace liquid256
 
+// 提交独立规约内核，将专家输出还原为原始 token 顺序。
 extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, float* localScale,
     int32_t* inverse, int32_t* ends, float* weights, bfloat16_t* y, int rank, int slots, int width, int local,
     int capacitySlots LIQUID_TRACE_HOST_PARAM)
@@ -2322,6 +2392,7 @@ namespace liquid256::gmm {
 // Short batches already have expert-ordered activations from BuildMap.
 // Both vector lanes expand each weight tile. Between projections AIV1
 // quantizes the activation while AIV0 primes its half of the FC2 ring.
+// 协调短批次的两层矩阵乘、门控激活及量化，让配对的 AIC 与 AIV 交接中间结果。
 template <uint32_t width, uint32_t hidden, uint32_t banks, bool packets = false>
 __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
                                  __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
@@ -2387,6 +2458,7 @@ __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm_
 #endif
 #endif
 }
+// 按短批次的形状启动混合核，让矩阵计算与向量后处理共用一条流水。
 template <uint32_t width, uint32_t hidden, uint32_t banks>
 __schedmode__(1) __global__ __aicore__
     void LiquidShortMix(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
@@ -2404,6 +2476,7 @@ __schedmode__(1) __global__ __aicore__
 #ifdef __DAV_C310_VEC__
 // All AIV1 writers contribute rows to each AIC input. Fence the writes
 // on MTE3 before releasing the paired Cube's MTE2.
+// 在搬运结束后汇合各向量核，通知 Cube 可以读取本段 FC1 输入。
 __aicore__ inline void PublishInput(int flag)
 {
     asc_sync_inter_arrive(PIPE_MTE3, flag);
@@ -2413,6 +2486,7 @@ __aicore__ inline void PublishInput(int flag)
 
 // Projection epilogues read the scales on the scalar pipe and the dot
 // products on MTE2. Both must follow the matching Cube completion.
+// 等待对应投影结果写回，避免向量核提前读取仍在计算的列。
 template<bool ahead = false>
 __aicore__ inline void WaitProjection(int flag)
 {
@@ -2423,6 +2497,7 @@ __aicore__ inline void WaitProjection(int flag)
 
 // The source's own contribution has no WQE. Move it while the remote
 // reads are in flight. Stream dispatch guarantees one M tile per expert.
+// 将本卡后续专家的激活补到 GMM 输入区，与远端 GET 分工。
 __aicore__ inline void CopyLocalTail(__gm__ uint8_t* base, Wire w, __gm__ int32_t* prefix,
     __gm__ uint32_t* localQ, __gm__ int8_t* x, int worker)
 {
@@ -2451,6 +2526,7 @@ __aicore__ inline void CopyLocalTail(__gm__ uint8_t* base, Wire w, __gm__ int32_
 }
 
 // BuildMap places the local contribution at slot zero for E0..E2.
+// 把源卡编号映射到建表时的行段序号，首批专家需给本卡前缀留出位置。
 __aicore__ inline int PeerRowSlot(int expert, int rank, int peer)
 {
     return expert < launchExperts ? peer + (peer < rank) : peer;
@@ -2458,6 +2534,8 @@ __aicore__ inline int PeerRowSlot(int expert, int rank, int peer)
 
 // The stream has at most two outstanding GET groups. A QP can be
 // reused only after ReleaseReadGroup has fenced its previous owner.
+// 为相邻预取组选择不同的 GET 队列，使本组 Quiet 不会等到下一组。
+// 单队列运行时使用 QP0。
 __aicore__ inline uint32_t ReadQp(int group, bool split)
 {
     return split ? 1 + ((group - 1) & 1) : MegaMoeUrma::kCommunicationQp;
@@ -2466,6 +2544,7 @@ __aicore__ inline uint32_t ReadQp(int group, bool split)
 // Map publishes each (expert, source) row bound, so later groups need
 // neither another SIMT launch nor shared staging space in the epilogue UB.
 // The peer owner issues both the GET and its matching Quiet.
+// 依据专家前缀和源卡行尾，将一组远端激活直接拉入 FC1 对应行，跳过零命中的专家。
 __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x,
     int group, int worker, bool stream LIQUID_TRACE_PARAM)
 {
@@ -2514,6 +2593,7 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
 
 // Pull only the rows of the next FC1 wave. The map's row ends and
 // source packet prefix locate the intersection without scanning token IDs.
+// 对当前波次的行区间与各源卡的专家行段求交，只拉取 FC1 即将消费的部分。
 __aicore__ inline void PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x,
     __gm__ int64_t* ends, int begin, int end, int slot, int worker LIQUID_TRACE_PARAM)
 {
@@ -2558,6 +2638,7 @@ __aicore__ inline void PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm
 
 // Quiet covers all GETs already submitted by this peer owner. Publish the
 // input event only after the destination is ready on every participating PE lane.
+// 等待当前 GET 组所在队列完成，经过跨核同步后向 Cube 发布该组输入就绪事件。
 __aicore__ inline void ReleaseReadGroup(int peer, int worker, int group, bool split LIQUID_TRACE_PARAM)
 {
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2584,6 +2665,7 @@ __aicore__ inline void ReleaseReadGroup(int peer, int worker, int group, bool sp
 constexpr int tailReady = 14;
 constexpr int peerOwners = 16;
 static_assert(tailLanes <= 28);
+// 在不同核组上处理最后两个专家的回传量化，等待两组都写完再允许合并发送。
 __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
     __gm__ float* channels, __gm__ float* scales, __gm__ int32_t* expertIds,
     __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int width LIQUID_TRACE_PARAM)
@@ -2622,6 +2704,8 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot,
 
 // Peer owners publish through E21 before waiting on the two writer groups.
 // Their next write covers both E22 and E23 in packed order.
+// 按专家交错推进 GET、SwiGLU、回传量化和发送。
+// 通信核在对应 FC1 消费前放行输入，按前缀和尾部两次通知规约。
 __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t* base, __gm__ int8_t* x,
     __gm__ int64_t* ends, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
     __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
@@ -2749,6 +2833,9 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 }
 #endif
 
+// 执行融合前向的主流水。
+// AIC 执行两层投影，AIV0 展开权重，AIV1 负责接收、激活和回传。
+// 按本卡行分布选择逐专家或分波调度。
 template <uint32_t banks>
 __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
     __gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
@@ -3049,11 +3136,13 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 #endif
         int submittedGroup = 0;
         int settledGroup = 0;
+        // 根据本波结束行确定必须完成的最末 GET 组，已由推送覆盖的前缀无需拉取。
         auto requiredFor = [&](int row) __aicore__ {
             int required = row > frontier ? 1 : 0;
             while (required + 1 < readGroups && row > ends[readCuts[required + 1] - 1]) ++required;
             return required;
         };
+        // 从上次提交的位置补发缺少的 GET 组，首次提交前确认远端源数据已就绪。
         auto submitUntil = [&](int required) __aicore__ {
             if (required > submittedGroup && !submittedGroup) WaitSource(base, owner, headSignal);
             for (; submittedGroup < required;)
@@ -3429,6 +3518,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
 }
 }  // namespace liquid256::gmm
 
+// 按输入规模选择短批或分组计算内核，并查询当前运行时的 QP 数量以决定能否交替预取。
 extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params,
     int64_t* ends, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds, float* smooth,
     int8_t* codes, float* scales, int32_t* completion, uint8_t* base, int32_t* prefix,

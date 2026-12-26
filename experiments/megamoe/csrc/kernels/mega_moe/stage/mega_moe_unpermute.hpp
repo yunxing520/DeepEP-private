@@ -169,6 +169,7 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
     SetFlag<HardEvent::V_MTE2>(event);
 }
 
+// 批量还原 token 顺序并合并路由贡献。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void ProcessTokenUnpermuteBatch(
     const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common, const Params& params,

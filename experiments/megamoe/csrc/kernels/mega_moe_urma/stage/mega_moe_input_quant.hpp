@@ -16,6 +16,7 @@
 
 namespace MegaMoeUrma {
 
+// 把 BF16 激活按组量化为 MXFP8 并生成比例。
 template <class S>
 __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t worker)
 {
@@ -114,6 +115,7 @@ __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t wor
     PipeBarrier<PIPE_ALL>();
 }
 
+// 将 E4M3 编码还原为 FP32 数值。
 __aicore__ inline float DecodeFp8E4M3ToFloat(uint8_t code)
 {
     const uint32_t sign = static_cast<uint32_t>(code & 0x80U) << 24U;
@@ -140,6 +142,7 @@ __aicore__ inline float DecodeFp8E4M3ToFloat(uint8_t code)
     return out.f;
 }
 
+// 将 E8M0 指数解码为浮点比例。
 __aicore__ inline float DecodeE8M0ToFloat(uint8_t code)
 {
     if (code == 0U) return 0.0f;
@@ -150,6 +153,7 @@ __aicore__ inline float DecodeE8M0ToFloat(uint8_t code)
     return out.f;
 }
 
+// 结合分组比例将 MXFP8 激活恢复为 BF16。
 template <class S>
 __aicore__ inline void DequantizeInputMxfp8ToBf16(const Arguments& a, uint32_t worker)
 {

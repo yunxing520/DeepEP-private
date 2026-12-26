@@ -49,16 +49,19 @@ constexpr int64_t TOPO_TYPE_MTE = 0U;       // mte
 constexpr int64_t TOPO_TYPE_URMA = 1U;      // urma
 constexpr int64_t TOPO_TYPE_MTE_ROCE = 2U;  // local MTE, paired cross-host RoCE
 
+// 判断跨卡窗口是否使用 MTE 布局。
 HOST_DEVICE bool UsesMteLayout(int64_t topology)
 {
     return topology == TOPO_TYPE_MTE || topology == TOPO_TYPE_MTE_ROCE;
 }
 
+// 根据拓扑选择是否分层转发 RoCE 数据。
 HOST_DEVICE bool UseHierarchicalRoce(const MegaMoeTilingData* t)
 {
     return t->topoType == TOPO_TYPE_MTE_ROCE;
 }
 
+// 判断是否先在通信组内合并结果再跨组回传。
 HOST_DEVICE bool UseHierarchicalCombineReduction(const MegaMoeTilingData* t)
 {
     return UseHierarchicalRoce(t);
@@ -99,10 +102,12 @@ enum class HierarchicalSignal : uint32_t {
 };
 
 constexpr uint32_t DISPATCH_PACKET_DATA = 480U;
+// 计算分发载荷需要拆成多少个包。
 HOST_DEVICE uint32_t DispatchPacketCount(uint32_t bytes)
 {
     return (bytes + DISPATCH_PACKET_DATA - 1U) / DISPATCH_PACKET_DATA;
 }
+// 判断各卡是否需要收集完整的路由信息。
 HOST_DEVICE bool UseRouteAllGather(const MegaMoeTilingData* t)
 {
     const bool common = (t->bs == 32U || t->bs == 48U || t->bs == 64U || t->bs == 72U) && t->h == 3584U &&
@@ -112,28 +117,33 @@ HOST_DEVICE bool UseRouteAllGather(const MegaMoeTilingData* t)
     return UseHierarchicalRoce(t) && t->blockAivNum >= 8U && (common || dsv || t->bf16Decode);
 }
 
+// 为当前通信域生成下一轮完成序号。
 HOST_DEVICE uint32_t NextDomainSequence(uint32_t previous, uint32_t domain, uint32_t bits)
 {
     if (previous > (0x7fffffffU >> bits) - 2U) return 0U;
     return ((previous + 1U) << bits) | domain;
 }
 
+// 定位本轮收集各卡路由的缓冲槽。
 HOST_DEVICE uint32_t RouteGatherSlot(uint32_t rank)
 {
     return rank / 16U * 16U + rank % 4U * 4U + rank % 16U / 4U;
 }
 
+// 判断不同工作核能否共用已生成的路由表。
 HOST_DEVICE bool UseSharedRouteTable(const MegaMoeTilingData* t)
 {
     return UseRouteAllGather(t) && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
            t->combineQuantMode == COMBINE_NO_QUANT && (t->sharedExpertNum == 0U || t->h == 5120U);
 }
 
+// 由卡号确定分层通信中的主机编号。
 HOST_DEVICE uint32_t HierarchicalHost(uint32_t rank)
 {
     return rank / HIERARCHICAL_RANKS_PER_HOST;
 }
 
+// 确定负责跨主机转发的网关卡。
 HOST_DEVICE uint32_t HierarchicalGateway(uint32_t source)
 {
     return source ^ HIERARCHICAL_RANKS_PER_HOST;
@@ -145,6 +155,7 @@ HOST_DEVICE uint32_t HierarchicalPackJob()
     return 0U;
 }
 
+// 将分层发送任务映射到负责的通信单元。
 HOST_DEVICE uint32_t HierarchicalSendJob()
 {
     return 1U;
@@ -157,17 +168,20 @@ HOST_DEVICE uint32_t HierarchicalDispatchLane(uint32_t physicalJob)
     return (physicalJob & 1U) != 0U && lane < HIERARCHICAL_DISPATCH_QPS ? lane : HIERARCHICAL_DISPATCH_QPS;
 }
 
+// 求指定分层载荷的首个 token 编号。
 HOST_DEVICE uint32_t HierarchicalPayloadTokenBegin(uint32_t tokens, uint32_t lane)
 {
     return tokens * lane / HIERARCHICAL_DISPATCH_QPS;
 }
 
+// 计算参与分层归并的工作核数量。
 HOST_DEVICE uint32_t HierarchicalCombineOwnerCount(const MegaMoeTilingData* t)
 {
     const uint32_t lanes = t->bf16Decode ? HIERARCHICAL_COMBINE_QPS : 16U;
     return t->aicNum != 0U && t->aicNum < lanes ? t->aicNum : lanes;
 }
 
+// 检查共享专家归并路径需要的形状条件。
 HOST_DEVICE bool IsDsvSharedCombineShape(const MegaMoeTilingData* t)
 {
     return t->h == 5120U && t->hiddenDim == 4608U && (t->moeExpertPerRank == 12U || t->moeExpertPerRank == 13U) &&
@@ -177,18 +191,21 @@ HOST_DEVICE bool IsDsvSharedCombineShape(const MegaMoeTilingData* t)
            t->blockAivNum == 2U * t->aicNum;
 }
 
+// 判断是否让 AIV0 分担回传任务。
 HOST_DEVICE bool UseAiv0CombineOwners(const MegaMoeTilingData* t)
 {
     return UseHierarchicalRoce(t) && !t->bf16Decode &&
            !(t->bs == 96U && t->moeExpertPerRank == 13U && t->sharedFp8 && IsDsvSharedCombineShape(t));
 }
 
+// 检查当前配置能否启用 BF16 解码。
 HOST_DEVICE bool SupportsBf16Decode(const MegaMoeTilingData* t)
 {
     const bool batch = t->bs == 24U || t->bs == 48U || t->bs == 96U || t->bs == 120U || t->bs == BF16_DECODE_MAX_TOKENS;
     return batch && UseHierarchicalRoce(t) && IsDsvSharedCombineShape(t) && t->aicNum == BF16_DECODE_AICS;
 }
 
+// 根据数据类型和调度条件选择 BF16 解码路径。
 HOST_DEVICE bool UseBf16Decode(const MegaMoeTilingData* t, bool prequantized)
 {
     return !prequantized && t->sharedFp8 && SupportsBf16Decode(t);
@@ -202,11 +219,13 @@ HOST_DEVICE uint32_t HierarchicalCombineLane(const MegaMoeTilingData* t, uint32_
     return (physicalJob & 1U) == (UseAiv0CombineOwners(t) ? 0U : 1U) && lane < count ? lane : count;
 }
 
+// 将工作编号映射到紧凑的通信核编号。
 HOST_DEVICE uint32_t CompactOwner(const MegaMoeTilingData* t, uint32_t index, uint32_t count)
 {
     const uint32_t qps = HierarchicalCombineOwnerCount(t);
     return UseAiv0CombineOwners(t) ? ((index + 1U) * qps - 1U) / count : index % qps;
 }
+// 判断当前通信阶段是否允许提前收尾。
 HOST_DEVICE bool UseEarlyClosure(const MegaMoeTilingData* t)
 {
 #ifdef ACLSHMEMI_RDMA_K_BACKEND_HNS_1825
@@ -221,11 +240,13 @@ HOST_DEVICE bool UseEarlyClosure(const MegaMoeTilingData* t)
 #endif
 }
 
+// 判断输入阶段能否在其他任务结束前释放资源。
 HOST_DEVICE bool UseInputEarlyClosure(const MegaMoeTilingData* t, bool hasInputScales)
 {
     return (hasInputScales || t->bf16Decode) && UseEarlyClosure(t);
 }
 
+// 检查当前核是否承担分层回传任务。
 HOST_DEVICE bool IsHierarchicalCombineOwner(const MegaMoeTilingData* t, uint32_t physicalJob)
 {
     return UseHierarchicalRoce(t) && HierarchicalCombineLane(t, physicalJob) < HierarchicalCombineOwnerCount(t);
@@ -240,6 +261,7 @@ HOST_DEVICE uint32_t UnpermuteJobCount(const MegaMoeTilingData* t)
                : t->blockAivNum;
 }
 
+// 计算还原 token 顺序时的任务索引。
 HOST_DEVICE uint32_t UnpermuteJobIndex(const MegaMoeTilingData* t, uint32_t physicalJob)
 {
     if (UnpermuteJobCount(t) == t->blockAivNum) {
@@ -255,6 +277,7 @@ HOST_DEVICE uint32_t UnpermuteJobIndex(const MegaMoeTilingData* t, uint32_t phys
     return physicalJob - (before < count ? before : count);
 }
 
+// 计算分层通信信号在对称窗口中的位置。
 HOST_DEVICE uint64_t HierarchicalSignalOffset(HierarchicalSignal signal)
 {
     return static_cast<uint64_t>(signal) * HIERARCHICAL_FLAG_BYTES;
@@ -275,6 +298,7 @@ HOST_DEVICE int64_t CalcDispatchMaskAlignSizeBy(int64_t numMaxTokensPerRank, int
     return Ops::Base::CeilAlign(alignedRouteCount / 8, ALIGN_32);
 }
 
+// 计算分发掩码对齐后占用的空间。
 HOST_DEVICE int64_t CalcDispatchMaskAlignSize(const MegaMoeTilingData* tilingData)
 {
     return CalcDispatchMaskAlignSizeBy(static_cast<int64_t>(tilingData->numMaxTokensPerRank),
@@ -295,6 +319,7 @@ HOST_DEVICE int64_t CalcRouteIndexRecvSize(int64_t routeIndexAlignSize, int64_t 
     return Ops::Base::CeilAlign(moeExpertPerRank * epWorldSize * routeIndexAlignSize, ALIGN_512);
 }
 
+// 计算接收其他卡掩码所需的空间。
 HOST_DEVICE int64_t CalcMaskRecvSize(int64_t maskAlignSize, int64_t moeExpertPerRank, int64_t epWorldSize)
 {
     int64_t maskSlotSize = maskAlignSize + ALIGN_32;
@@ -314,6 +339,7 @@ HOST_DEVICE int64_t CalcMteExpertCountRankStride(int64_t moeExpertPerRank)
     return Ops::Base::CeilAlign(moeExpertPerRank, static_cast<int64_t>(ALIGN_32 / sizeof(int32_t)));
 }
 
+// 计算 MTE 交换专家计数的接收区大小。
 HOST_DEVICE int64_t CalcMteExpertCountRecvSize(int64_t moeExpertPerRank, int64_t epWorldSize)
 {
     return Ops::Base::CeilAlign(
@@ -326,11 +352,13 @@ HOST_DEVICE int64_t CalcMteExpertCountRecvSize(int64_t moeExpertPerRank, int64_t
 constexpr int64_t MEGA_MOE_SERVER_SIZE = 8;
 #ifdef DEEPEP_MEGAMOE_ROCE
 
+// 确定同一通信轨道覆盖的服务器规模。
 HOST_DEVICE int64_t RailServerSize(uint32_t ranksPerNode)
 {
     return ranksPerNode == HIERARCHICAL_RANKS_PER_HOST ? HIERARCHICAL_RANKS_PER_HOST : MEGA_MOE_SERVER_SIZE;
 }
 
+// 确定同一通信轨道覆盖的服务器规模。
 HOST_DEVICE int64_t RailServerSize(const MegaMoeTilingData* t)
 {
     return RailServerSize(t->dispatchRanksPerNode);
@@ -350,28 +378,33 @@ HOST_DEVICE bool UsePacketizedGatewayCombine(const MegaMoeTilingData* t)
     return UseHierarchicalRoce(t);
 }
 
+// 计算网关回传包每行的字节数。
 HOST_DEVICE int64_t CalcGatewayCombinePacketRowBytes(int64_t hidden)
 {
     return Ops::Base::CeilDiv(hidden * 2, static_cast<int64_t>(RAIL_PACKET_DATA_WORDS * sizeof(uint32_t))) *
            RAIL_PACKET_BYTES;
 }
 
+// 计算网关暂存回传结果所需的空间。
 HOST_DEVICE int64_t CalcGatewayCombineBytes(int64_t tokens, int64_t topK, int64_t hidden)
 {
     return tokens * topK * CalcGatewayCombinePacketRowBytes(hidden);
 }
 
+// 计算一个回传输入行占用的 UB 空间。
 HOST_DEVICE int64_t CalcGatewayCombineInputUbRowBytes(const MegaMoeTilingData* t)
 {
     // The VF loads 64 BF16 values at a time, including the masked final chunk.
     return CalcGatewayCombinePacketRowBytes(t->h);
 }
 
+// 计算网关规约部分和的 UB 需求。
 HOST_DEVICE int64_t CalcGatewayCombineSumUbBytes(const MegaMoeTilingData* t)
 {
     return Ops::Base::CeilAlign(static_cast<int64_t>(t->h) * 4, int64_t{256});
 }
 
+// 计算网关就绪标志需要的 UB 空间。
 HOST_DEVICE int64_t CalcGatewayCombineReadyUbBytes(const MegaMoeTilingData* t)
 {
     // Sparse snapshots keep the original top-k row positions. The last 32B
@@ -379,6 +412,7 @@ HOST_DEVICE int64_t CalcGatewayCombineReadyUbBytes(const MegaMoeTilingData* t)
     return t->topK * (CalcGatewayCombinePacketRowBytes(t->h) / RAIL_PACKET_BYTES) * ALIGN_32 + ALIGN_32;
 }
 
+// 计算网关回传规约所需的 UB 总量。
 HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t)
 {
     const int64_t reduceBytes = CalcGatewayCombineInputUbRowBytes(t) * 2U + CalcGatewayCombineSumUbBytes(t) +
@@ -388,16 +422,19 @@ HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t)
     return reduceBytes > readyBytes ? reduceBytes : readyBytes;
 }
 
+// 为当前通信轨道的报文生成识别标志。
 HOST_DEVICE int32_t RailPacketMarker(const MegaMoeTilingData* tilingData, uint32_t epoch, uint32_t totalItems)
 {
     return static_cast<int32_t>(UseHierarchicalRoce(tilingData) ? tilingData->hierarchicalSequence
                                                                 : (epoch << 24) | totalItems);
 }
 
+// 从通信组规模推导参与分层通信的服务器数。
 HOST_DEVICE int64_t CalcServerNum(int64_t epWorldSize, int64_t ranksPerServer = MEGA_MOE_SERVER_SIZE)
 {
     return Ops::Base::CeilDiv(epWorldSize, ranksPerServer);
 #else
+// 从通信组规模推导参与分层通信的服务器数。
 HOST_DEVICE int64_t CalcServerNum(int64_t epWorldSize)
 {
     return Ops::Base::CeilDiv(epWorldSize, MEGA_MOE_SERVER_SIZE);
@@ -414,6 +451,7 @@ HOST_DEVICE int64_t CalcRailTopkIdsSlotDataBytes(int64_t numMaxTokensPerRank, in
 }
 
 #ifdef DEEPEP_MEGAMOE_ROCE
+// 计算用于归并的路由权重存储大小。
 HOST_DEVICE int64_t CalcCombineWeightsBytes(int64_t tokens, int64_t topK)
 {
     return Ops::Base::CeilAlign(tokens * topK * static_cast<int64_t>(sizeof(float)), ALIGN_512);
@@ -629,6 +667,7 @@ struct PeermemInfo {
     GM_ADDR closurePtr{nullptr};
 
     HOST_DEVICE PeermemInfo() = default;
+    // 按分块参数将对称窗口划分为各阶段的收发区。
     HOST_DEVICE PeermemInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t elemsPerByte = 1,
                             uint32_t serverNum = 1)
     {
@@ -720,6 +759,7 @@ struct PeermemInfo {
 };
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+// 返回分层通信时目标信号的全局地址。
 __aicore__ inline __gm__ int32_t* HierarchicalSignalAddress(const PeermemInfo& info, HierarchicalSignal signal)
 {
     return reinterpret_cast<__gm__ int32_t*>(info.hierarchicalControlPtr + HierarchicalSignalOffset(signal));
@@ -739,6 +779,7 @@ struct PeermemInfo {
     GM_ADDR combineSendPtr;
 
     __aicore__ inline PeermemInfo() = default;
+    // 按分块参数将对称窗口划分为各阶段的收发区。
     __aicore__ inline PeermemInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t elemsPerByte = 1,
                                   uint32_t serverNum = 1)
     {

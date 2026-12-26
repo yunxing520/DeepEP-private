@@ -58,6 +58,7 @@ using WaveEpilogueTileShape = tla::Shape<tla::Int<MegaMoeBF16Impl::Wave::kGmm1Ro
 
 template <class Tensor>
 struct WaveGateUpWeight : Tensor {
+    // 定位当前波的 gate 和 up 投影权重。
     __aicore__ inline explicit WaveGateUpWeight(const Tensor& tensor) : Tensor(tensor) {}
 };
 
@@ -68,6 +69,7 @@ struct IsWaveGateUpWeight<WaveGateUpWeight<Tensor>> : std::true_type {};
 
 template <class TensorB, class WeightLayout>
 struct WaveWeightCopy {
+    // 将 gate 和 up 配对的列块按矩阵乘要求读入 L1。
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void operator()(const TensorDst& dst, const TensorSrc& src)
     {
@@ -103,6 +105,7 @@ template <class Tensor>
 struct WaveGateUpOutput : Tensor {
     using BaseTensor = Tensor;
     Tensor up;
+    // 确定 gate 和 up 投影结果的写回位置。
     __aicore__ inline WaveGateUpOutput(const Tensor& gate, const Tensor& upTensor) : Tensor(gate), up(upTensor) {}
 };
 
@@ -113,6 +116,7 @@ struct IsWaveGateUpOutput<WaveGateUpOutput<Tensor>> : std::true_type {};
 
 template <class TensorDst>
 struct WaveOutputCopy {
+    // 从累加区拆出 gate 和 up 的半块，分别写回目标张量。
     template <class TensorSrc>
     __aicore__ inline void operator()(const TensorDst& dst, const TensorSrc& src, uint8_t unitFlag = 0)
     {
@@ -157,8 +161,10 @@ public:
     Catlass::Arch::Resource<ArchTag> resource;
     BlockMmad blockMmad;
 
+    // 准备当前波的 BF16 矩阵乘资源。
     __aicore__ inline WaveMatmul() : blockMmad(resource) {}
 
+    // 计算第一层 gate 和 up 两组投影。
     __aicore__ inline void GateUp(const MegaMoeImpl::Bf16Params& params, const MegaMoeBF16Impl::Wave::Slice& slice,
                                   GM_ADDR x, __gm__ int32_t* dispatchReady, uint32_t& startBlock, uint32_t& sequence)
     {
@@ -226,6 +232,7 @@ public:
             });
     }
 
+    // 将激活结果投影回隐藏维。
     __aicore__ inline bool Down(const MegaMoeImpl::Bf16Params& params, const MegaMoeBF16Impl::Wave::Slice& slice,
                                 GM_ADDR output, uint64_t scratchRow, __gm__ int32_t* hpFlags, uint32_t& startBlock)
     {

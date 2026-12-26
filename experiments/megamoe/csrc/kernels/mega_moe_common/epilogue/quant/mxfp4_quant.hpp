@@ -16,6 +16,7 @@
 namespace DEEPEP_MEGAMOE_IMPL_NAMESPACE {
 namespace MxQuant {
 
+// 用分组比例生成打包的 MXFP4 数据。
 template <typename OutputType>
 __aicore__ inline void QuantizeMxFp4Data(__ubuf__ bfloat16_t* input, __ubuf__ uint16_t* reciprocalScale,
                                          __ubuf__ int8_t* output, uint32_t dataCount, uint16_t dataLoopCount)

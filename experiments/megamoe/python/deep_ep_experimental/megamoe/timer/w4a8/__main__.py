@@ -20,10 +20,12 @@ from .trace_parser import (
 )
 
 
+# 解析命令行中要求导出时间线的卡号。
 def parse_ranks(value):
     return parse_rank_list(value, 128)
 
 
+# 读取指定卡的设备打点并按计时协议导出流水图。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="One case's timer directory")

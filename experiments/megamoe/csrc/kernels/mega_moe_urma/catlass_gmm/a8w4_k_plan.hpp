@@ -21,6 +21,7 @@ struct A8W4KPlan {
     uint32_t ka;
     uint32_t kb;
 };
+// 规划 A8W4 矩阵乘沿 K 维的分块和尾块。
 __aicore__ constexpr inline A8W4KPlan MakeA8W4KPlan(uint32_t m, uint32_t n, bool allowDynamicB)
 {
     const uint32_t kb = allowDynamicB && m <= 128U && n <= 128U ? 512U : 256U;

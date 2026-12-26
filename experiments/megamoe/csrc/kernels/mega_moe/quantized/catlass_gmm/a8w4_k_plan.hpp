@@ -25,6 +25,7 @@ struct A8W4KPlan {
     uint32_t kb;
     uint32_t bColumns;
 };
+// 规划 A8W4 矩阵乘沿 K 维的分块和尾块。
 __aicore__ constexpr inline A8W4KPlan MakeA8W4KPlan(uint32_t m)
 {
     // 每个B槽最多64KiB，不能把K512*N256误当成一槽。

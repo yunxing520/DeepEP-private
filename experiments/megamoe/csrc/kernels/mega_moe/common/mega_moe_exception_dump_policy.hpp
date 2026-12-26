@@ -56,6 +56,7 @@ struct MegaMoeExceptionDumpPolicy {
 
 using ExceptionDumpEngine = MC2ExceptionDump::ExceptionDump<MegaMoeExceptionDumpPolicy>;
 
+// 注册异常时需要导出的算子现场。
 __aicore__ inline __gm__ GmmLoopCount* RegisterMegaMoeExceptionDump(ExceptionDumpEngine& engine, GM_ADDR dumpBase,
                                                                     GM_ADDR tilingGM,
                                                                     const MegaMoeTilingData* tilingData,
@@ -85,6 +86,7 @@ __aicore__ inline __gm__ GmmLoopCount* RegisterMegaMoeExceptionDump(ExceptionDum
     return loopCount;
 }
 
+// 记录当前矩阵乘迭代位置，便于定位异常分块。
 __aicore__ inline void UpdateGmmLoopCount(__gm__ GmmLoopCount* loopCount, LoopCountIndex index, uint64_t count)
 {
     if ASCEND_IS_NOT_AIV {

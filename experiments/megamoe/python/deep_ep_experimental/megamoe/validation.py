@@ -7,6 +7,7 @@ import math
 from deep_ep._store import StoreGroup
 
 
+# 核对 TopK 槽位和专家编号约束，避免非法路由进入设备内核。
 def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=False):
     """Validate CPU lists obtained from the actual input tensors."""
     if len(indices) != len(weights):
@@ -26,6 +27,7 @@ def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=Fals
             raise ValueError(f"token={token}: invalid routes require zero weight")
 
 
+# 跨卡汇总校验结果，使所有参与方在进入通信前获知输入错误。
 def collective_check(group, stage, error, signature=None):
     if isinstance(group, StoreGroup):
         peers = group.all_gather((error, signature), f"check:{stage}")

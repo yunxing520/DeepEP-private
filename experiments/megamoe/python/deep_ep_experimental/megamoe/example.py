@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 
+# 构造示例输入并调用 MegaMoE 前向，展示执行计划和缓冲区的使用方式。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")

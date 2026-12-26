@@ -34,12 +34,14 @@ using LaunchOptions = deep_jit::ascend::LaunchOptions;
 deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>> urma_jit(nullptr);
 bool mega_jit_ready = false;
 
+// 将一个头文件搜索目录添加到即时编译选项中。
 void AppendInclude(const fs::path& path, std::vector<fs::path>& directories)
 {
     fs::path normal = path.lexically_normal();
     if (fs::is_directory(normal)) directories.emplace_back(std::move(normal));
 }
 
+// 查找当前 Ascend 工具链的安装根目录。
 fs::path AscendHome(const std::string& requested)
 {
     std::vector<fs::path> candidates;
@@ -55,6 +57,7 @@ fs::path AscendHome(const std::string& requested)
     throw std::runtime_error("MegaMoE JIT cannot find the CANN installation; set ASCEND_HOME_PATH");
 }
 
+// 定位张量接口使用的公共头文件目录。
 fs::path TensorApiCommon(const fs::path& home)
 {
     std::vector<fs::path> candidates = {
@@ -70,6 +73,7 @@ fs::path TensorApiCommon(const fs::path& home)
         "MegaMoE JIT cannot find the Tensor API header tensor_api/tensor.h in the active CANN installation");
 }
 
+// 根据主机架构选择工具链的架构相关目录。
 fs::path AscendArchDir(const fs::path& home)
 {
     for (const char* sibling : {"aarch64-linux", "x86_64-linux", "arm64-linux"}) {
@@ -79,6 +83,7 @@ fs::path AscendArchDir(const fs::path& home)
     return home / "aarch64-linux";
 }
 
+// 组装 URMA 内核编译需要的目标架构和宏定义。
 std::vector<std::string> UrmaJitFlags()
 {
     std::vector<std::string> flags = {
@@ -102,6 +107,7 @@ std::vector<std::string> UrmaJitFlags()
     return flags;
 }
 
+// 汇集 URMA、通信库及算子头文件的搜索路径。
 std::vector<fs::path> UrmaIncludeDirs(const std::string& package_root, const std::string& ascend_home)
 {
     const fs::path root = fs::absolute(package_root).lexically_normal();
@@ -143,6 +149,7 @@ std::vector<fs::path> UrmaIncludeDirs(const std::string& package_root, const std
     return directories;
 }
 
+// 在首次编译前初始化 MegaMoE 即时编译环境。
 void EnsureMegaJit()
 {
     if (!mega_jit_ready) {
@@ -151,6 +158,7 @@ void EnsureMegaJit()
     }
 }
 
+// 根据运行配置生成用于选择和缓存 URMA 内核的特化规格。
 std::string UrmaSpec(const MegaMoeUrma::Config& config)
 {
     return std::to_string(config.sourceRowCapacity) + ", " + std::to_string(config.hidden) + ", " +
@@ -160,6 +168,7 @@ std::string UrmaSpec(const MegaMoeUrma::Config& config)
            std::to_string(config.vectorCores) + ", " + std::to_string(config.sharedMode);
 }
 
+// 生成绑定当前特化参数的 URMA 内核编译单元。
 std::string UrmaSource(bool shared, const std::string& spec)
 {
     const char* flag = shared ? "true" : "false";
@@ -183,6 +192,7 @@ std::string UrmaSource(bool shared, const std::string& spec)
     return source;
 }
 
+// 根据特化规格编译或复用对应的 URMA 内核。
 std::shared_ptr<Kernel> CompileUrma(const MegaMoeUrma::Config& config, bool shared)
 {
     EnsureMegaJit();
@@ -192,6 +202,7 @@ std::shared_ptr<Kernel> CompileUrma(const MegaMoeUrma::Config& config, bool shar
     return urma_jit->compile(variant, UrmaSource(shared, UrmaSpec(config)), options);
 }
 
+// 根据设备资源和执行计划构造内核启动选项。
 LaunchOptions MegaLaunchOptions(uint32_t block_dim, uint32_t ub_bytes, void* stream)
 {
     if (block_dim == 0 || ub_bytes == 0) {
@@ -206,6 +217,7 @@ LaunchOptions MegaLaunchOptions(uint32_t block_dim, uint32_t ub_bytes, void* str
 
 }  // namespace
 
+// 向上层提供初始化 MegaMoE 即时编译环境的入口。
 void init_mega_moe_jit(const std::string& package_root, const std::string& ascend_home)
 {
     if (mega_jit_ready) return;
@@ -217,11 +229,13 @@ void init_mega_moe_jit(const std::string& package_root, const std::string& ascen
     mega_jit_ready = true;
 }
 
+// 在正式调用或图捕获前准备所需的 URMA 内核实例。
 void warmup_mega_moe_urma_jit(const MegaMoeUrma::Config& config, bool shared)
 {
     (void)CompileUrma(config, shared);
 }
 
+// 将运行时参数绑定到已编译的 URMA 内核并提交到调用者的流。
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MegaMoeUrma::Arguments* args)
 {
     if (args == nullptr) throw std::invalid_argument("Missing URMA device arguments");

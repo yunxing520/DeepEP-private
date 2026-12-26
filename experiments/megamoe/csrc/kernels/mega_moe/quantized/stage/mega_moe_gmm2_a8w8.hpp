@@ -15,6 +15,7 @@
 // A8W8 的 MX 计算实现。W4A8 不包含此文件，不在主路径继续做权重类型分派。
 namespace MegaMoeOptimizedImpl {
 namespace GmmKernel {
+// 在 Cube 上将激活投影回隐藏维。
 template <typename BlockMmad, bool IsShared, bool NotifyCombineTileReady = false, typename WorkSet, typename Config>
 __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet, const GMMAddrInfo& gmmAddrInfo,
                                           const Config& config, uint32_t startLoopIdx, uint32_t tileNum,
@@ -69,6 +70,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     }
 }
 
+// 分派第二层计算和写回任务。
 template <typename BlockMmad, typename ElementC, bool IsShared = false, bool NotifyCombineTileReady = false,
           typename Scheduler, typename Config>
 __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& gmmAddrInfo, const Config& config,
@@ -130,6 +132,7 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
 }
 }  // namespace GmmKernel
 
+// 按分块计划执行通用第二层投影。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256, bool IsShared = false,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
@@ -166,6 +169,7 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
     startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }
 
+// 按分块计划执行通用第二层投影。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256, bool IsShared = false,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
@@ -183,6 +187,7 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
         params, gmTileSequence);
 }
 
+// 使用 A8W8 权重执行第二层矩阵乘。
 template <typename GenericElementA, typename QuantScaleType, uint32_t Gmm1TileM, bool IsShared,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
 __aicore__ inline void RunGmm2A8W8(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,

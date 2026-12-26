@@ -28,6 +28,7 @@ struct Gmm1WorkSet {
     TensorMetaInfo& metaInfoGm;
 };
 
+// 在 Cube 上计算第一层分块并写回 GM。
 template <typename BlockMmad, bool IsGmm1Interleaved, typename Config, typename TensorB, typename TensorScaleB,
           typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC>
 __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Config& config, TensorB& gmB,
@@ -60,6 +61,7 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
     }
 }
 
+// 将第一层点积直接写到向量核可读取的 UB。
 template <typename BlockMmad, bool IsGmm1Interleaved, typename Config, typename TensorB, typename TensorScaleB,
           typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC>
 __aicore__ inline void Gmm1AicMmadTileToUbGeneric(BlockMmad& blockMmad, const Config& config, TensorB& gmB,
@@ -96,6 +98,7 @@ __aicore__ inline void Gmm1AicMmadTileToUbGeneric(BlockMmad& blockMmad, const Co
     }
 }
 
+// 调度 Cube 上的第一层乘加及结果写回。
 template <typename MmadContext, bool IsShared, bool IsGmm1Interleaved, typename WorkSet, typename Config>
 __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& gmmAddrInfo, const Config& config,
                                           uint32_t startLoopIdx, uint32_t tileNum, int32_t& vecSetSyncCom,
@@ -154,6 +157,7 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
     }
 }
 
+// 处理交错存放的 gate 和 up 投影分块。
 template <bool IsWaveFlagGrained, typename Config, typename ActivationQuantOp, typename ActualShape>
 __aicore__ inline void Gmm1Aiv0InterleavedEpilogueTileGeneric(const Config& config,
                                                               ActivationQuantOp& activationQuantOp,
@@ -180,6 +184,7 @@ __aicore__ inline void Gmm1Aiv0InterleavedEpilogueTileGeneric(const Config& conf
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
 }
 
+// 在 AIV0 上完成一个分块的门控激活和量化。
 template <bool IsWaveFlagGrained, typename Config, typename ActivationQuantOp, typename ActualShape>
 __aicore__ inline void Gmm1Aiv0EpilogueTileGeneric(const Config& config, ActivationQuantOp& activationQuantOp,
                                                    const GMMAddrInfo& gmmAddrInfo, const ActualShape& actualShape,
@@ -203,6 +208,7 @@ __aicore__ inline void Gmm1Aiv0EpilogueTileGeneric(const Config& config, Activat
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
 }
 
+// 遍历本核负责的第一层输出块并执行后处理。
 template <bool IsGmm1Interleaved, bool IsWaveFlagGrained, typename WorkSet, typename Config, typename ActivationQuantOp>
 __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrInfo& gmmAddrInfo, const Config& config,
                                                uint32_t startLoopIdx, uint32_t tileNum,
@@ -228,6 +234,7 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
     }
 }
 
+// 按核类型分派第一层乘加和向量后处理。
 template <typename BlockMmad, typename ElementC, typename MakeLayoutC, bool IsShared = false,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, typename Scheduler, typename Config,
           typename ActivationQuantOp>
@@ -292,6 +299,7 @@ __aicore__ inline void Gmm1ExecGeneric(Scheduler& scheduler, const Params& param
 }
 }  // namespace GmmKernel
 
+// 按专家形状组织通用第一层投影。
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false, bool IsGmm1Interleaved = false,
@@ -343,6 +351,7 @@ __aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueEle
     startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }
 
+// 按专家形状组织通用第一层投影。
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false, bool IsGmm1Interleaved = false,
@@ -363,6 +372,7 @@ __aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueEle
         expertIdx, pingpongIdx, blockMmadContext, allowWeightL2Bypass);
 }
 
+// 使用 A8W8 权重执行第一层矩阵乘。
 template <typename QuantOutType, typename ActivationOutType, typename QuantScaleType, uint32_t Gmm1TileM,
           uint32_t EpilogueTileM, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool IsShared = false,
           typename BlockEpilogue>
@@ -388,6 +398,7 @@ __aicore__ inline void RunGmm1A8W8(const GmmExecutionConfig& gmmConfig, const Pa
     }
 }
 
+// 计算共享专家的第一层投影及门控激活。
 template <typename QuantOutType, typename WeightType, typename ActivationOutType, typename QuantScaleType,
           bool EnableA8W4, uint32_t Gmm1TileM, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
           typename BlockEpilogue>

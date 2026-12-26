@@ -25,12 +25,14 @@ constexpr uint32_t kDispatchRowsPerSlot = 1;
 constexpr uint32_t kWeightUbBytes = 4096;
 constexpr uint32_t kMetadataUbBytes = 4096;
 
+// 定位分发暂存区在 UB 中的起点。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t DispatchUbBase(uint32_t hidden)
 {
     // Two complete BF16 Combine rows precede the Dispatch ping-pong buffers.
     return 4U * ((hidden + 31U) / 32U * 32U);
 }
 
+// 计算每个波次容纳的分组数。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t GroupsPerWave(uint32_t cores, uint32_t f, uint32_t h)
 {
     const uint64_t gmm1Tiles = (static_cast<uint64_t>(f) + kPairedColumns - 1U) / kPairedColumns;
@@ -38,32 +40,38 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t GroupsPerWave(uint32_t cores, uint3
     return MegaMoeImpl::WaveGroups(cores, gmm1Tiles, gmm2Tiles, 2U);
 }
 
+// 计算本波路由元数据的空间需求。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t MetadataBytes(uint32_t world, uint32_t experts)
 {
     const uint64_t bytes = 2ULL * ((static_cast<uint64_t>(world) * experts * 4U + 31U) / 32U * 32U);
     return bytes > kMetadataUbBytes ? static_cast<uint32_t>(bytes) : kMetadataUbBytes;
 }
+// 确定 UB 中元数据区域的起始位置。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint32_t MetadataUbBase(uint32_t world, uint32_t experts)
 {
     return 248U * 1024U - MetadataBytes(world, experts);
 }
+// 检查当前波次的临时数据是否能放入缓冲区。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr bool ScratchFits(uint32_t hidden, uint32_t world = 0, uint32_t experts = 0)
 {
     // Combine and Dispatch each own two BF16 rows; their buffers coexist on AIV1.
     return 8ULL * ((hidden + 31U) / 32U * 32U) + kWeightUbBytes + MetadataBytes(world, experts) <= 248ULL * 1024ULL;
 }
 
+// 检查元数据是否能放入预留区域。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr bool MetadataFits(uint32_t world, uint32_t experts)
 {
     return MetadataBytes(world, experts) <= 248U * 1024U;
 }
 
+// 把波次编号映射为就绪标志槽位。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t ReadySlot(uint64_t expertBase, uint32_t expert, uint32_t row)
 {
     return expertBase / kGmm1Rows + expert + row / kGmm1Rows;
 }
 
 constexpr uint32_t kMaxCores = 36;
+// 判断是否延后第二层计算以重叠相邻波次。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr bool UseGmm2Lag(uint32_t sourceRows)
 {
     return sourceRows >= 512;
@@ -74,16 +82,19 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr bool UseGmm2Lag(uint32_t sourceRows)
 struct ForwardScratch {
     uint64_t rows, hpRows;
     uint32_t slotRows;
+    // 划分波次内可循环使用的前向暂存区。
     MEGA_MOE_WAVE_HOST_DEVICE constexpr ForwardScratch(uint64_t capacity, uint32_t groups, uint32_t schedule)
         : rows(MegaMoeImpl::WaveScratchRows(capacity, groups * kGroupRows)),
           hpRows(schedule ? capacity : rows),
           slotRows(rows < capacity ? groups * kGroupRows : 0U)
     {
     }
+    // 将逻辑行映射到波次暂存区。
     MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t Row(uint32_t wave, uint64_t first, uint64_t packed) const
     {
         return MegaMoeImpl::WaveScratchRow(wave, first, packed, slotRows);
     }
+    // 定位门控激活在暂存区中的行。
     MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t HpRow(uint64_t physical, uint64_t logical) const
     {
         return hpRows == rows ? physical : logical;
@@ -93,6 +104,7 @@ struct ForwardScratch {
 // Per-slice Hp/Dispatch/output counters followed by per-core issued words.
 struct ReadyLayout {
     uint64_t words, dispatchOffset, downReadyOffset, issuedOffset, releaseOffset, inputDoneOffset, outputOffset;
+    // 规划生产者和消费者之间的就绪标志布局。
     MEGA_MOE_WAVE_HOST_DEVICE constexpr ReadyLayout(uint64_t capacity, uint64_t experts, bool ring = false)
         : words((capacity + kGmm1Rows - 1U) / kGmm1Rows + experts),
           dispatchOffset((words * sizeof(int32_t) + 127U) / 128U * 128U),
@@ -118,6 +130,7 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t OutputRowsInY(uint64_t capacity, ui
 // Each Cube/Vector pair owns two Gate/Up slots. Credits are returned after the vector consumes the tile.
 constexpr uint32_t kRawStages = 2;
 constexpr uint64_t kRawTileElements = uint64_t(kGmm1Rows) * kPairedColumns;
+// 定位原始投影块在工作区内的偏移。
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t RawTileOffset(uint32_t core, uint32_t sequence)
 {
     return (core * kRawStages + sequence % kRawStages) * kRawTileElements;
@@ -138,6 +151,7 @@ constexpr uint16_t kSituOddFlag = 3;
 constexpr uint16_t kSituOddLaneBit = 16;  // FLAG_ID_MAX
 struct ForwardWorkspaceLayout {
     uint64_t readyOffset, rowsInY, weightOffset, rawGateOffset, rawUpOffset, totalBytes;
+    // 为 BF16 前向分配各阶段的工作区偏移。
     MEGA_MOE_WAVE_HOST_DEVICE constexpr ForwardWorkspaceLayout(uint64_t baseBytes, uint64_t capacity, uint64_t experts,
                                                                uint64_t hidden, uint32_t weightBytes,
                                                                uint64_t sourceRows, uint32_t groups,
@@ -223,6 +237,7 @@ MEGA_MOE_WAVE_HOST_DEVICE inline bool Next(Cursor& cursor, uint32_t& groups, uin
     return false;
 }
 
+// 根据专家分布规划每个波次的行范围。
 template <class Counts>
 MEGA_MOE_WAVE_HOST_DEVICE inline Range Plan(const Cursor& begin, uint32_t groups, uint32_t experts, uint64_t capacity,
                                             const Counts& counts)
@@ -233,6 +248,7 @@ MEGA_MOE_WAVE_HOST_DEVICE inline Range Plan(const Cursor& begin, uint32_t groups
     return range;
 }
 
+// 统计当前专家分布需要执行的波次数。
 template <class Counts>
 MEGA_MOE_WAVE_HOST_DEVICE inline uint32_t CountWaves(uint32_t groups, uint32_t experts, uint64_t capacity,
                                                      const Counts& counts)
@@ -261,6 +277,7 @@ MEGA_MOE_WAVE_HOST_DEVICE inline Range PlanScheduled(const Cursor& begin, uint32
     return range;
 }
 
+// 取出调度顺序中的下一个有效计算片段。
 template <class Counts>
 MEGA_MOE_WAVE_HOST_DEVICE inline bool NextScheduledSlice(Cursor& cursor, uint32_t& groups, uint32_t waveGroups,
                                                          uint32_t experts, uint64_t capacity, uint32_t waves,

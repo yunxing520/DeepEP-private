@@ -11,6 +11,7 @@ struct Fp8NzCopyPlan {
     uint32_t sourceGapBytes;
 };
 
+// 为 FP8 的 NZ 权重规划连续搬运范围。
 __aicore__ constexpr inline Fp8NzCopyPlan MakeFp8NzCopyPlan(uint32_t fullN, uint32_t startN, uint32_t startK,
                                                             uint32_t tileK, uint32_t tileN)
 {
@@ -18,6 +19,7 @@ __aicore__ constexpr inline Fp8NzCopyPlan MakeFp8NzCopyPlan(uint32_t fullN, uint
             tileN * 32U, (fullN - tileN) * 32U};
 }
 
+// 确定权重路径所需的缩放修正。
 __aicore__ constexpr inline uint64_t WeightFixScale(bool packedFp4)
 {
     return packedFp4 ? 64U : 1U;

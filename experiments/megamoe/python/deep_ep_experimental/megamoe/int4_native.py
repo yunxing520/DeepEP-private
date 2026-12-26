@@ -14,6 +14,8 @@ import tempfile
 TRACE_DETAIL = os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1"
 
 
+# 按通信后端、融合方式、打点和权重分组编译设备内核。
+# 缓存键覆盖源码和编译选项，文件锁避免多卡同时发布同一个库。
 def _compile(urma=False, *, fused=False, trace=False, group_k=256):
     import deep_ep
 
@@ -97,10 +99,12 @@ def _compile(urma=False, *, fused=False, trace=False, group_k=256):
 class LiquidKernels:
     """Launch on the caller's stream. Inputs have passed integer buffer preflight."""
 
+    # 加载所选量化内核并约定各入口的参数类型，使设备地址和整数参数按正确宽度传递。
     def __init__(self, urma=False, *, fused=False, trace=False, group_k=256):
         self.fused = fused
         self.lib = _compile(urma, fused=fused, trace=trace, group_k=group_k)
 
+    # 分配行编码与比例，依据激活来源选择常规量化或与 G64 分发对齐的量化入口。
     def quantize(self, x, smooth=None, *, trace_args=(), g64_dispatch=False):
         import torch
 
@@ -124,6 +128,7 @@ class LiquidKernels:
         )
         return q, scale
 
+    # 将预打包的 INT4 权重恢复为计算布局，可借助分组行尾跳过空专家。
     def decode(self, weight, active_ends=None):
         import torch
 
@@ -136,6 +141,7 @@ class LiquidKernels:
         )
         return result
 
+    # 按专家行边界执行整数矩阵乘，保留点积供后续激活或回传使用。
     def matmul(self, q, weight, ends, *, small=False, trace_args=()):
         import torch
 
@@ -157,6 +163,7 @@ class LiquidKernels:
             output_dtype=torch.int32,
         )[0]
 
+    # 对一层分组矩阵乘的输出应用量化比例，并按层选择激活或输出编码。
     def project(self, q, scale, weight, ends, row_experts, smooth=None, *, small=False, destinations=None, trace_args=()):
         import torch
 
@@ -176,6 +183,7 @@ class LiquidKernels:
             self.lib.liquid_epilogue(*args, ends.numel(), width, weight.gate_up)
         return codes, scales
 
+    # 从各专家行数构建分组信息，再执行本卡两层专家计算。
     def experts(self, q, scale, counts, weights, *, small=False):
         import torch
 
@@ -185,6 +193,7 @@ class LiquidKernels:
         row_experts = torch.arange(len(counts), dtype=torch.int32).repeat_interleave(torch.tensor(counts)).to(q.device)
         return self.grouped(q, scale, ends, row_experts, weights, small=small)
 
+    # 对已经按专家排列的输入完成两层投影和中间激活，可按回传索引写出量化结果。
     def grouped(self, q, scale, ends, row_experts, weights, *, small=False, destinations=None, trace_args=()):
         qa, sa = self.project(
             q, scale, weights.w1, ends, row_experts, weights.w2.smooth, small=small, trace_args=trace_args
@@ -193,6 +202,7 @@ class LiquidKernels:
             qa, sa, weights.w2, ends, row_experts, small=small, destinations=destinations, trace_args=trace_args
         )
 
+    # 在设备上按路由权重合并各槽位的量化结果，写入调用者的输出张量。
     def reduce(self, q, scale, weights, y):
         import torch
 

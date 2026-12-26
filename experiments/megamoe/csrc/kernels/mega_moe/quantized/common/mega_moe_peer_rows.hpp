@@ -59,6 +59,7 @@ struct PeerRowCut {
     uint32_t extraPeers;
 };
 
+// 计算该专家在各源卡上的有效行边界。
 template <typename PeerCounts>
 __aicore__ inline PeerRowLimits GetPeerRowLimits(const PeerCounts& counts, uint32_t peers)
 {
@@ -152,6 +153,7 @@ __aicore__ inline uint32_t FindRegularPeerOrdinal(const RegularPeerSlice& slice,
     return begin;
 }
 
+// 确定目标行位置对应的对端和卡内偏移。
 template <typename PeerCounts>
 __aicore__ inline PeerRowCut GetPeerRowCut(const PeerCounts& counts, uint32_t peers, const PeerRowLimits& limits,
                                            uint32_t prefixRows)
@@ -213,6 +215,7 @@ struct PeerTransfer {
 template <typename PeerCounts>
 class PeerTransferCursor {
 public:
+    // 初始化逐段遍历各卡有效行的游标。
     __aicore__ inline PeerTransferCursor(const PeerCounts& counts, const PeerRowLimits& limits,
                                          const ExpertSlice& slice, uint32_t ownedBegin, uint32_t ownedEnd,
                                          uint32_t peers, uint32_t rank, uint32_t ranksPerNode)
@@ -240,6 +243,7 @@ public:
         }
     }
 
+    // 取出下一段连续行并推进游标。
     __aicore__ inline bool Next(PeerTransfer& transfer)
     {
         while (ordinal_ < peers_ && destination_ < ownedEnd_) {

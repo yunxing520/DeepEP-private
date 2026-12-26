@@ -71,6 +71,7 @@ def _resolve_activation(activation, clamp):
     return name, betas[0], betas[1]
 
 
+# 检查 BF16 输入与对称缓冲区配置是否一致。
 def validate_buffer_inputs(b, bs):
     for name, tensor, dtype, width in (
         ("x", b.x, torch.bfloat16, b.hidden),
@@ -93,6 +94,7 @@ def validate_buffer_inputs(b, bs):
         raise ValueError("topk_weights must be bfloat16 or float32")
 
 
+# 为当前形状和训练选项准备 BF16 执行计划。
 def prepare_plan(b, bs, activation, beta1, beta2, save_type):
     from .api import _extension
 
@@ -143,6 +145,7 @@ def prepare_plan(b, bs, activation, beta1, beta2, save_type):
     return b._plan
 
 
+# 按训练状态组织 BF16 前向及反向需要保存的参数。
 def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math):
     from .api import SymmBuffer
 

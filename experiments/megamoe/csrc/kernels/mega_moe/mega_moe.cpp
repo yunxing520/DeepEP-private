@@ -59,6 +59,7 @@ __schedmode__(1) __global__
 #endif
 }
 
+// 在指定流上启动常规量化 MegaMoE 内核。
 extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, bool is_a8w4, uint8_t* context, uint8_t* x, uint8_t* x_scales,
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
@@ -104,6 +105,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
 #include "mega_moe_bf16_backward.hpp"
 #endif
 
+// 执行 BF16 前向分发、专家投影和规约。
 template <typename TopkWeightT>
 __mix__(1, 2) __global__ __aicore__
     void mega_moe_bf16_forward(GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1,
@@ -129,6 +131,7 @@ __mix__(1, 2) __global__ __aicore__
 #endif
 }
 
+// 绑定前向参数并提交 BF16 内核。
 extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x, uint8_t* topk_ids, uint8_t* topk_weights,
     uint8_t* weight1, uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* training_saved_state,
@@ -147,6 +150,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_ker
     }
 }
 
+// 提交记录阶段耗时的 BF16 前向内核。
 extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_timer_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x, uint8_t* topk_ids, uint8_t* topk_weights,
     uint8_t* weight1, uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* training_saved_state,
@@ -166,6 +170,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_tim
     }
 }
 
+// 根据前向保存状态计算 BF16 输入、权重及路由梯度。
 template <typename TopkWeightT>
 __mix__(1, 2) __global__ __aicore__
     void mega_moe_bf16_backward(GM_ADDR context, GM_ADDR gradY, GM_ADDR topkWeights, GM_ADDR weight1, GM_ADDR weight2,
@@ -189,6 +194,7 @@ __mix__(1, 2) __global__ __aicore__
 #endif
 }
 
+// 在指定流上提交 BF16 反向计算。
 extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* grad_y, uint8_t* topk_weights, uint8_t* weight1,
     uint8_t* weight2, uint8_t* grad_x, uint8_t* grad_topk_weights, uint8_t* grad_weight1, uint8_t* grad_weight2,
@@ -209,6 +215,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ke
     }
 }
 
+// 提交记录阶段耗时的 BF16 反向内核。
 extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_timer_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* grad_y, uint8_t* topk_weights, uint8_t* weight1,
     uint8_t* weight2, uint8_t* grad_x, uint8_t* grad_topk_weights, uint8_t* grad_weight1, uint8_t* grad_weight2,

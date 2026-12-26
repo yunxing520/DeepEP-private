@@ -84,12 +84,15 @@ public:
         uint64_t stageCycle[static_cast<uint32_t>(StageEnumT::END)];  // 算子各阶段时钟周期
     };
 
+    // 初始化设备异常时需要保存的现场信息。
     __aicore__ inline ExceptionDump() = default;
+    // 初始化设备异常时需要保存的现场信息。
     __aicore__ inline ExceptionDump(GM_ADDR baseAddr, GM_ADDR tilingAddr)
     {
         Init(baseAddr, tilingAddr);
     }
 
+    // 绑定异常记录区及当前分块配置地址。
     __aicore__ inline void Init(GM_ADDR baseAddr, GM_ADDR tilingAddr)
     {
         if ASCEND_IS_NOT_AIV {
@@ -122,6 +125,7 @@ public:
         }
     }
 
+    // 记录当前执行阶段，便于异常定位。
     __aicore__ inline void UpdateStage(typename Policy::StageEnumT stage)
     {
         if ASCEND_IS_NOT_AIV {
@@ -138,6 +142,7 @@ public:
         }
     }
 
+    // 导出发生异常时的算子状态。
     __aicore__ inline void Dump(GM_ADDR dumpAddr, size_t size)
     {
         if ASCEND_IS_NOT_AIV {
@@ -161,6 +166,7 @@ public:
         DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(headerGlobal_);
     }
 
+    // 导出发生异常时的算子状态。
     __aicore__ inline void Dump(GM_ADDR dumpAddr, size_t blockCount, size_t blockLen, size_t srcStride)
     {
         if ASCEND_IS_NOT_AIV {
@@ -185,6 +191,7 @@ public:
     }
 
 private:
+    // 保存当前任务的分块配置。
     __aicore__ inline void DumpTilingData(GM_ADDR dumpAddr, GM_ADDR tilingAddr, size_t tilingSize)
     {
         if (tilingAddr == nullptr || tilingSize == 0) {

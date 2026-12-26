@@ -61,7 +61,9 @@ class A8W4MatmulPipeline {
     using Resource = Catlass::Gemm::Block::MegaMoeResource;
 
     struct Cube : Mmad {
+        // 提供当前分组乘法的 Cube 侧操作。
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
+        // 建立本轮分组矩阵乘的流水依赖。
         __aicore__ inline void Begin()
         {
             this->Activate();
@@ -69,6 +71,7 @@ class A8W4MatmulPipeline {
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + i);
             }
         }
+        // 收尾本轮矩阵乘并交还流水资源。
         __aicore__ inline void End(bool outputDrained)
         {
             // Finish GM stores before the base restores the MM layout and the next slice reuses L0C.
@@ -82,14 +85,17 @@ class A8W4MatmulPipeline {
     struct Vector {
         typename Prologue::Params params;
         Prologue op;
+        // 提供当前分组乘法的向量侧操作。
         __aicore__ inline Vector(Resource& resource)
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
+        // 建立本轮分组矩阵乘的流水依赖。
         __aicore__ inline void Begin()
         {
             op.Activate();
         }
+        // 收尾本轮矩阵乘并交还流水资源。
         __aicore__ inline void End(bool /*outputDrained*/)
         {
             // Consume the final free-buffer tokens before another slice reuses the flags/L1.
@@ -112,6 +118,7 @@ class A8W4MatmulPipeline {
     bool active_ = false;
     RowIO rowIO_{};
 
+    // 为指定矩阵构造张量视图。
     template <class Element, class Layout>
     __aicore__ inline auto Tensor(GM_ADDR address, const Layout& layout, bool bypassL2 = false)
     {
@@ -124,6 +131,7 @@ class A8W4MatmulPipeline {
     }
 
 public:
+    // 为当前专家设置分段读取和写回方式。
     __aicore__ inline void SetRowIO(const RowIO& rowIO)
     {
         rowIO_ = rowIO;
@@ -131,14 +139,18 @@ public:
 
     // Construct fixed buffer views once, without touching shared hardware events.
     __aicore__ inline A8W4MatmulPipeline() : block_(resource_) {}
+    // 绑定 A8W4 的权重预处理与矩阵乘流水。
     __aicore__ inline A8W4MatmulPipeline(const Config& config, const GMMAddrInfo& addr, GM_ADDR output)
         : A8W4MatmulPipeline()
     {
         UpdateProblem(config, addr, output);
         Begin();
     }
+    // 绑定 A8W4 的权重预处理与矩阵乘流水。
     A8W4MatmulPipeline(const A8W4MatmulPipeline&) = delete;
+    // 禁止复制持有流水资源的对象，防止重复回收。
     A8W4MatmulPipeline& operator=(const A8W4MatmulPipeline&) = delete;
+    // 收尾 A8W4 流水并释放资源。
     __aicore__ inline ~A8W4MatmulPipeline()
     {
         End();
@@ -167,6 +179,7 @@ public:
         }
     }
 
+    // 建立本轮分组矩阵乘的流水依赖。
     __aicore__ inline void Begin()
     {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -191,6 +204,7 @@ public:
     }
 
 protected:
+    // 执行当前专家的投影分块并写回结果。
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
                                              uint32_t outputN)
     {
@@ -208,6 +222,7 @@ protected:
                Catlass::EmptyClass{}, rowIO_, m, outputN);
     }
 
+    // 为即将计算的列块展开权重。
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
         auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
@@ -229,11 +244,13 @@ class CatlassGmm1 : private detail::A8W4MatmulPipeline<Config, BypassInputL2, Ro
     using Pipeline = detail::A8W4MatmulPipeline<Config, BypassInputL2, RowIO>;
 
 public:
+    // 准备第一层专家投影的计算资源。
     __aicore__ inline CatlassGmm1() = default;
     using Pipeline::Begin;
     using Pipeline::End;
     using Pipeline::SetRowIO;
 
+    // 切换专家时更新当前矩阵的维度和数据地址。
     template <class ProblemConfig>
     __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr)
     {
@@ -242,6 +259,7 @@ public:
         planarSingle_ = config.sharedPolicy.decode;
         halfN_ = config.outputN;
     }
+    // 计算指定行列范围的矩阵乘分块。
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
     {
         // Logical activation columns map to contiguous gate/up pairs in GM.
@@ -254,6 +272,7 @@ public:
             }
         }
     }
+    // 将压缩权重转换为矩阵乘使用的数值格式。
     __aicore__ inline void Dequantize(uint32_t n, uint32_t rows, uint32_t cols)
     {
         if (fused_) {
@@ -273,25 +292,30 @@ class CatlassGmm2 : private detail::A8W4MatmulPipeline<Config, BypassInputL2, Ro
     using Pipeline = detail::A8W4MatmulPipeline<Config, BypassInputL2, RowIO>;
 
 public:
+    // 准备第二层专家投影的计算资源。
     __aicore__ inline CatlassGmm2() = default;
     using Pipeline::Begin;
     using Pipeline::End;
     using Pipeline::SetRowIO;
+    // 准备第二层专家投影的计算资源。
     __aicore__ inline CatlassGmm2(const Config& config, const GMMAddrInfo& addr)
         : Pipeline(config, addr, addr.gmm2OutGlobal)
     {
     }
 
+    // 切换专家时更新当前矩阵的维度和数据地址。
     template <class ProblemConfig>
     __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr)
     {
         Pipeline::UpdateProblem(config, addr, addr.gmm2OutGlobal);
     }
 
+    // 计算指定行列范围的矩阵乘分块。
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
     {
         Pipeline::ComputeProjection(m, n, rows, cols, n);
     }
+    // 将压缩权重转换为矩阵乘使用的数值格式。
     __aicore__ inline void Dequantize(uint32_t n, uint32_t rows, uint32_t cols)
     {
         Pipeline::DequantizeWeight(n, rows, cols);

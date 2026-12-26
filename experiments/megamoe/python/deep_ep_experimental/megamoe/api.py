@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     WeightPair = tuple[Tensor, Tensor]
 
 
+# 加载 MegaMoE 原生扩展并检查当前安装是否提供所需入口。
 @lru_cache(maxsize=1)
 def _extension():
     core = require_native("MegaMoE")
@@ -47,12 +48,14 @@ def _extension():
 class _MegaRuntime(Runtime):
     _megamoe = True
 
+    # 按通信后端和训练模式初始化 MegaMoE 运行时及其对称内存。
     def __init__(self, group, capacity, timeout=120, *, bf16=False, backend="mte", debug_collectives=False, **kwargs):
         self._megamoe = not bf16
         self._megamoe_train = bf16
         self._megamoe_backend = backend
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
+    # 让 BF16 任务使用调用者所在的流。
     def use_bf16_caller_stream(self):
         # The buffer lock orders submissions on the host. Order the shared SHMEM window
         # on the device as well when successive BF16 calls use different streams.
@@ -63,12 +66,14 @@ class _MegaRuntime(Runtime):
         return caller
 
 
+# 校验并拆出两层投影对应的参数。
 def _pair(value, name):
     if not isinstance(value, tuple) or len(value) != 2:
         raise TypeError(f"{name} must be (quantized_data, E8M0_scales)")
     return value
 
 
+# 验证 FP4 专家权重的物理存储格式。
 def _check_fp4_weight_format(weight, name):
     import torch_npu
 
@@ -83,6 +88,7 @@ def _check_fp4_weight_format(weight, name):
         )
 
 
+# 检查共享专家的 FP8 权重布局。
 def _check_shared_fp8_weight_format(weight, name):
     import torch_npu
 
@@ -102,6 +108,7 @@ class SymmBuffer:
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
+    # 校验专家并行配置，为多个批次准备可复用的输入、执行计划和通信缓冲区。
     def __init__(
         self,
         group: ProcessGroup | StoreGroup,
@@ -414,6 +421,7 @@ class SymmBuffer:
         if bf16:
             self._runtime.barrier()
 
+    # 为旧调用方补齐输入缓冲区，已有分配可直接复用。
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
         import torch
@@ -440,6 +448,7 @@ class SymmBuffer:
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
         return self
 
+    # 按形状选择后端并准备对应执行计划。
     def _prepare(
         self,
         bs,
@@ -587,6 +596,7 @@ class SymmBuffer:
         if capturing and default_key:
             self._graph_plans[bs] = self._plan
 
+    # 在各 rank 上为同一 BS 准备执行计划，便于后续在固定地址上回放。
     def prepare(self, bs: int) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
         error = None
@@ -634,10 +644,12 @@ class SymmBuffer:
             collective_check(self.group, stage, error)
         return self
 
+    # 检查当前流是否正处于图捕获阶段。
     @staticmethod
     def _stream_is_capturing():
         return bool(getattr(npu_api(), "is_current_stream_capturing", lambda: False)())
 
+    # 保留当前批次的执行计划和关联资源，防止捕获的图引用失效。
     def retain_prepared_plan(self):
         """Keep a prepared quantized plan alive for graph replay on its work stream."""
         with self._lock:
@@ -657,6 +669,7 @@ class SymmBuffer:
             self._graph_plans[self._plan_bs] = self._plan
             self._retained_replay_bs.add(self._plan_bs)
 
+    # 复用准备好的本地输入以单独测量计算阶段。
     def enable_compute_replay(self):
         """Replay local expert compute using a priming forward's dispatch data."""
         with self._lock:
@@ -667,6 +680,7 @@ class SymmBuffer:
                 raise RuntimeError("Compute replay cannot be enabled during graph capture")
             self._plan.enable_compute_replay()
 
+    # 恢复包含分发和回传的完整前向。
     def disable_compute_replay(self):
         """Restore complete forwards and require a new one before re-enabling replay."""
         with self._lock:
@@ -675,17 +689,20 @@ class SymmBuffer:
                 raise RuntimeError("Compute replay requires a prepared quantized plan")
             self._plan.disable_compute_replay()
 
+    # 返回当前执行计划的本地临时区大小，对称区和输入权重另计。
     @property
     def workspace_bytes(self) -> int:
         """Prepared local scratch only; excludes symmetric heap, inputs and weights."""
         return self._plan.workspace_bytes if self._plan is not None else 0
 
+    # 返回对称缓冲区的字节容量。
     @property
     def symmetric_buffer_bytes(self) -> int:
         if self.mma_type == "int8xint4" and self._session_backend != "urma":
             return 0
         return self._runtime.native.capacity
 
+    # 报告最近一次前向实际选择的执行后端。
     @property
     def last_launched_backend(self) -> str:
         if self.mma_type == "int8xint4":
@@ -694,12 +711,14 @@ class SymmBuffer:
             return ""
         return self._plan.last_launched_backend
 
+    # 判断本次调用是否启用设备打点。
     @property
     def timer_enabled(self) -> bool:
         if self.mma_type == "int8xint4":
             return self.schedule == "static"
         return self.mma_type == "fp8xfp4" and bool(_extension().timer_enabled)
 
+    # 按当前后端的打点协议分配并清零诊断张量。
     def allocate_timer(self, *, bs: int | None = None) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
         import torch
@@ -726,6 +745,7 @@ class SymmBuffer:
             return ext.allocate_timer(self.x, backend=backend)
         return torch.zeros(ext.timer_numel, dtype=torch.int64, device=self._device)
 
+    # 在计时前让各卡共同检查路由编号和实际输入，避免图内引入额外同步。
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
         if self.mma_type == "int8xint4":
@@ -794,9 +814,11 @@ class SymmBuffer:
             self.group, "input preflight", error, (None if self.variable_token_counts else bs, x is not None)
         )
 
+    # 在提交任务前确认缓冲区仍然可用。
     def _check_ready(self):
         self._runtime.ensure_alive()
 
+    # 释放已准备的执行计划和跨卡资源。
     def destroy(self):
         with self._lock:
             if self.mma_type == "int8xint4" and self._session_backend == "urma" and not self._runtime.closed:
@@ -826,10 +848,12 @@ class SymmBuffer:
             self._mte_context = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
+    # 在对象销毁时执行资源清理。
     def __del__(self):
         warn_unclosed(self)
 
 
+# 每 128 列交替排列 gate 和 up，让一次投影分块同时获得一对门控输入。
 def _interleave_gate_up_128(tensor):
     """Permute the N axis of raw [E, 2I, ...] storage without numeric conversion."""
     experts, columns, *tail = tensor.shape
@@ -846,6 +870,7 @@ class _RoutedWeightPair(tuple):
 
     _legacy_preparation_lock = threading.Lock()
 
+    # 将标准布局与可选的分平面布局包装成权重对。
     def __new__(cls, standard, planar=None, *, tiled=False, fused=True, allow_legacy_fallback=False):
         value = super().__new__(cls, standard)
         value._planar = planar
@@ -856,9 +881,11 @@ class _RoutedWeightPair(tuple):
         value._legacy_layouts = None
         return value
 
+    # 枚举权重对持有的全部底层张量。
     def tensors(self):
         return (*self, *(self._planar or ()))
 
+    # 根据启用的融合方式选择权重布局。
     def select(self, fused):
         if tuple(t._version for t in self.tensors()) != self._versions:
             raise ValueError("Prepared routed weights/scales were modified in-place; transform raw ND weights again")
@@ -870,6 +897,7 @@ class _RoutedWeightPair(tuple):
             return tuple(self)
         raise ValueError("Prepare the legacy routed GMM1 layout for the actual BS")
 
+    # 根据旧内核的布局要求选择对应的权重副本。
     def select_legacy(self, fused, stream, *, capturing):
         if not self._allow_legacy_fallback:
             raise ValueError('This call requires routed weights prepared with layout="auto" or layout="legacy"')
@@ -891,6 +919,7 @@ class _RoutedWeightPair(tuple):
                     layouts[layout] = prepared
         return prepared.select(fused)
 
+    # 在图捕获之前准备旧版计算入口需要的权重。
     def _prepare_legacy(self, fused, stream):
         import torch
         import torch_npu
@@ -918,6 +947,7 @@ class _RoutedWeightPair(tuple):
         return prepared
 
 
+# 将 FP4 权重转换成设备矩阵乘使用的 NZ 格式。
 def _cast_fp4_nz(weight):
     import torch
     import torch_npu
@@ -927,6 +957,7 @@ def _cast_fp4_nz(weight):
     )
 
 
+# 按 N256 分块重排 E8M0 比例，使其与设备读取权重的顺序匹配。
 def _pack_weight_scale_blocks(scale):
     """Reorder E8M0 scale pairs within each N256 block."""
     import torch
@@ -938,6 +969,7 @@ def _pack_weight_scale_blocks(scale):
     return raw.transpose(2, 3).contiguous().reshape(scale.shape).view(torch.float8_e8m0fnu)
 
 
+# 在 NZ 转换前将 FP4 权重按 K512、N256 分块，单独处理尾部。
 def _tilepack_fp4_for_nz_cast(weight):
     """Invert the NZ cast's transpose to materialize K512/N256 tiles, including K tails."""
     import torch
@@ -955,6 +987,7 @@ def _tilepack_fp4_for_nz_cast(weight):
     return physical.reshape((experts, half_k // 16, columns, 16)).permute(0, 2, 1, 3).contiguous().reshape(weight.shape)
 
 
+# 从已转回 ND 的分块数据恢复原始 FP4 权重顺序。
 def _untile_fp4_weight(weight):
     """Undo tile-packing after the packed FP4 NZ tensor has been cast to ND."""
     import torch
@@ -976,6 +1009,7 @@ def _untile_fp4_weight(weight):
     return torch.cat(blocks, dim=2)
 
 
+# 将交错存储的投影列恢复成前半 gate、后半 up 的布局。
 def _deinterleave_gate_up_128(tensor):
     """Restore the planar [gate | up] column order."""
     experts, columns, *tail = tensor.shape
@@ -987,6 +1021,7 @@ def _deinterleave_gate_up_128(tensor):
     )
 
 
+# 将模型提供的两层 ND 权重转换为设备计算所需的布局，供后续前向复用。
 def transform_weights_for_mega_moe(
     l1_weights: WeightPair,
     l2_weights: WeightPair,
@@ -1024,6 +1059,7 @@ def transform_weights_for_mega_moe(
     real_torch = hasattr(torch, "Tensor") and isinstance(getattr(torch, "Tensor", None), type)
     if real_torch:
 
+        # 按输入格式决定是否需要转换为 BF16。
         def _maybe_bf16(v):
             if isinstance(v, torch.Tensor):
                 return v, None
@@ -1153,6 +1189,7 @@ def transform_weights_for_mega_moe(
     return tuple(transformed)
 
 
+# 接收显式激活、TopK 路由和两层权重，按缓冲区配置调用融合前向。
 def mega_moe(
     x,
     topk_idx,
@@ -1189,6 +1226,7 @@ def mega_moe(
     )
 
 
+# 统一处理前向参数校验、后端选择及实际内核调用。
 def _run(
     x,
     topk_idx,
@@ -1271,6 +1309,7 @@ def _run(
         if shared_owner.count != b.num_shared_experts:
             raise ValueError("Shared TensorList expert count differs from buffer num_shared_experts")
 
+    # 校验并拆分共享专家投影的权重与比例。
     def _unpack_shared(value, name):
         if real_torch and isinstance(value, torch.Tensor):
             return value, None
@@ -1540,6 +1579,7 @@ def _run(
         return result
 
 
+# 从对称缓冲区读取输入和路由，将量化专家的归并结果直接写入 BF16 输出。
 def fp8_fp4_mega_moe(
     y: Tensor,
     l1_weights: WeightPair,
@@ -1591,6 +1631,7 @@ def fp8_fp4_mega_moe(
     )
 
 
+# 根据缓冲区的激活与保存策略执行 BF16 前向，按需保留反向所需的中间结果。
 def bf16_mega_moe(
     y,
     l1_weights,

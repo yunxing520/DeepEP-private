@@ -11,10 +11,12 @@ from .. import parse_rank_list
 from .trace_parser import export_rank, write_trace
 
 
+# 解析命令行中要求导出时间线的卡号。
 def parse_ranks(value):
     return parse_rank_list(value, 1024)
 
 
+# 将选择的卡和阶段导出为可查看的跟踪记录。
 def export(directory, ranks, *, include_wait=False, merge=True, output_dir=None):
     directory = Path(directory)
     output = Path(output_dir) if output_dir is not None else directory
@@ -29,6 +31,7 @@ def export(directory, ranks, *, include_wait=False, merge=True, output_dir=None)
     return len(combined)
 
 
+# 读取指定卡的设备打点并按计时协议导出流水图。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)

@@ -12,6 +12,7 @@
 namespace deepep::megamoe::quantized_buffers {
 namespace {
 
+// 描述 token 分发中各个缓冲区的大小和位置。
 template <typename Config, typename Tiling>
 Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub)
 {
@@ -44,6 +45,7 @@ Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub)
     return c;
 }
 
+// 划分生成对端发送掩码所需的空间。
 template <typename Config, typename Tiling>
 Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub)
 {
@@ -88,6 +90,7 @@ Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, u
     return c;
 }
 
+// 规划按原始 token 顺序规约所需的暂存区。
 template <typename Config, typename Tiling>
 Config UnpermuteConfig(const Tiling& t, uint32_t core_tokens, uint32_t ub)
 {
@@ -125,6 +128,7 @@ Config UnpermuteConfig(const Tiling& t, uint32_t core_tokens, uint32_t ub)
     return c;
 }
 
+// 按形状和核数配置反排列阶段使用的缓冲区。
 template <typename Config, typename Tiling>
 void SetUnpermuteConfigs(Tiling& t, uint32_t ub)
 {

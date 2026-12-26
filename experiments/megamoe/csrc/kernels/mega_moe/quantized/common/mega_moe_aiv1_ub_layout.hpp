@@ -32,6 +32,7 @@ struct Aiv1ResidentUbLayout {
 #define MEGAMOE_UB_PLAN_INLINE constexpr inline
 #endif
 
+// 按常驻数据的对齐要求调整 UB 偏移。
 MEGAMOE_UB_PLAN_INLINE uint64_t AlignResidentUb(uint64_t n)
 {
     return (n + 31U) / 32U * 32U;

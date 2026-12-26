@@ -53,11 +53,13 @@ static_assert(activationOffset + 24 * activationWords <= returnOffset);
 static_assert(returnOffset + 24 * returnWords <= tailOffset);
 static_assert(tailOffset + 2 * tailWords <= detailStride);
 
+// 在阶段时间表之后定位指定核的细粒度打点区。
 __aicore__ inline __gm__ int64_t* Detail(__gm__ int64_t* trace, int block)
 {
     return trace + 12 * 84 * 192 + detailStride * block;
 }
 
+// 将当前设备时钟写入指定打点槽。
 __aicore__ inline void Tick(__gm__ int64_t* address)
 {
     asc_store_dev(address, asc_get_system_cycle());
@@ -65,6 +67,7 @@ __aicore__ inline void Tick(__gm__ int64_t* address)
 
 // The enclosing span supplies the high bits. Store both VF issue
 // timestamps in a single GM write, including a possible 32-bit wrap.
+// 将一次向量指令提交的起止时钟低位合并写出，减少打点对流水的扰动。
 __aicore__ inline void RecordIssue(__gm__ int64_t* address, int64_t begin)
 {
     const uint64_t end = asc_get_system_cycle();
@@ -73,12 +76,14 @@ __aicore__ inline void RecordIssue(__gm__ int64_t* address, int64_t begin)
 
 // Use a single producer per expert for a fenced observation. The other
 // lanes retain their ordinary asynchronous dependencies.
+// 在采样核上等待向量指令完成，使结束时间包含实际执行而非仅提交。
 __aicore__ inline void FinishVector()
 {
     AscendC::SetFlag<AscendC::HardEvent::V_S>(6);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(6);
 }
 
+// 记录标量等待搬运事件的起止时刻，用于分析写回数据可读前的等待。
 __aicore__ inline void SampleFix(__gm__ int64_t* sample)
 {
     const int64_t begin = asc_get_system_cycle();
@@ -97,11 +102,14 @@ struct TraceSpan {
     __gm__ int64_t* record;
     int64_t start;
 
+    // 选定当前阶段和核的记录区，保存进入作用域时的设备时钟。
     __aicore__ inline TraceSpan(__gm__ int64_t* data, TraceStage stage, int lane)
         : record(data + (static_cast<int>(stage) * lanes + lane) * words), start(asc_get_system_cycle()) {}
 
+    // 在阶段内部记录指定里程碑的设备时钟。
     __aicore__ inline void mark(int index) { asc_store_dev(record + index, asc_get_system_cycle()); }
 
+    // 退出作用域时成对写入开始与结束时刻，覆盖提前返回的路径。
     __aicore__ inline ~TraceSpan()
     {
         const int64_t end = asc_get_system_cycle();

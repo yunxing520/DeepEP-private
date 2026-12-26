@@ -49,6 +49,7 @@ struct SituGluParams {
     float invAlpha;
 };
 
+// 执行 SiTUGLU 门控激活，生成第二层投影的输入。
 template <typename InputType, bool FuseTopkWeight, bool IsLinear>
 __aicore__ inline void RunSiTUGLU(const GatedActivationTileContext<InputType>& context, const SituGluParams& params)
 {

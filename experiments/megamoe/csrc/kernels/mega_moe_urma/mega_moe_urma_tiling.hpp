@@ -42,10 +42,12 @@ constexpr uint32_t kLocalFlagRouteSourcesDone = 7U;  // committed AIV0 source sn
 
 // Separate cache lines: per-core L1 ownership handoff shared W8 -> routed W4 -> shared W8.
 constexpr uint32_t kLocalFlagSharedL1Released = 16U;
+// 定位路由预处理已释放的本地标志。
 MEGAMOE_URMA_TILING_INLINE constexpr uint32_t LocalFlagRoutedPrologueReleased(uint32_t cubeCores)
 {
     return kLocalFlagSharedL1Released + cubeCores;
 }
+// 计算共享专家需要的本地同步标志数。
 MEGAMOE_URMA_TILING_INLINE constexpr uint32_t SharedLocalFlagCount(uint32_t cubeCores)
 {
     return kLocalFlagSharedL1Released + 2U * cubeCores;
@@ -65,6 +67,7 @@ constexpr uint64_t kReduceSelfDependency = uint64_t{1} << 63U;
 constexpr uint32_t kProtocol = 1;
 constexpr uint32_t kDeviceRoutingProtocol = 8;
 #define MEGAMOE_URMA_ROUTE_REORDER 1
+// 统计需要分配打点记录的核数量。
 MEGAMOE_URMA_TILING_INLINE constexpr uint32_t TimerCores(uint32_t cubeCores)
 {
     return cubeCores * 3U;
@@ -72,6 +75,7 @@ MEGAMOE_URMA_TILING_INLINE constexpr uint32_t TimerCores(uint32_t cubeCores)
 constexpr uint32_t kTimerCores = TimerCores(kAic);
 constexpr uint32_t kTimerPhases = 8U;
 constexpr uint32_t kTimerRecordElements = 16U;
+// 计算完整 URMA 计时区所需的元素数。
 MEGAMOE_URMA_TILING_INLINE constexpr uint64_t TimerElements(uint32_t cubeCores)
 {
     return static_cast<uint64_t>(TimerCores(cubeCores)) * kTimerPhases * kTimerRecordElements;

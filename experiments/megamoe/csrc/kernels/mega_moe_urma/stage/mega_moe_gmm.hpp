@@ -24,17 +24,20 @@ using UrmaMegaMoeImpl::Get;
 
 // A fragment is a compute M256 group of one expert. Row segments preserve its
 // input/output correspondence with the original source-major communication CVs.
+// 从路由描述恢复本次计算涉及的专家及分段输入输出。
 template <class S>
 __aicore__ inline Fragment LoadFragment(const Arguments& args, uint32_t index)
 {
     return RuntimeFragment<S>(args, index);
 }
 
+// 定位当前计算任务使用的同步标志。
 __aicore__ inline __gm__ int32_t* ComputeFlag(uint64_t base, uint64_t index)
 {
     return reinterpret_cast<__gm__ int32_t*>(base + index * kFlagBytes);
 }
 
+// 等待指定计算阶段的完成标志。
 __aicore__ inline void WaitComputeFlag(uint64_t base, uint64_t index, uint32_t expected)
 {
     auto* flag = ComputeFlag(base, index);
@@ -42,18 +45,21 @@ __aicore__ inline void WaitComputeFlag(uint64_t base, uint64_t index, uint32_t e
     }
 }
 
+// 计算专家片段在第一层占用的矩阵分块数。
 template <class S>
 __aicore__ inline uint32_t FragmentGmm1Tiles(const Arguments& args, const Fragment& fragment)
 {
     return Gmm1ComputeTileCount<S>(fragment.rows);
 }
 
+// 计算专家片段在第二层占用的矩阵分块数。
 template <class S>
 __aicore__ inline uint32_t FragmentGmm2Tiles(const Arguments& args, const Fragment& fragment)
 {
     return ComputeTileCount(fragment.rows, S::kHidden);
 }
 
+// 按专家编号解析当前权重的设备地址。
 __aicore__ inline GM_ADDR ResolveExpertAddress(uint64_t baseOrTable, bool isTable, uint64_t expert, uint64_t byteOffset)
 {
     if (isTable) {
@@ -66,12 +72,14 @@ __aicore__ inline GM_ADDR ResolveExpertAddress(uint64_t baseOrTable, bool isTabl
     return reinterpret_cast<GM_ADDR>(baseOrTable + byteOffset);
 }
 
+// 计算中间激活在环形缓冲区中的行位置。
 __aicore__ inline uint64_t ActivationRingRow(const Arguments& args, const Fragment& fragment, uint32_t group)
 {
     return args.activationRingGroups != 0U ? static_cast<uint64_t>(group % args.activationRingGroups) * kComputeTileM
                                            : fragment.rowBegin;
 }
 
+// 判断收集激活的槽位能否复用。
 template <class S>
 __aicore__ inline bool IsGatherRingSlotFree(const Arguments& args, uint32_t group)
 {
@@ -82,6 +90,7 @@ __aicore__ inline bool IsGatherRingSlotFree(const Arguments& args, uint32_t grou
            static_cast<int32_t>(FragmentGmm1Tiles<S>(args, prevFrag));
 }
 
+// 等待第二层所需的环形缓冲槽位可用。
 template <class S>
 __aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& fragment)
 {
@@ -103,6 +112,7 @@ __aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& 
 
 // Routed callers pass S::kIntermediate; the optional shared expert keeps its
 // separately planned projection width and passes it explicitly.
+// 按专家和行范围定位第一层矩阵乘的输入、权重及输出。
 template <class S>
 __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1Addresses(const Arguments& args, const Fragment& fragment,
                                                              uint32_t intermediate)
@@ -125,6 +135,7 @@ __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm1Addresses(const Arguments& ar
     return addr;
 }
 
+// 组织第二层投影所需的输入、权重和输出地址。
 template <class S>
 __aicore__ inline UrmaMegaMoeImpl::GMMAddrInfo Gmm2Addresses(const Arguments& args, const Fragment& fragment,
                                                              uint32_t intermediate)
@@ -172,6 +183,7 @@ static_assert(kActualActivationUb.firstInputOffsetBytes == ActivationUbContract:
                   kActualActivationUb.scaleElementCapacity == ActivationUbContract::scaleElements,
               "URMA activation UB contract must match the shared epilogue");
 
+// 为当前片段建立分段行的读写映射。
 template <class S, typename RowIO>
 __aicore__ inline RowIO FragmentRowIO(const Arguments& args, const Fragment& fragment)
 {
@@ -188,6 +200,7 @@ __aicore__ inline RowIO FragmentRowIO(const Arguments& args, const Fragment& fra
             RuntimeSegments<S>(args, fragment)};
 }
 
+// 确定该专家片段的实际矩阵形状。
 template <class S>
 __aicore__ inline UrmaMegaMoeImpl::ProblemShape FragmentShape(const Arguments& args, const Fragment& fragment,
                                                               uint32_t intermediate)
@@ -195,6 +208,7 @@ __aicore__ inline UrmaMegaMoeImpl::ProblemShape FragmentShape(const Arguments& a
     return {fragment.rows, static_cast<int64_t>(intermediate) * 2, S::kHidden, 0};
 }
 
+// 记录用于识别专家片段的打点元数据。
 __aicore__ inline TraceMeta FragmentTraceMeta(const Fragment& fragment, uint32_t index)
 {
     TraceMeta meta;
@@ -207,6 +221,7 @@ __aicore__ inline TraceMeta FragmentTraceMeta(const Fragment& fragment, uint32_t
     return meta;
 }
 
+// 记录分块坐标和计算阶段以便还原流水。
 __aicore__ inline TraceMeta ComputeTileTraceMeta(const TraceMeta& fragmentMeta, uint32_t m, uint32_t n, uint32_t rows,
                                                  uint32_t columns)
 {
@@ -238,6 +253,7 @@ __aicore__ inline void CompleteComputeContext()
 // their independent completion backend and do not consume these two channels.
 using UrmaContinuousGmm = ContinuousMatmul<UrmaProblemConfig>;
 
+// 执行当前专家片段的矩阵乘及相关后处理。
 template <class S, class TimerT>
 __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block, uint32_t fragmentIndex,
                                           uint32_t firstTile, bool gmm1, UrmaContinuousGmm& pipeline,
@@ -307,6 +323,7 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
     timer.End(phase);
 }
 
+// 从设备路由计划中读取一批计算描述。
 __aicore__ inline ComputeBatchRange LoadComputeBatch(const Arguments& args, uint32_t index)
 {
     const auto* gm = reinterpret_cast<__gm__ ComputeBatch*>(args.computeBatches) + index;
@@ -314,6 +331,7 @@ __aicore__ inline ComputeBatchRange LoadComputeBatch(const Arguments& args, uint
     return ComputeBatchFragments(batch);
 }
 
+// 取得当前核下一项投影任务。
 __aicore__ inline ComputeBatchTask LoadComputeTask(const Arguments& args, uint32_t index)
 {
     const auto* gm = reinterpret_cast<__gm__ ComputeBatchTask*>(args.computeTasks) + index;
@@ -323,6 +341,7 @@ __aicore__ inline ComputeBatchTask LoadComputeTask(const Arguments& args, uint32
 // Only an AIC and its paired AIV0 enter this routine. They use the identical
 // host-planned expert schedule and global tile ownership. SwiGLU remains
 // independent; the GMM1 M-group window covers earlier activation latency.
+// 让 Cube 和权重准备核沿同一计算任务表推进，保证所需权重与当前分块对应。
 template <class S, class TimerT>
 __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer)
 {
@@ -355,6 +374,7 @@ __aicore__ inline void RunCubeAndPrologue(const Arguments& args, uint32_t block,
     }
 }
 
+// 检查该组所有输入行是否已经到齐。
 template <class S>
 __aicore__ inline bool AreGroupInputsReady(const Arguments& args, const Fragment& fragment)
 {
@@ -380,6 +400,7 @@ __aicore__ inline bool AreGroupInputsReady(const Arguments& args, const Fragment
 // A single worker owns a whole group's scales. Arbitrary segment row offsets
 // cannot be represented safely by the MX zZ L1 copy, so gather just this small
 // plane in aligned UB rows, then store compact GM rows for the original loader.
+// 根据路由行段把第一层输入比例收集到与激活一致的位置。
 template <class S, uint32_t FixedBytes>
 __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragment& fragment, uint32_t index,
                                             Timer& timer)
@@ -430,6 +451,7 @@ __aicore__ inline void GatherInputScaleImpl(const Arguments& args, const Fragmen
     timer.TraceEnd(TraceEvent::InputScaleGather, start, meta);
 }
 
+// 按输入行顺序收集对应的量化比例。
 template <class S>
 __aicore__ inline void GatherInputScale(const Arguments& a, const Fragment& f, uint32_t i, Timer& t)
 {
@@ -439,6 +461,7 @@ __aicore__ inline void GatherInputScale(const Arguments& a, const Fragment& f, u
         GatherInputScaleImpl<S, 0U>(a, f, i, t);
 }
 
+// 对就绪的第一层分块执行门控激活。
 template <class S>
 __aicore__ inline void RunReadyActivationTile(const Arguments& args, uint32_t worker, const Fragment& fragment,
                                               uint32_t fragmentIndex, uint32_t tile, UrmaActivation& epilogue,
@@ -498,6 +521,7 @@ __aicore__ inline void RunReadyActivationTile(const Arguments& args, uint32_t wo
 // gather itself costs. Activation keeps tile granularity (one tile per turn),
 // and Pack only fills the bubbles the two stages above leave unused.
 // Reorder is exclusively performed by peer communication owners.
+// 消费第一层就绪分块，完成激活与量化并交给第二层。
 template <class S>
 __aicore__ inline void RunActivation(Arguments& args, uint32_t worker, Timer& timer)
 {
@@ -627,6 +651,7 @@ class UbRoutedActivation {
 
 public:
     static constexpr uint32_t kColumns = 128U;
+    // 绑定路由计划、片上资源和两层投影的张量地址。
     template <class S>
     __aicore__ inline void Init(const Arguments& a)
     {
@@ -647,6 +672,7 @@ public:
         op_.UpdateNextProblem({0, S::kIntermediate, 0, 0});
     }
 
+    // 为当前核选择计算实现，执行已分配的专家分块。
     template <class S, class TimerT>
     __aicore__ inline void Run(const Arguments& a, const Fragment& f, uint32_t group, uint32_t tile, TimerT& timer)
     {
@@ -657,6 +683,7 @@ public:
     }
 
 private:
+    // 按任务表驱动矩阵乘、向量后处理及就绪交接。
     template <class S, bool Early, class TimerT, class ActivationOp>
     __aicore__ inline void RunImpl(const Arguments& a, const Fragment& f, uint32_t group, uint32_t tile, TimerT& timer,
                                    ActivationOp& op)

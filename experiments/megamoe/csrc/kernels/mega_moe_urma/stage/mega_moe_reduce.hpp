@@ -15,6 +15,7 @@ namespace MegaMoeUrma {
 // All 28 steady Pack owners publish this existing counter only after Close().
 // S1 also counts 28 startup-only AIV0 owners (no startup join). No producer
 // waits for Reduce, so consumers may wait here without delaying a producer.
+// 在还原 token 之前等待打包核发布逆映射。
 template <class S>
 __aicore__ inline void WaitPackInverseReady(const Arguments& args)
 {
@@ -38,6 +39,7 @@ constexpr uint64_t kReduceMaskedDependency = ~uint64_t{0};
 // from prior epochs are never read; building per-route dependencies is optional
 // (skipped when allInputsReady is already true). Each route slot stays distinct,
 // including repeated expert choices for one token.
+// 将规约阶段需要的逆映射及路由信息装入工作区。
 template <class S>
 __aicore__ inline void PrepareReduceMetadata(const Arguments& args, uint64_t firstRoute, uint32_t routes,
                                              AscendC::LocalTensor<int64_t>& inverse,
@@ -119,6 +121,7 @@ static_assert(ReduceUbContract::inputFp32Offset % 32U == 0U && ReduceUbContract:
               ReduceUbContract::remoteCacheOffset % 32U == 0U && ReduceUbContract::selfCacheOffset % 32U == 0U &&
               ReduceUbContract::issuedOffset % 32U == 0U && ReduceUbContract::routeRingOffset % 32U == 0U);
 
+// 检查当前 token 的所有规约输入是否到齐。
 template <class S>
 __aicore__ inline bool AllReduceInputsReady(const Arguments& args)
 {
@@ -127,11 +130,13 @@ __aicore__ inline bool AllReduceInputsReady(const Arguments& args)
     return AscendC::ReadGmByPassDCache(flag) == static_cast<int32_t>(S::kEp);
 }
 
+// 读取对应的规约就绪位。
 __aicore__ inline bool ReduceBitSet(AscendC::LocalTensor<uint32_t>& bits, uint32_t index)
 {
     return (bits.GetValue(index / 32U) & (uint32_t{1} << (index % 32U))) != 0U;
 }
 
+// 标记指定规约输入已经就绪。
 __aicore__ inline void SetReduceBit(AscendC::LocalTensor<uint32_t>& bits, uint32_t index)
 {
     const uint32_t word = index / 32U;
@@ -140,6 +145,7 @@ __aicore__ inline void SetReduceBit(AscendC::LocalTensor<uint32_t>& bits, uint32
 
 // Never wait inside a token probe. A false dependency immediately returns to
 // the scanner. Only positive observations are cached, for this invocation.
+// 检查当前 token 对应的回传是否齐备，就绪后发起该行规约。
 template <class S>
 __aicore__ inline bool TryReduceToken(const Arguments& args, AscendC::LocalTensor<uint64_t>& dependencies,
                                       AscendC::LocalTensor<uint32_t>& remoteCache,
@@ -169,6 +175,7 @@ __aicore__ inline bool TryReduceToken(const Arguments& args, AscendC::LocalTenso
     return true;
 }
 
+// 在消费前检查回传依赖并确定可处理的行。
 __aicore__ inline void GateReduceInputs()
 {
     using namespace AscendC;
@@ -188,6 +195,7 @@ __aicore__ inline void GateReduceInputs()
 template <typename Element, class S>
 class ReduceRoutePipeline {
 public:
+    // 绑定接收窗口和当前核的规约行区间，重置在途任务。
     __aicore__ inline void Init(const Arguments& args, uint64_t firstToken)
     {
         using namespace AscendC;
@@ -212,6 +220,7 @@ public:
         SetFlag<HardEvent::MTE2_S>(static_cast<TEventID>(Ub::readyGateEvent));
     }
 
+    // 判断是否仍有待消费的回传数据。
     __aicore__ inline bool HasPending() const
     {
         return consumed_ != submitted_;
@@ -239,6 +248,7 @@ public:
         }
     }
 
+    // 消费一个已就绪的规约任务。
     __aicore__ inline void ConsumeOne()
     {
         using namespace AscendC;
@@ -283,11 +293,13 @@ public:
         ++consumed_;
     }
 
+    // 提交已经收集到的待计算输入。
     __aicore__ inline void SubmitPendingCompute()
     {
         while (HasPending()) ConsumeOne();
     }
 
+    // 消费剩余回传结果并完成最后一批输出写回。
     __aicore__ inline void Finish()
     {
         using namespace AscendC;
@@ -315,6 +327,7 @@ private:
     AscendC::LocalTensor<uint32_t> routes_;
 };
 
+// 按 token 合并来自各专家的回传贡献。
 template <class S, typename TraceSink>
 __aicore__ inline void Reduce(const Arguments& args, uint32_t worker, TraceSink& timer)
 {
@@ -398,12 +411,14 @@ __aicore__ inline void Reduce(const Arguments& args, uint32_t worker, TraceSink&
 
 namespace MegaMoeUrma::GenericReduce {
 
+// 把成组的 BF16 输入展开为 FP32 供累加。
 __simd_callee__ inline void UnpackBf16ToFp32(vector_float& v0, vector_float& v1, vector_bfloat16_t zero_bf16,
                                              vector_bfloat16_t val)
 {
     asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0), reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, val);
 }
 
+// 将共享专家的 BF16 输出加入当前累加值。
 template <typename MaskT>
 __simd_callee__ inline void AccumulateSharedBf16(vector_float& sum0, vector_float& sum1,
                                                  __ubuf__ bfloat16_t* shared_ptr, vector_bfloat16_t zero_bf16,
@@ -417,6 +432,7 @@ __simd_callee__ inline void AccumulateSharedBf16(vector_float& sum0, vector_floa
     asc_add(sum1, sum1, v1, mask_b32);
 }
 
+// 将两组 FP32 结果舍入并写成 BF16。
 template <typename MaskT>
 __simd_callee__ inline void StoreFp32PairAsBf16(__ubuf__ bfloat16_t*& out_ptr, vector_float sum0, vector_float sum1,
                                                 MaskT mask_b32)
@@ -433,6 +449,7 @@ __simd_callee__ inline void StoreFp32PairAsBf16(__ubuf__ bfloat16_t*& out_ptr, v
 
 // Register-fused BF16->FP32->BF16 reduction VF: zero intermediate FP32 UB buffer,
 // in-place BF16 overwrite into row 0 of buf, allowing full H=4096 2-stage ping-pong.
+// 在寄存器中按路由累加一个 token 的专家输出。
 template <uint32_t TopK, bool FuseShared, bool ApplyWeight>
 __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights, uint32_t cols,
                                       uint32_t stride)
@@ -484,6 +501,7 @@ __simd_vf__ inline void ReduceTokenVF(__ubuf__ bfloat16_t* buf, __ubuf__ const f
 }
 
 // Masked variant of ReduceTokenVF for tokens with one or more topk_idx == -1 slots.
+// 将失效槽位排除后再对当前 token 做加权规约。
 template <uint32_t TopK, bool FuseShared, bool ApplyWeight>
 __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ const float* weights,
                                             uint32_t activeMask, uint32_t cols, uint32_t stride)
@@ -525,6 +543,7 @@ __simd_vf__ inline void ReduceTokenMaskedVF(__ubuf__ bfloat16_t* buf, __ubuf__ c
 
 // Fast 2-row BF16 + BF16 -> FP32 -> BF16 add for tokens whose Routed-8 sum was
 // already pre-reduced into output[globalToken] while waiting for SharedGmm2.
+// 在没有有效路由专家贡献时写入共享专家结果。
 __simd_vf__ inline void AddSharedOnlyVF(__ubuf__ bfloat16_t* buf, uint32_t cols, uint32_t stride)
 {
     constexpr uint32_t kVec = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
@@ -575,6 +594,7 @@ static_assert(ReduceUbContract::maxTokens == 400U);
 static_assert(ReduceUbContract::preReducedOffset + ReduceUbContract::preReducedBytes <= kRequiredUbBytes);
 static_assert(ReduceUbContract::payloadCapacityBytes >= 147456U);  // >= 2 * 9 * 4096 * 2B
 
+// 检查通用规约路径的输入是否完整。
 template <class S>
 __aicore__ inline bool GenericAllReduceInputsReady(const Arguments& args)
 {
@@ -583,17 +603,20 @@ __aicore__ inline bool GenericAllReduceInputsReady(const Arguments& args)
     return AscendC::ReadGmByPassDCache(flag) == static_cast<int32_t>(S::kEp);
 }
 
+// 查询通用规约位图中的指定标志。
 __aicore__ inline bool GenericReduceBitSet(AscendC::LocalTensor<uint32_t>& bits, uint32_t index)
 {
     return (bits.GetValue(index / 32U) & (uint32_t{1} << (index % 32U))) != 0U;
 }
 
+// 向通用规约位图登记就绪输入。
 __aicore__ inline void GenericSetReduceBit(AscendC::LocalTensor<uint32_t>& bits, uint32_t index)
 {
     const uint32_t word = index / 32U;
     bits.SetValue(word, bits.GetValue(word) | (uint32_t{1} << (index % 32U)));
 }
 
+// 尝试处理一个已收到全部贡献的 token。
 template <class S, uint32_t TopK>
 __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::LocalTensor<uint64_t>& dependencies,
                                              AscendC::LocalTensor<uint32_t>& remoteCache,
@@ -625,6 +648,7 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
     return true;
 }
 
+// 在通用规约前确认所有相关回传已到达。
 __aicore__ inline void GenericGateReduceInputs()
 {
     using namespace AscendC;
@@ -635,6 +659,7 @@ __aicore__ inline void GenericGateReduceInputs()
     SetFlag<HardEvent::MTE2_S>(gate);
 }
 
+// 从本核处理序号定位全局 token。
 __aicore__ inline uint64_t GenericGlobalTokenOf(uint32_t localTok, uint32_t fullGroupTokens, uint32_t groupSpan,
                                                 uint32_t worker, uint64_t tailFirst)
 {
@@ -659,6 +684,7 @@ public:
     static_assert(kChunkCols >= 128U && (kChunkCols % 128U) == 0U);
     static_assert(2U * kStageBytes <= Ub::payloadCapacityBytes);
 
+    // 绑定接收窗口和当前核的规约行区间，重置在途任务。
     __aicore__ inline void Init(const Arguments& args, uint64_t firstToken, uint32_t, uint32_t)
     {
         using namespace AscendC;
@@ -683,11 +709,13 @@ public:
     static constexpr uint32_t kModeRoutedOnly = 1U;
     static constexpr uint32_t kModeAddShared = 2U;
 
+    // 判断是否仍有待消费的回传数据。
     __aicore__ inline bool HasPending() const
     {
         return pending_;
     }
 
+    // 把当前 token 加入待规约队列。
     __aicore__ inline void SubmitToken(uint32_t token, uint64_t globalToken, uint32_t mode = kModeFull)
     {
         using namespace AscendC;
@@ -752,6 +780,7 @@ public:
         }
     }
 
+    // 消费一个已就绪的规约任务。
     __aicore__ inline void ConsumeOne()
     {
         using namespace AscendC;
@@ -798,11 +827,13 @@ public:
         pending_ = false;
     }
 
+    // 提交已经收集到的待计算输入。
     __aicore__ inline void SubmitPendingCompute()
     {
         if (pending_) ConsumeOne();
     }
 
+    // 消费剩余回传结果并完成最后一批输出写回。
     __aicore__ inline void Finish(bool finalBarrier = true)
     {
         using namespace AscendC;
@@ -834,6 +865,7 @@ private:
     AscendC::LocalTensor<float> weights_;
 };
 
+// 按隐藏维分列累加各路由贡献。
 template <class S, bool FuseShared, typename TraceSink, class Observer>
 __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uint32_t workers, uint32_t column,
                                      TraceSink& timer, Observer& observer, uint64_t& sharedReadyMask)
@@ -1044,8 +1076,10 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
 
 namespace MegaMoeUrma {
 struct NoReduceObserver {
+    // 在无需额外轮询的路径上提供统一的回调入口。
     __aicore__ inline void Poll() {}
 };
+// 按通用分工处理不同宽度和路由分布的规约。
 template <class S, bool FuseShared, class T, class O>
 __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer, O& observer)
 {
@@ -1053,6 +1087,7 @@ __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32
     // Token-outer, column-inner: each ready token completes all H slices immediately.
     GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, 0U, timer, observer, sharedReadyMask);
 }
+// 按通用分工处理不同宽度和路由分布的规约。
 template <class S, class T>
 __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer)
 {

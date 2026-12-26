@@ -9,6 +9,7 @@ from torch.autograd.function import once_differentiable
 
 
 class BF16Function(torch.autograd.Function):
+    # 将 BF16 前向接入自动求导，并为反向保存输入、权重及执行状态。
     @staticmethod
     def forward(ctx, owner, plan, config, x, ids, p, w1, w2, out):
         capture = getattr(owner, "_timer_capture", None)
@@ -43,6 +44,7 @@ class BF16Function(torch.autograd.Function):
         ctx.mark_non_differentiable(result.counts)
         return result.y, result.counts
 
+    # 取回前向保存的张量并计算输入、路由权重和专家参数的梯度。
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, _counts=None):

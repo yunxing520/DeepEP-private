@@ -19,18 +19,22 @@ namespace MegaMoeUrma {
 // empty14. One low-UB mailbox stays owned until activation/scatter completes.
 struct RoutedFixChannel {
     static constexpr uint32_t Slots = 1U, Full = 12U, Empty = 14U, Aiv1Target = 16U;
+    // 初始化消费者跟踪的完成序号。
     __aicore__ static inline void InitConsumer()
     {
         for (uint32_t i = 0; i < Slots; ++i) asc_sync_intra_arrive(PIPE_MTE3, Aiv1Target | (Empty + i));
     }
+    // 等待循环槽位可供本轮生产者写入。
     __aicore__ static inline void Acquire(uint32_t sequence)
     {
         asc_sync_intra_wait(PIPE_FIX, Aiv1Target | (Empty + sequence % Slots));
     }
+    // 向消费者发布当前槽位已就绪。
     __aicore__ static inline void Publish(uint32_t sequence)
     {
         asc_sync_intra_arrive(PIPE_FIX, Aiv1Target | (Full + sequence % Slots));
     }
+    // 在读取前等待对应波次的生产者完成。
     __aicore__ static inline void Wait(uint32_t sequence)
     {
         asc_sync_intra_wait(PIPE_MTE2, Full + sequence % Slots);
@@ -38,10 +42,12 @@ struct RoutedFixChannel {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<AscendC::TEventID>(0U));
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(static_cast<AscendC::TEventID>(0U));
     }
+    // 消费完成后归还槽位，允许下轮覆盖。
     __aicore__ static inline void Release(uint32_t sequence)
     {
         asc_sync_intra_arrive(PIPE_MTE3, Aiv1Target | (Empty + sequence % Slots));
     }
+    // 等待输出分块都被消费后回收生产者事件。
     __aicore__ static inline void DrainProducer()
     {
         for (uint32_t i = 0; i < Slots; ++i) asc_sync_intra_wait(PIPE_FIX, Aiv1Target | (Empty + i));
@@ -70,7 +76,9 @@ struct RoutedCompletionItem {
 template <class Plan, uint32_t CubeCores = kAic, uint32_t CommCores = 0U>
 class OwnedTileSequence {
 public:
+    // 建立当前核负责的分块序列。
     URMA_CURSOR_INLINE OwnedTileSequence(const Plan& p, uint32_t core) : plan_(p), core_(core) {}
+    // 找到下一个由本核负责的计算分块。
     URMA_CURSOR_INLINE bool Next(RoutedCompletionItem& item)
     {
         while (step_ < plan_.TaskCount()) {
@@ -135,13 +143,16 @@ namespace MegaMoeUrma {
 template <class Backend>
 class DeferredOutput {
 public:
+    // 记录尚未交给下游的输出分块。
     URMA_OUTPUT_INLINE explicit DeferredOutput(Backend& backend) : backend_(backend) {}
 
+    // 在下一步依赖该输出之前确认写回完成。
     URMA_OUTPUT_INLINE void BeforeDependency(bool ready)
     {
         if (!ready) Flush();
     }
 
+    // 提交后登记当前分块及后续需要发送的完成信号。
     URMA_OUTPUT_INLINE void AfterSubmit(bool gmm1, uint64_t tile, const TraceMeta& meta)
     {
         Flush();
@@ -152,6 +163,7 @@ public:
         meta_ = meta;
     }
 
+    // 发布暂存的输出完成信息。
     URMA_OUTPUT_INLINE void Flush()
     {
         if (!pending_) return;
@@ -182,15 +194,19 @@ namespace MegaMoeUrma {
 template <class Backend>
 class TileCompletion {
 public:
+    // 跟踪单个计算块从提交到完成的状态。
     URMA_TILE_INLINE explicit TileCompletion(Backend& backend) : backend_(backend) {}
+    // 切换计算阶段前结清已有依赖。
     URMA_TILE_INLINE void BeforeStage(bool gmm1)
     {
         if (pending_ && gmm1_ != gmm1) Flush();
     }
+    // 在下一步依赖该输出之前确认写回完成。
     URMA_TILE_INLINE void BeforeDependency(bool ready)
     {
         if (!ready) Flush();
     }
+    // 提交后登记当前分块及后续需要发送的完成信号。
     URMA_TILE_INLINE void AfterSubmit(bool gmm1, uint64_t tile, const TraceMeta& meta)
     {
         // The old fence was captured before the tile just submitted.
@@ -201,6 +217,7 @@ public:
         tile_ = tile;
         meta_ = meta;
     }
+    // 发布暂存的输出完成信息。
     URMA_TILE_INLINE void Flush()
     {
         if (!pending_) return;
@@ -221,24 +238,29 @@ namespace MegaMoeUrma {
 template <class S>
 struct DeviceRoutePlanView {
     const Arguments& a;
+    // 返回当前计算批内的任务数量。
     __aicore__ inline uint32_t TaskCount() const
     {
         return a.config.computeTaskCount;
     }
+    // 按任务序号查找对应的计算描述。
     __aicore__ inline ComputeBatchTask Task(uint32_t i) const
     {
         const auto* p = reinterpret_cast<const __gm__ ComputeBatchTask*>(a.computeTasks) + i;
         return {p->stage, p->batchIndex};
     }
+    // 取得当前任务所属的计算批。
     __aicore__ inline ComputeBatch Batch(uint32_t i) const
     {
         const auto* p = reinterpret_cast<const __gm__ ComputeBatch*>(a.computeBatches) + i;
         return {p->fragmentBegin, p->fragmentCount};
     }
+    // 返回当前计算范围覆盖的分块数。
     __aicore__ inline uint32_t Tiles(bool g1) const
     {
         return g1 ? Gmm1ComputeTileCount<S>(kComputeTileM) : ComputeTileCount(kComputeTileM, S::kHidden);
     }
+    // 定位计算任务所属的路由组。
     __aicore__ inline Fragment Group(uint32_t group) const
     {
         return RuntimeFragment<S>(a, group);
@@ -247,7 +269,9 @@ struct DeviceRoutePlanView {
 template <class S>
 class OwnedRouteTileCursor {
 public:
+    // 从本核被分配的首个路由分块开始遍历。
     __aicore__ OwnedRouteTileCursor(const Arguments& a, uint32_t core) : plan_{a}, sequence_(plan_, core) {}
+    // 找到下一个由本核负责的计算分块。
     __aicore__ inline bool Next(RoutedCompletionItem& item)
     {
         return sequence_.Next(item);
@@ -257,6 +281,7 @@ private:
     DeviceRoutePlanView<S> plan_;
     OwnedTileSequence<DeviceRoutePlanView<S>, S::kCubeCores, CommunicationWorkers<S>()> sequence_;
 };
+// 记录已提交的路由计算及重排进度。
 __aicore__ inline __gm__ int32_t* RoutedIssued(const Arguments& a, uint32_t core)
 {
     return reinterpret_cast<__gm__ int32_t*>(a.gmmIssued + uint64_t(core) * kFlagBytes);
@@ -264,11 +289,14 @@ __aicore__ inline __gm__ int32_t* RoutedIssued(const Arguments& a, uint32_t core
 
 class RoutedCompletionProducer {
 public:
+    // 建立路由计算完成事件的发布端。
     __aicore__ RoutedCompletionProducer(const Arguments& a, uint32_t core) : a_(a), core_(core) {}
+    // 等待循环槽位可供本轮生产者写入。
     __aicore__ inline void Acquire()
     {
         RoutedFixChannel::Acquire(sequence_);
     }
+    // 提交当前分块的完成信号并推进生产序号。
     __aicore__ inline void Commit()
     {
         RoutedFixChannel::Publish(sequence_);
@@ -276,6 +304,7 @@ public:
         // wait for that hardware event before setting any compute-ready flag.
         AscendC::WriteGmByPassDCache(RoutedIssued(a_, core_), static_cast<int32_t>(++sequence_));
     }
+    // 确保所有已提交的分块都完成交接。
     template <class TimerT>
     __aicore__ inline void Finish(TimerT& timer)
     {
@@ -293,7 +322,9 @@ private:
 template <class S>
 class RoutedCompletionConsumer {
 public:
+    // 建立消费计算完成事件的向量侧状态。
     __aicore__ RoutedCompletionConsumer(const Arguments& a, uint32_t core) : a_(a), core_(core), cursor_(a, core) {}
+    // 初始化消费者的分块游标和写回完成状态。
     __aicore__ inline void Init()
     {
         RoutedFixChannel::InitConsumer();
@@ -305,6 +336,7 @@ public:
         Prepare();
         return exhausted_;
     }
+    // 返回已提交但需要跟踪的任务数量。
     __aicore__ inline uint32_t IssuedCount()
     {
         Prepare();
@@ -312,6 +344,7 @@ public:
         if (consumed_ >= issued_) issued_ = static_cast<uint32_t>(AscendC::ReadGmByPassDCache(RoutedIssued(a_, core_)));
         return consumed_ < issued_ ? issued_ - consumed_ : 0U;
     }
+    // 检查下一项任务是否为第一层投影。
     __aicore__ inline bool NextIsGmm1()
     {
         Prepare();
@@ -339,12 +372,14 @@ public:
         m.columns = item.gmm1 ? kGmm1LogicalTileN : kComputeTileN;
         timer.TraceEnd(item.gmm1 ? TraceEvent::Gmm1TileDrain : TraceEvent::Gmm2Drain, start, m);
     }
+    // 回收已经完成的分块并释放其占用的槽位。
     __aicore__ inline void ReleaseCompleted()
     {
         RoutedFixChannel::Release(consumed_ - 1U);
     }
 
 private:
+    // 准备跟踪下一批输出分块的完成状态。
     __aicore__ inline void Prepare()
     {
         if (!prepared_ && !exhausted_) {
@@ -371,6 +406,7 @@ namespace MegaMoeUrma {
 // tile can still be waiting on hardware: never grow this batch while waiting,
 // and never cross into GMM1 when a Reorder batch is already in progress.
 constexpr uint32_t kDirectReorderBatch = 1U;
+// 按已提交的次序处理重排任务的完成信息。
 template <class Consumer, class Work, class TimerT>
 URMA_COMPLETION_INLINE uint32_t ConsumeIssuedReorders(Consumer& completion, Work& work, TimerT& timer)
 {

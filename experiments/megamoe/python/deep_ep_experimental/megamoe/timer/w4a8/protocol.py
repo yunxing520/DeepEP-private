@@ -73,6 +73,7 @@ class TimerLayout:
     total: int
 
 
+# 根据计时协议构造事件数据和计数区的布局。
 def _layout(names):
     slots = len(FIXED_NAMES) + len(names) * MAX_DYNAMIC_ITER
     counters = (slots * 2 + 15) // 16 * 16
@@ -107,6 +108,7 @@ WAVE_ID_PER_CORE = LAYOUT.wave_id_per_core
 TOTAL_BUFFER_SIZE = LAYOUT.total
 
 
+# 按记录区长度识别生成数据时使用的计时布局。
 def layout_for_size(size):
     if size == LAYOUT.total:
         return LAYOUT

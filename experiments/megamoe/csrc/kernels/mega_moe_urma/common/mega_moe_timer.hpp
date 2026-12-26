@@ -18,16 +18,21 @@ enum Phase : uint32_t { Pack = 0, Dispatch, Gmm1, Activation, Gmm2, Combine, Bar
 // for kind 2; words 8..9 hold received bytes/rows for kind 2. No cross-rank
 // clock subtraction is valid.
 struct NoopTimer {
+    // 记录当前依赖等待开始的时间。
     __aicore__ inline uint64_t TraceWaitBegin() const
     {
         return 0U;
     }
+    // 记录指定流水阶段的起点。
     __aicore__ inline uint64_t TraceBegin() const
     {
         return 0U;
     }
+    // 为关闭打点的执行路径提供空的事件结束回调。
     __aicore__ inline void TraceEnd(TraceEvent, uint64_t, const TraceMeta& = TraceMeta{}) {}
+    // 在关闭打点时保留阶段开始接口，便于共用调度代码。
     __aicore__ inline void Begin(Phase) {}
+    // 在关闭打点时保留阶段结束接口。
     __aicore__ inline void End(Phase, uint64_t = 0U) {}
 };
 
@@ -50,6 +55,7 @@ enum class CoarsePhase : uint32_t {
 
 class Timer {
 public:
+    // 检查是否需要额外采集诊断数据。
     __aicore__ inline bool DiagnosticEnabled() const
     {
         return address_ != 0U || traceAddress_ != 0U;
@@ -57,6 +63,7 @@ public:
 
     // Retain the successful observation in scalar state. Trace/aggregate GM
     // writes happen only at FinishTrace, outside the cooperative/Reduce loop.
+    // 暂存分发接收记录，在通信与规约结束后集中写回。
     __aicore__ inline void RecordDispatchReceive(uint32_t peer, uint32_t cv, uint32_t rows, uint64_t bytes)
     {
         if (!DiagnosticEnabled()) return;
@@ -67,10 +74,12 @@ public:
         dispatchBytes_ = bytes;
     }
 
+    // 判断打点记录是否属于共享专家路径。
     __aicore__ inline void SharedMode()
     {
         shared_ = true;
     }
+    // 初始化当前核的计时上下文及事件写入位置。
     __aicore__ inline void Init(uint64_t address, uint64_t traceAddress = 0U, uint64_t traceCapacity = 0U,
                                 bool coarse = false)
     {
@@ -92,10 +101,12 @@ public:
 #endif
     }
 
+    // 记录当前依赖等待开始的时间。
     __aicore__ inline uint64_t TraceWaitBegin() const
     {
         return 0U;
     }
+    // 记录指定流水阶段的起点。
     __aicore__ inline uint64_t TraceBegin() const
     {
         return traceAddress_ == 0U || coarse_ ? 0U : AscendC::GetSystemCycle();
@@ -111,6 +122,7 @@ public:
         WriteTrace(event, start, end, meta);
     }
 
+    // 将本核的事件信息写入打点缓冲区。
     __aicore__ inline void WriteTrace(TraceEvent event, uint64_t start, uint64_t end, const TraceMeta& meta)
     {
         if (traceCount_ >= traceCapacity_) {
@@ -138,12 +150,14 @@ public:
         ++traceCount_;
     }
 
+    // 开始记录粗粒度阶段耗时。
     __aicore__ inline void CoarseBegin(CoarsePhase phase)
     {
         if (!coarse_ || traceAddress_ == 0U) return;
         const uint32_t p = static_cast<uint32_t>(phase);
         if (coarseStart_[p] == 0U) coarseStart_[p] = AscendC::GetSystemCycle();
     }
+    // 完成粗粒度阶段计时。
     __aicore__ inline void CoarseEnd(CoarsePhase phase)
     {
         if (!coarse_ || traceAddress_ == 0U) return;
@@ -153,6 +167,7 @@ public:
 
     // Called once by every AIC/AIV engine, including engines with zero events.
     // An unfinished kernel leaves a zero header and is rejected by the reader.
+    // 将缓存的事件写回设备内存，最后发布有效记录头。
     __aicore__ inline void FinishTrace()
     {
         if (dispatchTick_ != 0U && address_ != 0U) {
@@ -214,6 +229,7 @@ public:
         FlushTraceLine(header);
     }
 
+    // 记录指定阶段的起始时钟。
     __aicore__ inline void Begin(Phase phase)
     {
         if (address_ == 0U) return;
@@ -221,6 +237,7 @@ public:
         if (count_[phase] == 0U) first_[phase] = start_[phase];
     }
 
+    // 记录阶段结束时钟及相关工作量。
     __aicore__ inline void End(Phase phase, uint64_t bytes = 0U, bool submissionOnly = false)
     {
         if (address_ == 0U) return;
@@ -243,6 +260,7 @@ public:
                                           AscendC::DcciDst::CACHELINE_OUT>(tensor);
     }
 
+    // 记录当前发送批次完成的时刻。
     __aicore__ inline void MarkSendComplete(Phase phase)
     {
         if (address_ == 0U) return;
@@ -257,12 +275,14 @@ private:
     uint64_t dispatchBytes_ = 0U;
     uint32_t dispatchPeer_ = 0U, dispatchCv_ = 0U, dispatchRows_ = 0U;
     bool shared_ = false;
+    // 生成解码打点所需的记录头。
     __aicore__ inline __gm__ uint64_t* TraceHeader() const
     {
         return reinterpret_cast<__gm__ uint64_t*>(traceAddress_) +
                static_cast<uint64_t>(core_) * (kTraceHeaderElements + traceCapacity_ * kTraceRecordElements);
     }
 
+    // 将已填充的事件行写回全局内存。
     __aicore__ inline void FlushTraceLine(__gm__ uint64_t* record) const
     {
         AscendC::GlobalTensor<uint64_t> tensor;
@@ -294,6 +314,7 @@ namespace MegaMoeUrma {
 // No CQ access, remote loads, credit updates, new signals or quiet.
 class DispatchReceiveObserver {
 public:
+    // 初始化当前核的计时上下文及事件写入位置。
     __aicore__ inline void Init(Timer& timer)
     {
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -328,6 +349,7 @@ public:
         (void)rows;
 #endif
     }
+    // 检查计时所跟踪的异步操作是否结束。
     __aicore__ inline void Poll()
     {
 #ifdef DEEPEP_MEGAMOE_TIMER

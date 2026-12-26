@@ -57,6 +57,7 @@ public:
 
     void enable_compute_replay();
     void disable_compute_replay();
+    // 查询当前计划是否使用已缓存输入回放本地计算。
     bool compute_replay_enabled() const
     {
         return compute_replay_;
@@ -64,31 +65,37 @@ public:
     void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
     torch::Tensor local_compute_output();
 
+    // 检查当前形状是否具备优化内核。
     bool optimized_available() const
     {
         return static_cast<bool>(optimized_tiling_);
     }
 
+    // 返回本地工作区实际占用的字节数。
     int64_t workspace_bytes() const
     {
         return workspace_.numel();
     }
 
+    // 取得执行计划持有的工作区张量。
     torch::Tensor workspace_tensor() const
     {
         return workspace_;
     }
 
+    // 取得保存设备上下文的张量。
     torch::Tensor context_tensor() const
     {
         return context_;
     }
 
+    // 返回该计划配置的通信后端名称。
     const std::string& backend_name() const
     {
         return backend_name_;
     }
 
+    // 报告最近一次前向实际选择的执行后端。
     const std::string& last_launched_backend() const
     {
         return last_launched_backend_;
@@ -152,6 +159,7 @@ public:
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
                  const std::string& save_type, bool fp32_p, const std::string& activation = "swiglu",
                  double activation_beta2 = 0.0);
+    // 返回本地工作区实际占用的字节数。
     int64_t workspace_bytes() const
     {
         return workspace_.defined() ? workspace_.numel() : 0;

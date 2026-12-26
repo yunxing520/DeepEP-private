@@ -48,6 +48,7 @@ struct SituParams {
     bool linearUp;
 };
 
+// 整理 SiTUGLU 的系数供向量计算使用。
 __aicore__ inline SituParams MakeSituParams(float betaGate, float betaUp)
 {
     SituParams p;

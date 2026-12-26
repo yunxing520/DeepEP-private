@@ -68,10 +68,12 @@ struct RowSliceReady {
     __gm__ int32_t* slots{nullptr};
     uint64_t first{0};
     uint32_t tileRows{128};
+    // 检查反向计算依赖的行段是否就绪。
     __aicore__ inline RowSliceReady(GM_ADDR base, uint64_t expertBase, uint32_t expert, uint32_t m)
         : slots(reinterpret_cast<__gm__ int32_t*>(base)), first(expertBase / m + expert), tileRows(m)
     {
     }
+    // 定位当前行块在梯度就绪表中的信号地址。
     __aicore__ inline __gm__ int32_t* Slot(uint32_t row) const
     {
         return slots + (first + row / tileRows) * 16U;
@@ -117,6 +119,7 @@ struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bf
 
     template <class TensorC>
     struct CopyL0CToDst {
+        // 将反向矩阵乘结果写入目标分块并传递完成标志。
         template <class TensorDst, class TensorSrc>
         CATLASS_DEVICE void operator()(TensorDst const& dst, TensorSrc const& src, uint8_t unitFlag = 0)
         {
@@ -158,12 +161,15 @@ public:
                                                              bfloat16_t, bfloat16_t, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
+        // 为反向矩阵乘绑定分块资源。
         __aicore__ inline explicit BlockMmad(Catlass::Arch::Resource<ArchTag>& r) : BaseBlockMmad(r) {}
+        // 使用调用方提供的内存原位构造分块对象。
         __aicore__ inline static void* operator new(size_t, void* address)
         {
             return address;
         }
     };
+    // 组织反向分组矩阵乘所需的地址和形状。
     __aicore__ inline BackwardGroupMatmulParam() : blockMmad(resource)
     {
         blockNum = AscendC::GetBlockNum();
@@ -468,6 +474,7 @@ __aicore__ inline void GMM2GradSwiGLUGradGM(
 // produce tile i+1 while the other AIV consumes tile i. A slot is reused only
 // after its AIV has published completion through the matching cross-core
 // event.
+// 配合两条 AIV 流水计算第二层输入梯度和门控梯度。
 template <class WeightLayout, typename TopkWeightT>
 __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
     BackwardGroupMatmulParam<RowMajor, WeightLayout, DUAL_AIV_TARGET>& gmm2Params,

@@ -85,6 +85,7 @@ private:
         uint32_t tileCount = 0U;
     };
     uint32_t dispatchFirstRow_ = 0;
+    // 将当前波次的行范围和缓冲槽绑定到执行状态。
     __aicore__ inline void BindWave(uint64_t wave, uint32_t logicalBegin)
     {
         const uint32_t slots = params_.tilingData->scratchWaveSlots;
@@ -93,6 +94,7 @@ private:
             params_.workspaceInfo.waveRowDelta = static_cast<int64_t>(row) - logicalBegin;
         }
     }
+    // 检查是否有空闲资源接收下一波数据。
     __aicore__ inline bool CanDispatch(uint64_t wave)
     {
         const uint32_t slots = params_.tilingData->scratchWaveSlots;
@@ -102,6 +104,7 @@ private:
         return ReadGmByPassDCache(flag) >=
                static_cast<int32_t>((wave / slots) * gmmExecutionConfig_.blockJob.totalJobs);
     }
+    // 在最后一个消费者结束后归还波次资源。
     __aicore__ inline void ReleaseWave(uint64_t wave)
     {
         const uint32_t slots = params_.tilingData->scratchWaveSlots;
@@ -116,15 +119,18 @@ private:
     __aicore__ inline bool TryRunReadyCombine(const AivTaskCursor& cursor);
     __aicore__ inline bool NextGmm2Completion(AivTaskCursor& cursor);
     __aicore__ inline bool TryReceiveGmm2Completion(const AivTaskCursor& cursor, int32_t& completedSequence);
+    // 判断是否由 AIV 确认 GMM2 写回完成。
     __aicore__ inline bool UsesAivGmm2Completion() const
     {
         return params_.workspaceInfo.gmm2SubmittedPtr != nullptr;
     }
+    // 判断是否让第二层计算落后第一层一个波次。
     __aicore__ inline bool UsesGmm2WaveLag() const
     {
         return commonConfig_.tokenNum > 256U;
     }
     __aicore__ inline void ProcessAiv1PriorityStages(int32_t& readySequence);
+    // 检查专家和行号是否落在当前波次内。
     __aicore__ inline bool IsPositionWithinWave(const ExpertTokenPosition& position, uint32_t waveMGroupCount) const
     {
         return position.expertIdx < commonConfig_.moeExpertPerRank && waveMGroupCount < mGroupsPerWave_;
@@ -320,6 +326,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     return true;
 }
 
+// 尝试回传已就绪的第二层结果。
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(const AivTaskCursor& cursor)
 {
@@ -379,6 +386,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm
     return false;
 }
 
+// 非阻塞检查 GMM2 完成信号并推进回传进度。
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryReceiveGmm2Completion(
     const AivTaskCursor& cursor, int32_t& completedSequence)
@@ -665,6 +673,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     timer_.SetWave(AscendTimer::NO_WAVE);
 }
 
+// 调度 A8W4 的分发、权重展开、两层矩阵乘及回传。
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process()
 {

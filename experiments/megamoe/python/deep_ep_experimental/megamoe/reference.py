@@ -14,12 +14,14 @@ _code = np.arange(127)
 FP8_POSITIVE = np.where(_code < 8, _code * 2.0**-9, (1 + (_code % 8) / 8) * np.exp2(_code // 8 - 7)).astype(np.float32)
 
 
+# 按 BF16 精度舍入参考计算的中间值。
 def bf16(x):
     x = np.ascontiguousarray(x, dtype=np.float32)
     bits = x.view(np.uint32)
     return ((bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)) & np.uint32(0xFFFF0000)).view(np.float32)
 
 
+# 将 FP8 编码恢复为浮点值。
 def fp8_decode(codes):
     codes = np.asarray(codes, dtype=np.uint8)
     magnitude = codes & 127
@@ -28,6 +30,7 @@ def fp8_decode(codes):
     return FP8_POSITIVE[magnitude] * np.where(codes & 128, -1.0, 1.0).astype(np.float32)
 
 
+# 把参考值映射到 FP8 表示。
 def fp8_encode(x):
     x = np.asarray(x, dtype=np.float32)
     if not np.isfinite(x).all():
@@ -54,11 +57,13 @@ def quantize_input(x):
     return codes, (exponent + 127).astype(np.uint8)
 
 
+# 用量化比例还原输入激活。
 def dequantize_input(codes, scales):
     scale = np.exp2(np.asarray(scales, dtype=np.int16) - 127).astype(np.float32)
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
+# 按存储格式解包专家权重供参考矩阵乘使用。
 def unpack_weight(pair, *, weight_bits=4):
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)
@@ -92,6 +97,7 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
     return tuple(result)
 
 
+# 计算单个专家的两层投影及门控激活作为对照。
 def expert_forward(x, w1, w2):
     first = bf16(x @ w1.T)
     gate, up = np.split(first, 2, axis=-1)
@@ -111,6 +117,7 @@ def local_reference(x, indices, weights, l1, l2, first_expert):
     return result
 
 
+# 统计实际结果与参考输出的误差。
 def error_metrics(actual, expected):
     if actual.shape != expected.shape:
         raise ValueError("Reference and result shapes differ")

@@ -15,11 +15,13 @@ struct Gmm2AivCompletion {
     static constexpr uint32_t kEmpty = 1U;
     static constexpr uint32_t kAiv1 = 16U;
 
+    // 初始化消费者跟踪的完成序号。
     __aicore__ static inline void InitConsumer()
     {
         AscendC::CrossCoreSetFlag<kMode, PIPE_S>(kEmpty);
     }
 
+    // 向 GMM2 消费者公布本次已提交的任务。
     __aicore__ static inline void Submit(__gm__ int32_t* submitted, int32_t sequence)
     {
         AscendC::CrossCoreWaitFlag<kMode, PIPE_FIX>(kAiv1 | kEmpty);
@@ -27,6 +29,7 @@ struct Gmm2AivCompletion {
         AscendC::WriteGmByPassDCache(submitted, sequence);
     }
 
+    // 检查是否还有尚未确认的 GMM2 任务。
     __aicore__ static inline bool HasPending(__gm__ int32_t* submitted, int32_t completed)
     {
         return AscendC::ReadGmByPassDCache(submitted) > completed;
@@ -41,6 +44,7 @@ struct Gmm2AivCompletion {
         ++completed;
     }
 
+    // 等到所有在途 GMM2 任务均已交接。
     __aicore__ static inline void Drain(AscendC::TEventID fenceEvent)
     {
         AscendC::CrossCoreWaitFlag<kMode, PIPE_FIX>(kAiv1 | kEmpty);

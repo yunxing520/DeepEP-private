@@ -40,19 +40,23 @@ struct DeviceRouteInfo {
 static_assert(sizeof(DeviceRouteInfo) < 32U * 1024U);
 static_assert(offsetof(DeviceRouteInfo, incoming) % 64U == 0U);
 
+// 取路由边界的较小值，限制区间末端。
 URMA_ROUTE_INLINE uint32_t RouteMin(uint32_t a, uint32_t b)
 {
     return a < b ? a : b;
 }
+// 取路由边界的较大值，限制区间起点。
 URMA_ROUTE_INLINE uint32_t RouteMax(uint32_t a, uint32_t b)
 {
     return a > b ? a : b;
 }
+// 确定本批可以一起调度的专家数。
 URMA_ROUTE_INLINE uint32_t ExpertBatchLen(const URMA_ROUTE_UB DeviceRouteInfo& r, uint32_t e, uint32_t off)
 {
     const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
     return cnt == 0U ? 0U : RouteMin(kMaxExpertBatchGroups, cnt - off);
 }
+// 将专家遍历位置推进到下一批。
 URMA_ROUTE_INLINE void AdvanceExpertBatch(const URMA_ROUTE_UB DeviceRouteInfo& r, uint32_t& e, uint32_t& off)
 {
     const uint32_t cnt = r.groupBase[e + 1U] - r.groupBase[e];
@@ -63,29 +67,35 @@ URMA_ROUTE_INLINE void AdvanceExpertBatch(const URMA_ROUTE_UB DeviceRouteInfo& r
         off += kMaxExpertBatchGroups;
     }
 }
+// 按问题规模计算路由分组的最大容量。
 URMA_ROUTE_INLINE uint64_t RouteGroupCapacity(uint64_t rows, uint32_t experts)
 {
     return (rows + 255U) / 256U + experts;
 }
+// 为最坏情况下的路由分段预留足够条目。
 URMA_ROUTE_INLINE uint64_t RouteSegmentCapacity(uint64_t rows, uint32_t world, uint32_t cv)
 {
     // Overlay boundaries of expert M256 groups and each source/expert/CV.
     return RouteGroupCapacity(rows, kExperts / world) + kExperts + (rows + cv - 1U) / cv + world;
 }
 
+// 定位路由组前缀表的起始偏移。
 URMA_ROUTE_INLINE uint64_t RouteGroupPrefixOffset()
 {
     return (sizeof(DeviceRouteInfo) + 511U) / 512U * 512U;
 }
+// 定位通信链路前缀表的起始偏移。
 URMA_ROUTE_INLINE uint64_t RouteLinkPrefixOffset(uint64_t groups)
 {
     return (RouteGroupPrefixOffset() + (groups + 1U) * sizeof(uint32_t) + 511U) / 512U * 512U;
 }
+// 计算设备路由描述与索引表占用的总字节数。
 URMA_ROUTE_INLINE uint64_t RouteInfoAllocationBytes(uint64_t groups, uint64_t chunks)
 {
     return (RouteLinkPrefixOffset(groups) + (chunks + 1U) * sizeof(uint32_t) + 511U) / 512U * 512U;
 }
 
+// 将收发统计展开成设备可以直接执行的路由和计算任务。
 template <class S, class Output>
 URMA_ROUTE_INLINE void CompileDeviceRoutes(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Output& out, bool wave12,
                                            bool reorder)
@@ -245,15 +255,18 @@ namespace MegaMoeUrma {
 struct RouteWorkRange {
     uint32_t first, last;
 };
+// 把路由表条目分配给参与建表的核。
 URMA_ROUTE_INLINE RouteWorkRange RouteWork(uint32_t count, uint32_t worker, uint32_t workers = kLocalWorkers)
 {
     return {uint32_t(uint64_t(count) * worker / workers), uint32_t(uint64_t(count) * (worker + 1U) / workers)};
 }
+// 为第一层矩阵乘规划输入分块数。
 template <class S>
 URMA_ROUTE_INLINE uint32_t PlanGmm1Tiles(uint32_t rows)
 {
     return Gmm1ComputeTileCount<S>(rows);
 }
+// 确定路由组对应的专家编号。
 template <class S>
 URMA_ROUTE_INLINE uint32_t PlanExpertForGroup(uint32_t group, const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r)
 {
@@ -267,6 +280,7 @@ URMA_ROUTE_INLINE uint32_t PlanExpertForGroup(uint32_t group, const Config& c, U
     }
     return lo;
 }
+// 确定指定计算与向量核组负责的对端。
 template <class S>
 URMA_ROUTE_INLINE uint32_t PlanPeerForCv(uint32_t cv, const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool send)
 {
@@ -274,6 +288,7 @@ URMA_ROUTE_INLINE uint32_t PlanPeerForCv(uint32_t cv, const Config& c, URMA_ROUT
     while (peer + 1U < S::kEp && (send ? r.sendCvBase[peer + 1U] : r.recvCvBase[peer + 1U]) <= cv) ++peer;
     return peer;
 }
+// 根据对端行号查找所属专家。
 template <class S>
 URMA_ROUTE_INLINE uint32_t PlanExpertForPeerRow(uint32_t peer, uint32_t row, const Config& c,
                                                 URMA_ROUTE_UB DeviceRouteInfo& r)
@@ -289,6 +304,7 @@ URMA_ROUTE_INLINE uint32_t PlanExpertForPeerRow(uint32_t peer, uint32_t row, con
     return lo;
 }
 
+// 汇总收发路由的行数、分段数和任务边界。
 template <class S>
 URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool wave12)
 {
@@ -333,6 +349,7 @@ URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInf
     c.routeSegmentCount = c.routeLinkCount = 0U;
 }
 
+// 统计当前路由组需要描述的行段数。
 template <class S>
 URMA_ROUTE_INLINE uint32_t CountGroupSegments(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, uint32_t group)
 {
@@ -348,6 +365,7 @@ URMA_ROUTE_INLINE uint32_t CountGroupSegments(const Config& c, URMA_ROUTE_UB Dev
     }
     return count;
 }
+// 统计各计算核组负责的通信链路数。
 template <class S>
 URMA_ROUTE_INLINE uint32_t CountCvLinks(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, uint32_t index)
 {
@@ -363,6 +381,7 @@ URMA_ROUTE_INLINE uint32_t CountCvLinks(const Config& c, URMA_ROUTE_UB DeviceRou
     return count;
 }
 
+// 生成每个路由组的专家及行区间描述。
 template <class S, class Prefix, class Output>
 URMA_ROUTE_INLINE void EmitRouteGroups(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Prefix& prefix, Output& out,
                                        RouteWorkRange range)
@@ -393,6 +412,7 @@ URMA_ROUTE_INLINE void EmitRouteGroups(const Config& c, URMA_ROUTE_UB DeviceRout
         out.FragmentAt(g, f);
     }
 }
+// 生成接收方使用的分块描述和目标位置。
 template <class S, class Prefix, class Output>
 URMA_ROUTE_INLINE void EmitRouteReceives(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Prefix& prefix, Output& out,
                                          RouteWorkRange range, bool reorder)
@@ -426,6 +446,7 @@ URMA_ROUTE_INLINE void EmitRouteReceives(const Config& c, URMA_ROUTE_UB DeviceRo
         out.Receive(index, chunk);
     }
 }
+// 按对端生成发送分块及其源位置。
 template <class S, class Output>
 URMA_ROUTE_INLINE void EmitRouteSends(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Output& out,
                                       RouteWorkRange range)
@@ -438,6 +459,7 @@ URMA_ROUTE_INLINE void EmitRouteSends(const Config& c, URMA_ROUTE_UB DeviceRoute
                               RouteMin(c.cvRows, rows - first), 0U, 0U, 0U});
     }
 }
+// 将待发送的行组织成打包任务。
 template <class S, class Output>
 URMA_ROUTE_INLINE void EmitRoutePack(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Output& out,
                                      RouteWorkRange range)
@@ -466,6 +488,7 @@ URMA_ROUTE_INLINE void EmitRoutePack(const Config& c, URMA_ROUTE_UB DeviceRouteI
         out.PackRows(cv, total);
     }
 }
+// 从分组结果生成两层投影的执行任务。
 template <class S, class Output>
 URMA_ROUTE_INLINE void EmitRouteTasks(const Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, Output& out, bool wave12)
 {
@@ -530,6 +553,7 @@ URMA_ROUTE_INLINE void SummarizeRouteExperts(const Config& c, URMA_ROUTE_UB Devi
     }
 }
 
+// 完成路由摘要前缀扫描，确定各类任务的写入位置。
 template <class S>
 URMA_ROUTE_INLINE void FinishRouteSummaryPrefix(Config& c, URMA_ROUTE_UB DeviceRouteInfo& r, bool wave12)
 {

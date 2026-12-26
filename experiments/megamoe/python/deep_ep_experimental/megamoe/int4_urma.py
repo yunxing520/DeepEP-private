@@ -11,6 +11,7 @@ from .int4_runtime import SMALL_BATCHES
 PACKET_MAX_BS = 16
 
 
+# 根据容量、隐藏维和专家数计算各卡必须一致的收发窗口大小。
 def symmetric_bytes(capacity, hidden, experts):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     size = 4096 + 16 * experts * 4 + 17 * capacity * 8 * (hidden + 4)
@@ -25,6 +26,7 @@ class UrmaKernels(LiquidKernels):
     # Used by cross-checkout benchmark drivers to select the matching reference.
     packet_batch_sizes = range(1, PACKET_MAX_BS + 1)
 
+    # 绑定 URMA 通信及融合前向入口，使 Python 按设备库的参数约定发起调用。
     def __init__(self, *, fused=False, trace=False, group_k=256):
         super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k)
         for func, pointers, integers in (
@@ -75,6 +77,7 @@ class UrmaKernels(LiquidKernels):
 class UrmaPlan:
     """Single-stream plan. Graphs retain their own tensor arguments until buffer teardown."""
 
+    # 将当前 BS 绑定到对称窗口，确定短包、独立计算和分组 GET 的适用条件。
     def __init__(self, buf, bs):
         import torch
         from deep_ep._native import require_native
@@ -100,6 +103,7 @@ class UrmaPlan:
         self.warm_inputs = None
         self.graph_inputs = []
 
+    # 将短批输入和路由交给融合内核，由接收卡合并本卡命中后再按卡序归并。
     def _short_packets(self, buf, kernels, weights, x, y, stats, trace_args):
         import torch
 
@@ -131,6 +135,8 @@ class UrmaPlan:
             ids.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), rank, slots, capacity, ids.element_size(), *trace_args,
         )
 
+    # 编排路由、分发、两层投影、回传和规约。
+    # 融合路径直接使用对称窗口，分步路径显式传递重排后的张量。
     def run(self, buf, weights, x, y, stats, *, timer=None):
         import torch
 
@@ -143,6 +149,7 @@ class UrmaPlan:
         lib = kernels.lib
         # Fetch the stream immediately before every direct launch. torch_npu
         # drains pending host tasks when exposing the underlying ACL stream.
+        # 在提交通信前获取当前 NPU 流和对称区基址，保证与前序张量操作按序执行。
         def context():
             return torch.npu.current_stream(self.device).npu_stream, self.base
 
@@ -209,12 +216,14 @@ class UrmaPlan:
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
             dispatch_q = packed[0].data_ptr()
 
+        # 按分发或回传方向将整组量化值和比例发送到对应卡。
         def send(pair, returning):
             lib.liquid_send(*context(), ends.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(),
                             *self.wire, returning, *trace_args)
             if not kernels.fused:
                 lib.liquid_barrier(*context(), rank)
 
+        # 同步重排量化行和比例，返回目标阶段使用的两个张量。
         def move(pair, mapping, phase):
             size = self.bs * 8 if phase == 2 else rows
             # Gather/scatter consumers read only active rows. Unpack leaves
@@ -309,6 +318,7 @@ class UrmaPlan:
             kernels.reduce(*ordered, buf.topk_weights[:self.bs], y)
 
 
+# 选择当前批次已准备的 URMA 执行计划，管理捕获期间需要保留的资源。
 def forward(buf, y, weights, x, stats, *, timer=None):
     from .int4_runtime import preflight
 

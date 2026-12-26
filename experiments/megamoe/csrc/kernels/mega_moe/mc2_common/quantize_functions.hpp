@@ -58,17 +58,20 @@ constexpr uint32_t EPS_1E_4_FP32 = 0x38D1B717;  // 1e-4 的 FP32 bit pattern，�
 
 using namespace AscendC;
 
+// 向上取整计算覆盖全部元素所需的分块数。
 template <typename T>
 __aicore__ inline T CeilDiv(T x, T y)
 {
     return (x + y - 1) / y;
 }
 
+// 返回分发量化使用的 UB 最小搬运粒度。
 __aicore__ inline constexpr uint32_t GetUbBlockSizeDispatch()
 {
     return 32U;
 }
 
+// 计算当前数据类型在向量寄存器中的处理宽度。
 __aicore__ inline constexpr uint32_t GetVRegSizeDispatch()
 {
 #if __CCE_AICORE__ == 310
@@ -78,6 +81,7 @@ __aicore__ inline constexpr uint32_t GetVRegSizeDispatch()
 #endif
 }
 
+// 提取分组最大指数以确定量化范围。
 template <typename T>
 __aicore__ inline void ComputeMaxExp(__ubuf__ T* srcAddr, __ubuf__ uint16_t* maxExpAddr, uint32_t eleNum)
 {
@@ -138,6 +142,7 @@ __aicore__ inline void ComputeMaxExp(__ubuf__ T* srcAddr, __ubuf__ uint16_t* max
     }
 }
 
+// 在裁剪后的有效范围内求最大指数。
 template <typename T>
 __aicore__ inline void ComputeMaxExpClip(__ubuf__ T* srcAddr, __ubuf__ uint16_t* maxExpAddr, uint32_t totalCountInUB)
 {
@@ -170,6 +175,7 @@ __aicore__ inline void ComputeMaxExpClip(__ubuf__ T* srcAddr, __ubuf__ uint16_t*
     }
 }
 
+// 由最大指数求出分组缩放因子。
 template <typename T>
 __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint16_t* mxScaleLocalAddr,
                                     __ubuf__ uint16_t* recipScaleLocalAddr, uint32_t scaleNum)
@@ -243,6 +249,7 @@ __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint
     }
 }
 
+// 根据裁剪边界计算量化比例。
 template <typename T, typename U>
 __aicore__ inline void ComputeScaleClip(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint16_t* mxScaleLocalAddr,
                                         __ubuf__ uint16_t* halfScaleLocalAddr, uint32_t totalScaleInUB)
@@ -350,6 +357,7 @@ __aicore__ inline void ComputeScaleClip(__ubuf__ uint16_t* maxExpAddr, __ubuf__ 
     }
 }
 
+// 按比例将浮点值编码为 FP8。
 template <typename T, typename U, RoundMode toBf16RoundMode, RoundMode roundMode>
 __aicore__ inline void ComputeFp8Data(__ubuf__ T* srcAddr, __ubuf__ uint16_t* recipScaleLocalAddr,
                                       __ubuf__ int8_t* outLocalAddr, uint32_t eleNum)
@@ -434,6 +442,7 @@ __aicore__ inline void ComputeFp8Data(__ubuf__ T* srcAddr, __ubuf__ uint16_t* re
     }
 }
 
+// 转换半精度数据以适配后续向量计算。
 template <typename T, typename U>
 __aicore__ inline void FP16Convert(Reg::RegTensor<half>& output, Reg::RegTensor<half>& input, Reg::MaskReg& mask)
 {
@@ -461,6 +470,7 @@ __aicore__ inline void FP16Convert(Reg::RegTensor<half>& output, Reg::RegTensor<
     }
 }
 
+// 生成紧凑的 FP4 编码。
 template <typename T, typename U, RoundMode toBf16RoundMode, RoundMode roundMode>
 __aicore__ inline void ComputeFp4Data(__ubuf__ T* srcAddr, __ubuf__ uint16_t* halfScaleLocalAddr,
                                       __ubuf__ int8_t* outLocalAddr, uint32_t totalCountInUB)
@@ -518,6 +528,7 @@ __aicore__ inline void ComputeFp4Data(__ubuf__ T* srcAddr, __ubuf__ uint16_t* ha
     }
 }
 
+// 按分块峰值动态计算比例并量化。
 template <typename T, typename U, RoundMode RMode, bool HasSmooth>
 __aicore__ inline void ComputePerTileDynamic(__ubuf__ T* srcAddr, __ubuf__ float* smoothLocalAddr,
                                              __ubuf__ float* scaleOutLocalAddr, __ubuf__ int8_t* outLocalAddr,
@@ -632,6 +643,7 @@ __aicore__ inline void ComputePerTileDynamic(__ubuf__ T* srcAddr, __ubuf__ float
     }
 }
 
+// 归约分块内各组的最大绝对值。
 template <typename T, bool HasSmooth>
 __aicore__ inline void ComputePerTileGroupMax(__ubuf__ T* srcAddr, __ubuf__ float* smoothLocalAddr,
                                               __ubuf__ float* groupScaleLocalAddr, uint32_t totalCountInUB)
@@ -676,6 +688,7 @@ __aicore__ inline void ComputePerTileGroupMax(__ubuf__ T* srcAddr, __ubuf__ floa
     }
 }
 
+// 由分组峰值生成当前块的量化比例。
 template <typename U>
 __aicore__ inline void ComputePerTileGroupScale(__ubuf__ float* groupScaleLocalAddr, __ubuf__ float* scaleOutLocalAddr,
                                                 uint16_t groupNum)
@@ -719,6 +732,7 @@ __aicore__ inline void ComputePerTileGroupScale(__ubuf__ float* groupScaleLocalA
     }
 }
 
+// 用已求得的分组比例编码当前分块。
 template <typename T, typename U, RoundMode RMode, bool HasSmooth>
 __aicore__ inline void QuantizePerTileWithGroupScale(__ubuf__ T* srcAddr, __ubuf__ float* smoothLocalAddr,
                                                      __ubuf__ float* groupScaleLocalAddr, __ubuf__ int8_t* outLocalAddr,
@@ -775,6 +789,7 @@ __aicore__ inline void QuantizePerTileWithGroupScale(__ubuf__ T* srcAddr, __ubuf
     }
 }
 
+// 批量计算各分块使用的动态比例。
 template <typename T, typename U, RoundMode RMode, bool HasSmooth>
 __aicore__ inline void ComputePerTileDynamicBatchScale(__ubuf__ T* srcAddr, __ubuf__ float* smoothLocalAddr,
                                                        __ubuf__ float* groupScaleLocalAddr,

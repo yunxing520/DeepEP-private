@@ -17,6 +17,7 @@ namespace MegaMoeUrma {
 #else
 #define URMA_COMM_INLINE inline
 #endif
+// 确定一次批量分发允许提交的数据块数。
 URMA_COMM_INLINE constexpr uint32_t DispatchBatchLimit(uint32_t step, uint32_t remaining, bool packFinished)
 {
     // Preserve the two startup deliveries even when the entire case fits them.
@@ -55,6 +56,7 @@ URMA_COMM_INLINE constexpr uint32_t DispatchPackAfterLimit(uint32_t sendCount, u
     return limit < totalPackRounds ? limit : totalPackRounds;
 }
 
+// 判断相邻数据块能否合并搬运。
 URMA_COMM_INLINE constexpr bool AdjacentChunks(const Chunk& first, uint64_t rows, uint32_t count, const Chunk& next)
 {
     return next.peer == first.peer && next.cv == first.cv + count && next.localRow == first.localRow + rows &&
@@ -117,10 +119,12 @@ __simd_vf__ inline void PackInverseRowsVF(__ubuf__ uint32_t* dst, uint32_t rowBe
 // Close explicitly before handing these event IDs to activation/dequant/Reduce.
 class PackPipeline {
 public:
+    // 判断当前打包分区是否还有在途任务。
     __aicore__ inline bool Active() const
     {
         return active_;
     }
+    // 登记当前发送块并提交相应的打包搬运。
     template <class S, class Completion>
     __aicore__ inline void Submit(const Arguments& args, uint64_t begin, uint64_t count, Completion& completion)
     {
@@ -236,6 +240,7 @@ public:
             batch += batchRows;
         }
     }
+    // 结束当前打包批次并提交剩余数据。
     __aicore__ inline void Close()
     {
         if (!active_) return;
@@ -251,6 +256,7 @@ public:
     }
 
 private:
+    // 确认逆映射元数据搬运完成，允许复用暂存区。
     __aicore__ inline void RetireInverseMetadata(uint32_t bank)
     {
         if (!inverseMetadataPending_[bank]) return;
@@ -264,6 +270,7 @@ private:
 };
 
 struct NoPackCompletion {
+    // 在无需跟踪异步搬运的配置下提供统一的回收入口。
     __aicore__ inline void RetirePending() {}
 };
 
@@ -291,18 +298,21 @@ namespace MegaMoeUrma {
 
 constexpr uint32_t kPackStartupRounds = 1U;
 
+// 定位打包数据可供通信核读取的就绪标志。
 __aicore__ inline __gm__ int32_t* PackReadyFlag(const Arguments& args, uint32_t peer, uint32_t cv)
 {
     return reinterpret_cast<__gm__ int32_t*>(
         args.packReady + (static_cast<uint64_t>(peer) * args.config.maxPeerChunks + cv) * kFlagBytes);
 }
 
+// 读取本次打包的数据块描述。
 template <class S>
 __aicore__ inline Chunk LoadPackChunk(const Arguments& args, uint32_t round, uint32_t peer)
 {
     return RuntimeSendChunk<S>(args, peer, round);
 }
 
+// 计算指定打包分区的首行。
 __aicore__ inline uint64_t PackPartitionBegin(uint64_t rows, uint32_t worker, uint32_t workers)
 {
     const uint64_t remainder = rows % workers;
@@ -348,6 +358,7 @@ __aicore__ inline void PackOneRound(const Arguments& args, uint32_t round, uint3
     }
 }
 
+// 标记当前打包核已完成本轮写入。
 __aicore__ inline void MarkPackWorkerComplete(const Arguments& args)
 {
     auto* done = reinterpret_cast<__gm__ int32_t*>(args.localFlags + kLocalFlagPackDone * kFlagBytes);
@@ -357,7 +368,9 @@ __aicore__ inline void MarkPackWorkerComplete(const Arguments& args)
 template <class S>
 class PackBatch {
 public:
+    // 按路由把多行量化数据整理到发送区。
     __aicore__ inline PackBatch(const Arguments& args, Timer& timer) : args_(args), timer_(timer) {}
+    // 回收在途的打包任务。
     __aicore__ inline void RetirePending()
     {
         if (!pending_) return;
@@ -365,6 +378,7 @@ public:
         AscendC::AtomicAdd(PackReadyFlag(args_, meta_.peer, meta_.cv), static_cast<int32_t>(meta_.rows));
         pending_ = false;
     }
+    // 登记当前发送块并提交相应的打包搬运。
     __aicore__ inline void Submit(uint32_t peer, uint32_t cv, uint64_t row, uint64_t rows)
     {
         if (rows == 0U) return;
@@ -385,6 +399,7 @@ public:
         timer_.TraceEnd(TraceEvent::Pack, start, meta_);
         timer_.End(Phase::Pack, meta_.bytes);
     }
+    // 发布已完成打包的行范围。
     __aicore__ inline void FlushReady()
     {
         if (!pending_) return;
@@ -394,6 +409,7 @@ public:
         meta.bytes = 0U;
         timer_.TraceEnd(TraceEvent::PackRetire, start, meta);
     }
+    // 结束当前打包批次并提交剩余数据。
     __aicore__ inline void Close()
     {
         if (!pipeline_.Active()) return;

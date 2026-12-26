@@ -59,6 +59,7 @@ constexpr AscendC::Reg::CastTrait CAST_BF16_TO_FP4 = {AscendC::Reg::RegLayout::Z
                                                       AscendC::Reg::MaskMergeMode::ZEROING,
                                                       AscendC::RoundMode::CAST_RINT};
 
+// 取得目标量化格式允许的最大指数。
 template <typename OutputType>
 __aicore__ inline uint16_t GetOutputMaxExponent()
 {

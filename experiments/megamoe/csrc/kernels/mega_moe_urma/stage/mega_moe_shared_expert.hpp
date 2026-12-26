@@ -21,10 +21,12 @@ namespace MegaMoeUrma {
 #else
 #define SHARED_INLINE inline
 #endif
+// 统计一次共享专家前向需要的计算任务数。
 SHARED_INLINE constexpr uint32_t SharedTaskCount(uint32_t bs, uint32_t intermediate)
 {
     return ((bs + 255U) / 256U) * (intermediate / 256U) * 2U;
 }
+// 计算当前核承担的共享专家任务数量。
 SHARED_INLINE constexpr uint32_t SharedOwnedTasks(uint32_t total, uint32_t worker, uint32_t cubeCores = kAic)
 {
     return worker < total ? (total - 1U - worker) / cubeCores + 1U : 0U;
@@ -32,6 +34,7 @@ SHARED_INLINE constexpr uint32_t SharedOwnedTasks(uint32_t total, uint32_t worke
 struct SharedTask {
     uint32_t group, tile, slice;
 };
+// 将任务编号映射到共享专家计算分块。
 SHARED_INLINE constexpr SharedTask SharedTaskAt(uint32_t task, uint32_t intermediate)
 {
     const uint32_t n = intermediate / 256U;
@@ -68,6 +71,7 @@ class SharedMxGmm {
     Block block_;
     UrmaMegaMoeImpl::GMMAddrInfo addr_{};
     uint32_t m_ = 0, n_ = 0, k_ = 0, scaleK_ = 0;
+    // 为共享专家操作数建立张量视图。
     template <class Element, class Layout>
     __aicore__ inline auto View(GM_ADDR p, const Layout& layout)
     {
@@ -75,6 +79,7 @@ class SharedMxGmm {
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(p));
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
+    // 选择共享专家当前层的输入输出及权重。
     __aicore__ inline void Projection(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns)
     {
         auto av = View<F>(addr_.aGlobal, tla::MakeLayout<F, Row>(m_, k_));
@@ -91,7 +96,9 @@ class SharedMxGmm {
     }
 
 public:
+    // 为共享专家准备 MX 格式的分组矩阵乘。
     __aicore__ inline SharedMxGmm() : block_(resource_) {}
+    // 切换专家时更新当前矩阵的维度和数据地址。
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -101,12 +108,15 @@ public:
         scaleK_ = p.scaleK;
         addr_ = addr;
     }
+    // 为共享专家矩阵乘提供统一的开始入口，当前实现无需额外准备。
     __aicore__ inline void Begin() {}
+    // 计算指定行列范围的矩阵乘分块。
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
     {
         Projection(m, n, rows, cols);
         if constexpr (First) Projection(m, n + n_ / 2U, rows, cols);
     }
+    // 结束当前共享专家投影的计算阶段。
     __aicore__ inline void End(bool = false)
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
@@ -132,6 +142,7 @@ class SharedBf16Gmm {
     UrmaMegaMoeImpl::GMMAddrInfo addr_{};
     uint32_t m_ = 0, n_ = 0, k_ = 0;
 
+    // 为共享专家操作数建立张量视图。
     template <class Element, class Layout>
     __aicore__ inline auto View(GM_ADDR p, const Layout& layout)
     {
@@ -139,6 +150,7 @@ class SharedBf16Gmm {
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(p));
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
+    // 选择共享专家当前层的输入输出及权重。
     __aicore__ inline void Projection(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns)
     {
         auto av = View<T>(addr_.aGlobal, tla::MakeLayout<T, Row>(m_, k_));
@@ -151,7 +163,9 @@ class SharedBf16Gmm {
     }
 
 public:
+    // 为共享专家准备 BF16 矩阵乘。
     __aicore__ inline SharedBf16Gmm() : block_(resource_) {}
+    // 切换专家时更新当前矩阵的维度和数据地址。
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -160,12 +174,15 @@ public:
         k_ = p.k;
         addr_ = addr;
     }
+    // 为共享专家矩阵乘提供统一的开始入口，当前实现无需额外准备。
     __aicore__ inline void Begin() {}
+    // 计算指定行列范围的矩阵乘分块。
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
     {
         Projection(m, n, rows, cols);
         if constexpr (First) Projection(m, n + n_ / 2U, rows, cols);
     }
+    // 结束当前共享专家投影的计算阶段。
     __aicore__ inline void End(bool = false)
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
@@ -187,6 +204,7 @@ struct SharedAddUb {
 };
 static_assert(SharedAddUb::end == 144U * 1024U);
 
+// 将共享专家结果加到路由专家输出。
 template <class S, class TraceSink>
 __aicore__ inline void SharedAdd(const Arguments& a, uint32_t worker, TraceSink& timer)
 {
@@ -254,6 +272,7 @@ __aicore__ inline void SharedAdd(const Arguments& a, uint32_t worker, TraceSink&
 namespace MegaMoeUrma {
 using SharedGmm1 = SharedMxGmm<true>;
 using SharedGmm2 = SharedMxGmm<false>;
+// 定位共享专家的输入、权重和结果张量。
 __aicore__ inline Arguments SharedView(const Arguments& a)
 {
     Arguments v = a;
@@ -272,6 +291,7 @@ __aicore__ inline Arguments SharedView(const Arguments& a)
     v.gmm2RingCvs = 0U;
     return v;
 }
+// 描述共享专家当前计算片段的行列范围。
 template <class S>
 __aicore__ inline Fragment SharedFragment(const Arguments& a, uint32_t group)
 {
@@ -284,10 +304,12 @@ struct SharedOutputBackend {
     T& timer;
     uint32_t waitVectorCores = 0U;
     bool resetSeen = false;
+    // 为下一批共享专家任务设置完成依赖。
     __aicore__ inline void Arm()
     {
         SetFlag<HardEvent::FIX_S>(EVENT_ID1);
     }
+    // 发布共享专家分块已完成的状态。
     __aicore__ inline void Complete(bool, uint64_t tile, const TraceMeta& m)
     {
         const auto start = timer.TraceBegin();
@@ -357,6 +379,7 @@ __aicore__ inline bool RunSharedGmm1PreSync(const Arguments& a, uint32_t core, u
     return false;
 }
 
+// 执行共享专家当前投影的矩阵乘。
 template <class S, bool First, class T>
 __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer, bool hasPreSync = false,
                                     uint64_t preSyncTile = 0U, bool waitAivReset = false)
@@ -441,6 +464,7 @@ struct SharedWaitScope {
     uint64_t& start;
     const TraceMeta& meta;
     TraceEvent event;
+    // 准备当前共享专家分块执行前所需的同步。
     __aicore__ inline void Before()
     {
         if (waiting) {
@@ -452,16 +476,19 @@ struct SharedWaitScope {
 template <class S>
 class SharedActivationState {
 public:
+    // 初始化共享专家激活阶段的分块进度。
     __aicore__ inline SharedActivationState(const Arguments& a, uint32_t worker, Timer& t)
         : a_(a), worker_(worker), timer_(t)
     {
         total_ = SharedTaskCount(a.config.bs, a.sharedIntermediate);
         owned_ = SharedOwnedTasks(total_, worker, S::kCubeCores);
     }
+    // 判断本核分配到的共享专家任务是否已经完成。
     __aicore__ inline bool Done() const
     {
         return finished_ == owned_;
     }
+    // 尝试处理一个已经就绪的共享专家激活块。
     template <class BeforeWork>
     __aicore__ inline bool TryOne(BeforeWork& before)
     {
@@ -584,6 +611,7 @@ public:
     }
 
 private:
+    // 记录已经交付的激活分块。
     __aicore__ inline void Mark(uint32_t i)
     {
         done_[i / 64] |= uint64_t{1} << (i % 64);
@@ -602,6 +630,7 @@ struct SharedIncoming {
     uint32_t core;
     bool peer = false, self = false;
     DispatchReceiveObserver dispatch;
+    // 检查共享专家的下一块结果是否可以交给激活流水。
     __aicore__ inline void Poll()
     {
         dispatch.Poll();
@@ -609,6 +638,7 @@ struct SharedIncoming {
     }
 };
 
+// 按就绪状态推进共享专家的门控激活。
 template <class S>
 __aicore__ inline void RunActivationShared(Arguments& args, uint32_t worker, Timer& timer)
 {

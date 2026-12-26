@@ -34,7 +34,9 @@ public:
              uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
              bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint);
     ~UrmaPlan();
+    // 构造 URMA 执行计划，绑定工作区、通信通道和设备参数。
     UrmaPlan(const UrmaPlan&) = delete;
+    // 禁止复制持有直连通信通道的执行计划。
     UrmaPlan& operator=(const UrmaPlan&) = delete;
 
     void release_direct_channels() noexcept;
@@ -49,11 +51,13 @@ public:
         c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
         c10::optional<torch::Tensor> shared_table, bool shared_is_nz);
 
+    // 取得执行计划持有的工作区张量。
     const torch::Tensor& workspace_tensor() const
     {
         return workspace_;
     }
 
+    // 返回本地工作区实际占用的字节数。
     int64_t workspace_bytes() const
     {
         return workspace_.defined() ? workspace_.numel() : 0;

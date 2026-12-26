@@ -22,6 +22,7 @@ namespace MegaMoeUrmaEntry {
 #if defined(__NPU_DEVICE__)
 using namespace AscendC;
 
+// 初始化 URMA 设备执行上下文，准备当前轮次的输入和同步状态。
 __aicore__ inline void MegaMoeUrmaPrologue(MegaMoeUrma::Arguments& args)
 {
     InitSocState();
@@ -34,6 +35,7 @@ __aicore__ inline void MegaMoeUrmaPrologue(MegaMoeUrma::Arguments& args)
 // Capacity and model geometry are compile-time arguments of the generated JIT
 // source. AIC/AIV counts and the UB budget keep their platform defaults, so the
 // seven-argument form below is the complete public specialization.
+// 将编译时形状和并行度绑定到 URMA 路由专家流程，并初始化本轮通信序号。
 template <uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK, uint32_t kLocalExperts,
           uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
           uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
@@ -45,6 +47,7 @@ __aicore__ inline void RoutedBody(MegaMoeUrma::Arguments& args)
     MegaMoeUrma::ProcessRouted<Spec>(args);
 }
 
+// 执行共享专家路径的主体计算。
 template <uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK, uint32_t kLocalExperts,
           uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
           uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>
@@ -56,17 +59,20 @@ __aicore__ inline void SharedBody(MegaMoeUrma::Arguments& args)
     MegaMoeUrma::ProcessShared<Spec>(args);
 }
 
+// 解析融合内核启动需要的系统参数。
 template <class T>
 __aicore__ inline auto InitSkSystemArgs(T* s, int) -> decltype(s->SkInit(), void())
 {
     s->SkInit();
 }
 
+// 解析融合内核启动需要的系统参数。
 template <class T>
 __aicore__ inline void InitSkSystemArgs(T*, long)
 {
 }
 
+// 在融合内核入口衔接 URMA 通信与专家计算。
 template <bool kShared, uint32_t kSkSlot, uint32_t kCapacity, uint32_t kHidden, uint32_t kIntermediate, uint32_t kTopK,
           uint32_t kLocalExperts, uint32_t kEp, uint32_t kWeightsType, uint32_t kCubeCores = MegaMoeUrma::kAic,
           uint32_t kVectorCores = 2U * MegaMoeUrma::kAic, uint32_t kSharedBf16 = 0U>

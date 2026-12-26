@@ -59,6 +59,7 @@ struct PeerRowCut {
     uint32_t extraPeers;
 };
 
+// 计算该专家在各源卡上的有效行边界。
 template <typename PeerCounts>
 MEGA_MOE_PEER_HOST_DEVICE inline PeerRowLimits GetPeerRowLimits(const PeerCounts& counts, uint32_t peers)
 {
@@ -88,6 +89,7 @@ MEGA_MOE_PEER_HOST_DEVICE inline const PeerRowLimits& GetCachedPeerRowLimits(Pee
     return cache.limits;
 }
 
+// 判断当前来源行分布是否允许按规则间隔切片。
 MEGA_MOE_PEER_HOST_DEVICE inline bool CanUseRegularPeerSlice(const PeerRowLimits& limits, uint32_t peers,
                                                              uint32_t begin, uint32_t end)
 {
@@ -154,6 +156,7 @@ MEGA_MOE_PEER_HOST_DEVICE inline uint32_t FindRegularPeerOrdinal(const RegularPe
     return begin;
 }
 
+// 确定目标行位置对应的对端和卡内偏移。
 template <typename PeerCounts>
 MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut GetPeerRowCut(const PeerCounts& counts, uint32_t peers,
                                                           const PeerRowLimits& limits, uint32_t prefixRows)
@@ -211,6 +214,7 @@ struct PeerTransfer {
 template <typename PeerCounts>
 class PeerTransferCursor {
 public:
+    // 初始化逐段遍历各卡有效行的游标。
     MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferCursor(const PeerCounts& counts, const PeerRowLimits& limits,
                                                         uint32_t sliceBegin, uint32_t sliceEnd, uint32_t ownedBegin,
                                                         uint32_t ownedEnd, uint32_t peers, uint32_t rank,
@@ -238,6 +242,7 @@ public:
         }
     }
 
+    // 取出下一段连续行并推进游标。
     MEGA_MOE_PEER_HOST_DEVICE inline bool Next(PeerTransfer& transfer)
     {
         while (ordinal_ < peers_ && destination_ < ownedEnd_) {

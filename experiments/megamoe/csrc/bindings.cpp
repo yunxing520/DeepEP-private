@@ -12,6 +12,7 @@
 
 namespace py = pybind11;
 
+// 注册 MegaMoE 的 Python 入口及运行时对象，连接主机端执行计划。
 PYBIND11_MODULE(_C, module)
 {
     module.attr("api_protocol") = 9;

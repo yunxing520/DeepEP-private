@@ -43,6 +43,7 @@ struct ActivationMxQuantUbOffsets {
     uint32_t topkWeightElementCapacity;
 };
 
+// 规划门控激活与 MX 量化在 UB 中共享的空间。
 template <typename InputType, uint32_t TileM, uint32_t TileN, bool IsInterleaved>
 __aicore__ constexpr inline ActivationMxQuantUbOffsets BuildActivationMxQuantUbOffsets()
 {
@@ -86,6 +87,7 @@ struct ActivationMxQuantUbPointers {
     uint32_t selectedInt8BufferOffsetElements;
 };
 
+// 把 UB 布局中的相对偏移转换为各计算步骤可访问的指针。
 template <typename InputType, uint32_t MaxSingleElementCount, bool IsInterleaved>
 __aicore__ inline ActivationMxQuantUbPointers<InputType> ResolveActivationMxQuantUbPointers(
     __ubuf__ InputType* firstInputBase, __ubuf__ InputType* secondInputBase, __ubuf__ bfloat16_t* activationOutputBase,

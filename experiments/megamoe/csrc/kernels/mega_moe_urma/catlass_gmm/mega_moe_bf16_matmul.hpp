@@ -72,6 +72,7 @@ struct MegaMoeBlockMmadBf16 {
     static constexpr auto L1B_LAYOUT =
         tla::MakeLayout<ElementB, LayoutTagL1B>(tla::Int<L1_TILE_K>{}, tla::Int<L1_TILE_N>{});
 
+    // 初始化 BF16 乘加所需的片上缓冲区。
     CATLASS_DEVICE MegaMoeBlockMmadBf16(Catlass::Gemm::Block::MegaMoeResource& resource, uint32_t l1BufAddrStart = 0)
     {
         if constexpr (g_coreType == AscendC::AIC) {
@@ -105,6 +106,7 @@ struct MegaMoeBlockMmadBf16 {
         }
     }
 
+    // 回收 BF16 乘加使用的流水事件。
     CATLASS_DEVICE ~MegaMoeBlockMmadBf16()
     {
         if constexpr (g_coreType == AscendC::AIC) {
@@ -128,6 +130,7 @@ struct MegaMoeBlockMmadBf16 {
         }
     }
 
+    // 按 BF16 分块计划循环搬入两个操作数，执行矩阵乘加并写回。
     template <class TensorA, class TensorB, class TensorC>
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorB& tensorB, TensorC& tensorC,
                                    const Catlass::GemmCoord& actualShape)
@@ -271,8 +274,10 @@ class CatlassBf16Matmul {
     Block block_;
 
 public:
+    // 将 BF16 张量布局绑定到 CATLASS 矩阵乘实例。
     __aicore__ inline CatlassBf16Matmul() : block_(resource_) {}
 
+    // 执行单个 BF16 输出分块的乘加和写回。
     __aicore__ inline void ComputeTile(GM_ADDR aBase, GM_ADDR bBase, GM_ADDR cBase, uint32_t fullM, uint32_t fullN,
                                        uint32_t fullK, uint32_t mLoc, uint32_t nLoc, uint32_t mActual, uint32_t nActual)
     {

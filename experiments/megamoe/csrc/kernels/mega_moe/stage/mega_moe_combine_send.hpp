@@ -15,6 +15,7 @@
 using namespace AscendC;
 
 namespace MegaMoeCombineImpl {
+// 按源卡和原始 token 位置回传专家输出。
 template <typename ElementMMadOut2, typename GemmCoord>
 __aicore__ inline void CombineTokens(uint32_t mLoc, uint32_t nLoc, uint32_t n, uint32_t groupIdx,
                                      uint32_t expertRowOffset, uint32_t rankId,

@@ -16,6 +16,7 @@ struct PreparedExpertCursor {
     int64_t previousGroupEnd = 0;
     uint64_t consumedRows = 0;
     uint32_t nextOrdinal = 0;
+    // 取出下一段需要处理的反向波次。
     MEGAMOE_BWD_WAVE_HD inline bool Next(int32_t value, uint32_t listType, uint64_t capacity, uint32_t& rows,
                                          uint32_t& ordinal)
     {
@@ -64,6 +65,7 @@ struct BackwardWavePlan {
     uint32_t rows, tiles, groups, pivot, firstTile, cores;
     uint32_t chunkTiles, chunks, lastChunkTiles;
 
+    // 构造反向传播分阶段执行的波次布局。
     MEGAMOE_BWD_WAVE_HD constexpr BackwardWavePlan(uint32_t m, uint32_t n, uint32_t workers, uint32_t sourceBegin,
                                                    uint32_t precedingTiles, uint32_t chunkSize = 1)
         : rows(m),
@@ -102,6 +104,7 @@ struct BackwardWavePlan {
         return size < tiles ? size : 1U;
     }
 
+    // 计算当前矩阵分块在波次内的偏移。
     MEGAMOE_BWD_WAVE_HD inline uint32_t TileOffset(uint32_t visit) const
     {
         if (chunkTiles == 1U) return visit;
@@ -113,6 +116,7 @@ struct BackwardWavePlan {
         return (visit % (chunks - 1U)) * chunkTiles + lastChunkTiles + visit / (chunks - 1U);
     }
 
+    // 统计行切片覆盖的矩阵分块数量。
     MEGAMOE_BWD_WAVE_HD inline uint32_t SliceTiles(uint32_t begin) const
     {
         const uint32_t budget = groups - (firstTile + begin) % groups;

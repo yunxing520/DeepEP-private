@@ -53,14 +53,17 @@ static constexpr float kClampMaskScale = 1.0e30F;
 template <typename L0TileShape_, typename TopkWeightT = bfloat16_t>
 class BlockEpilogueSwigluBackwardBF16 {
 public:
+    // 绑定后处理阶段使用的计时器。
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
     }
+    // 设置一次参与梯度规约的行数。
     __aicore__ inline void SetReductionRows(uint64_t rows)
     {
         reductionRows_ = rows;
     }
+    // 返回前向保存中间结果时采用的编码方式。
     __aicore__ inline uint32_t SavedMode() const
     {
         return params_.savedGateUpMode;
@@ -96,6 +99,7 @@ public:
     using BlockCoord = AscendC::Coord<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
     using ProblemShape = AscendC::Shape<int64_t, int64_t, int64_t, int64_t>;
 
+    // 准备门控梯度计算所需的上游梯度、前向状态和暂存区。
     __aicore__ inline void Init(Params const& params)
     {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -126,6 +130,7 @@ public:
         }
     }
 
+    // 切换到下一组矩阵时更新形状与偏移。
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
     {
         outputN_ = Get<1>(problemShape);
@@ -386,6 +391,7 @@ private:
     using Bf16Tile = AscendC::LocalTensor<bfloat16_t>;
     using Fp32Tile = AscendC::LocalTensor<float>;
 
+    // 写出本批次行的激活梯度及相关中间量。
     __aicore__ inline void StoreRowOutputs(uint32_t row, uint32_t f, uint32_t take, Bf16Tile d, Bf16Tile g, Bf16Tile u)
     {
         const uint32_t rowBytes = f * sizeof(bfloat16_t);
@@ -396,6 +402,7 @@ private:
         AscendC::DataCopyPad(gradZGm_[(rowBase_ + row) * outputN_ + f], g, gradCopy);
     }
 
+    // 读取行级梯度与前向保存的激活。
     __aicore__ inline void LoadRowInputs(const AscendC::GlobalTensor<bfloat16_t>& dhp, uint64_t dhpIndex,
                                          uint64_t first, uint32_t count, Bf16Tile d, Bf16Tile g, Bf16Tile u)
     {
@@ -413,6 +420,7 @@ private:
         SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
+    // 由上游梯度和门控输入求出本行的梯度。
     __aicore__ inline void ComputeRowOutputs(Bf16Tile d, Bf16Tile g, Bf16Tile u, Fp32Tile product, uint32_t take,
                                              uint16_t f)
     {
@@ -741,6 +749,7 @@ private:
         SyncFunc<AscendC::HardEvent::MTE3_V>();
     }
 
+    // 读取与当前行批次匹配的路由权重。
     __aicore__ inline void LoadPackedWeights(uint32_t rows, uint32_t mLoc)
     {
         // Each lane retires its own overlapping UB accesses before refilling p.
@@ -752,6 +761,7 @@ private:
         SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
+    // 载入同一组行的 gate 和 up 数据。
     __aicore__ inline void LoadGateUpTiles(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
                                            AscendC::LocalTensor<bfloat16_t>& gateDst,
                                            AscendC::LocalTensor<bfloat16_t>& upDst)
@@ -769,6 +779,7 @@ private:
         CopyPlaneTileToUb(upPlaneGm_, index, singleM, singleN, outputF_, upDst);
     }
 
+    // 将压缩的 MX 行从全局内存搬到 UB。
     __aicore__ inline void CopyMxRowsToUb(const AscendC::GlobalTensor<int8_t>& src, int64_t index, uint16_t rows,
                                           uint32_t rowBytes, uint32_t srcRowBytes, AscendC::LocalTensor<int8_t> dst)
     {
@@ -808,6 +819,7 @@ private:
         }
     }
 
+    // 用分组比例还原一个 MXFP8 数据平面。
     __aicore__ inline void DecodeMxFp8Plane(const AscendC::GlobalTensor<int8_t>& dataGm,
                                             const AscendC::GlobalTensor<int8_t>& scaleGm,
                                             const AscendC::GlobalTensor<int8_t>& lowMaskGm,
@@ -856,6 +868,7 @@ private:
         }
     }
 
+    // 恢复多行压缩的门控投影值以计算梯度。
     __aicore__ inline void DecodeMxFp8Rows(uint16_t rows, uint32_t columns, uint32_t groups,
                                            AscendC::LocalTensor<bfloat16_t> dst)
     {
@@ -920,6 +933,7 @@ private:
         }
     }
 
+    // 为裁剪位置填入约定的边界值。
     __aicore__ inline void SetClippedValues(AscendC::LocalTensor<bfloat16_t> dst, AscendC::LocalTensor<int8_t> clipMask,
                                             uint16_t rows, uint32_t columns, uint32_t rowStride, uint16_t replacement)
     {
@@ -949,6 +963,7 @@ private:
         }
     }
 
+    // 用哨兵值标记裁剪位置，供反向识别。
     __aicore__ inline void ApplyClipSentinels(AscendC::LocalTensor<bfloat16_t> dst, uint16_t rows, uint32_t columns,
                                               bool gatePlane, uint32_t maskRow)
     {
@@ -964,6 +979,7 @@ private:
         }
     }
 
+    // 将一个投影平面的当前分块复制到 UB。
     __aicore__ inline void CopyPlaneTileToUb(const AscendC::GlobalTensor<bfloat16_t>& srcPlane, int64_t index,
                                              uint32_t singleM, uint32_t singleN, uint32_t planeWidth,
                                              AscendC::LocalTensor<bfloat16_t>& dstUb)
@@ -1254,6 +1270,7 @@ private:
         }
     }
 
+    // 计算 SwiGLU 对 gate 与 up 两个输入的梯度。
     template <bool UseSavedClipMask>
     __aicore__ inline void ComputeSwigluGradImpl(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
@@ -1384,6 +1401,7 @@ private:
         }
     }
 
+    // 在完整分块上融合激活反向涉及的向量计算。
     template <bool UseSavedClipMask>
     __aicore__ inline void ComputeFusedFullTile()
     {
@@ -1614,6 +1632,7 @@ private:
         }
     }
 
+    // 安排完整分块的搬入、融合计算和写回。
     __aicore__ inline void RunFusedFullTile(uint32_t rows, uint32_t columns, uint32_t mLoc, uint32_t nLoc)
     {
         static_assert(UbLayout::kMxScratchEnd + UbLayout::kTileRows * 32U <= kWeightOffset,
@@ -1646,6 +1665,7 @@ private:
         AscendC::SyncFunc<AscendC::HardEvent::MTE3_V>();
     }
 
+    // 根据前向保存的掩码屏蔽被裁剪位置的梯度。
     __aicore__ inline void ApplySavedClipGradientMask(uint16_t rows, uint32_t columns, uint32_t rowStride)
     {
         SetClippedValues(l0cOutUbFirst_, gateHighMask_, rows, columns, rowStride, 0U);

@@ -14,11 +14,13 @@ from . import api
 class WeightHandle:
     """Handle to one projection (L1 or L2) of a PreparedWeights owner."""
 
+    # 保存权重所属对象和层索引，使单层更新能定位对应投影。
     def __init__(self, owner: PreparedWeights, index: int):
         self.owner = owner
         self.index = index
 
 
+# 识别权重存储格式以选择打包路径。
 def _format_class(tensor):
     import torch_npu
 
@@ -26,6 +28,7 @@ def _format_class(tensor):
     return 2 if fmt in (0, 2) or (fmt == 30 and tensor.is_contiguous()) else fmt
 
 
+# 把原始权重转换为设备认可的 FP4 表示。
 def _fp4_cast(weight, fmt):
     import torch
     import torch_npu
@@ -65,6 +68,7 @@ def _expert_group(value):
     return None
 
 
+# 确保需要分配内存的准备操作在图捕获之外执行。
 def _outside_capture(device):
     npu = api.npu_api()
     with npu.device(device):
@@ -72,7 +76,9 @@ def _outside_capture(device):
             raise RuntimeError("Expert weight preparation and updates require execution outside graph capture")
 
 
+# 保护权重更新过程，避免与正在使用的权重表冲突。
 def _mutation(method):
+    # 在权重修改前后维护一致的状态。
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         with self._lock:
@@ -82,6 +88,7 @@ def _mutation(method):
     return wrapped
 
 
+# 将单专家的输入权重整理为统一格式。
 def _normalize_single_entry(pair, shared: bool):
     import torch
 
@@ -147,6 +154,7 @@ def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_lay
     if _format_class(w1) != 2 or _format_class(w2) != 2:
         raise ValueError("Prepare TensorList from raw ND weights (format 2)")
 
+    # 为单个专家生成 NZ 布局的 FP4 权重。
     def cast_single_fp4_nz(t3):
         # Cast 2D physical tensor so each expert owns an independent zero-offset NZ storage.
         phys = t3[0].contiguous()
@@ -213,6 +221,7 @@ def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_lay
 class PreparedWeights:
     """Owns prepared expert weights (TensorList or continuous) and pre-uploaded [4, E] device pointer tables."""
 
+    # 组织路由与共享专家的两层权重，建立可定向更新的设备地址表。
     def __init__(self, l1_weights, l2_weights, *, shared: bool = False, input_layout: str = "nd"):
         import torch
 
@@ -269,6 +278,7 @@ class PreparedWeights:
         self.l1 = WeightHandle(self, 0)
         self.l2 = WeightHandle(self, 1)
 
+    # 保留权重底层存储的引用，防止设备地址提前失效。
     def _remember_storage(self):
         bases = set()
         ptrs = []
@@ -283,6 +293,7 @@ class PreparedWeights:
         self.storage_bases = bases
         self._snapshot = tuple(ptrs)
 
+    # 检查预处理后权重是否发生原地修改。
     def check_versions(self):
         if not self.list_mode:
             return True
@@ -298,6 +309,7 @@ class PreparedWeights:
             raise ValueError("Prepared TensorList weights were modified or rebound in-place; prepare again")
         return True
 
+    # 向设备发布当前专家权重的地址表。
     def _publish_tables(self):
         import torch
 
@@ -317,6 +329,7 @@ class PreparedWeights:
             self._tables[mode].copy_(host)
         api.npu_api().current_stream(self._device).synchronize()
 
+    # 只替换指定专家的权重并同步更新地址表。
     @_mutation
     def update_experts(self, indices, l1_list, l2_list, *, input_layout: str = "nd"):
         if not self.list_mode:
@@ -331,6 +344,7 @@ class PreparedWeights:
         self._publish_tables()
         self._remember_storage()
 
+    # 根据本次执行模式选择预处理好的权重及地址表。
     def select_for_call(self, mode: str):
         """Return (pair1, pair2, table_or_None) for mode in ('tiled', 'fused', 'planar')."""
         self.check_versions()
@@ -353,6 +367,7 @@ class PreparedWeights:
         return pair1, pair2, self._tables[mode]
 
 
+# 为两层投影和可选共享专家准备可复用的设备权重。
 def prepare_weights_for_mega_moe(
     l1_weights,
     l2_weights,

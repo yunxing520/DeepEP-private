@@ -102,6 +102,7 @@ class TraceOverflowError(ValueError):
     """An incomplete trace must not be used as if it contained every event."""
 
 
+# 按事件类型选择时间线的显示样式。
 def event_style(event):
     if event == "RouteSummary":
         return (
@@ -214,6 +215,7 @@ def event_style(event):
     return event, "compute.copy", "rail_animation", "recorded device scope"
 
 
+# 将逐核设备时间戳解析成阶段、依赖等待与任务元数据。
 def decode_trace(raw, *, rank, clock_mhz):
     """Return Chrome trace JSON. All tick subtraction uses Python integers first.
 
@@ -381,6 +383,7 @@ def decode_trace(raw, *, rank, clock_mhz):
     return dict(traceEvents=events, displayTimeUnit="us", metadata=metadata)
 
 
+# 按展示要求筛选时间线中的等待事件。
 def filter_trace_waits(trace):
     """Hide dependency waits without moving timestamps or losing final barriers."""
     kept, hidden = [], 0
@@ -409,6 +412,7 @@ def filter_trace_waits(trace):
     return dict(trace, traceEvents=kept, metadata=metadata)
 
 
+# 将相邻的矩阵乘分块合并成更易观察的计算区间。
 def coalesce_gmm_tiles(trace):
     """Join adjacent AIC tile/drain records without changing device synchronization.
 
@@ -421,6 +425,7 @@ def coalesce_gmm_tiles(trace):
         if event.get("ph") == "X" and event["tid"] % 3 == 0:
             lanes.setdefault((event["pid"], event["tid"]), []).append((index, event))
 
+    # 提取当前事件关联的核、阶段和任务信息。
     def context(event):
         return tuple(event["args"].get(key) for key in ("peer", "cv", "fragment", "expert"))
 
@@ -497,6 +502,7 @@ def coalesce_gmm_tiles(trace):
     return dict(trace, traceEvents=events, metadata=metadata)
 
 
+# 把设备打点转换为可加载的多核流水图。
 def export_trace(raw, output, *, rank, clock_mhz, include_waits=False, combine_gmm=True):
     """Validate every record before writing the Chrome JSON file."""
     trace = decode_trace(raw, rank=rank, clock_mhz=clock_mhz)
@@ -510,6 +516,7 @@ def export_trace(raw, output, *, rank, clock_mhz, include_waits=False, combine_g
     return trace["metadata"]
 
 
+# 将 URMA 打点转为时间线和通信分析结果。
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("raw", type=Path, help="One rank's urma_trace.bin; not the aggregate urma_timer.bin")
@@ -535,6 +542,7 @@ def main(argv=None):
     print(json.dumps(dict(output=str(args.output), **metadata), ensure_ascii=False, allow_nan=False))
 
 
+# 将传输核编号还原成该卡负责的远端 rank。
 def _remote_peer_for_worker(rank, worker, world=16):
     """One remote PE per communication worker; the self PE uses local copies."""
     if not 0 <= rank < world or not 0 <= worker < world - 1:
@@ -550,6 +558,7 @@ SUBMISSION_ONLY = 1
 DISPATCH_SEND_TO_RECEIVE = 2
 
 
+# 利用报文字节数和传输区间估算各对端的有效带宽。
 def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000.0):
     """Effective aggregate payload divided by the class's first-to-last span.
 
@@ -717,6 +726,7 @@ def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000
     return result
 
 
+# 汇总各阶段的传输量及有效带宽，供对比不同链路。
 def summarize_bandwidth(records):
     """Average already-local bandwidths, without mixing clocks across ranks."""
     world = len(records)
@@ -755,6 +765,7 @@ def summarize_bandwidth(records):
     return result
 
 
+# 收集选定 rank 的计时和通信统计并导出诊断文件。
 def export_diagnostics(group, trace, directory, *, timer_ranks):
     """Export selected ranks, then propagate failures through every rank."""
     from .validation import collective_check

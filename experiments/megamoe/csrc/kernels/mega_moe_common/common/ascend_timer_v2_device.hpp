@@ -9,6 +9,7 @@
 
 class DEEPEP_MEGAMOE_TIMER_DEVICE {
 public:
+    // 根据计时区地址和核号初始化时间戳写入位置。
     __aicore__ inline void Init(GM_ADDR timerAddr)
     {
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -49,6 +50,7 @@ public:
         }
     }
 
+    // 检查当前核是否启用了打点。
     __aicore__ inline bool Enabled() const
     {
         return timerAddr_ != nullptr && coreId_ >= 0 && coreId_ < DEEPEP_MEGAMOE_TIMER_NAMESPACE::N_CORE_COUNT;
@@ -62,6 +64,7 @@ public:
         }
     }
 
+    // 标记后续事件所属的行切片。
     __aicore__ inline void SetSlice(int expert, uint32_t rowStart, uint32_t rows)
     {
         if (!Enabled()) {
@@ -74,6 +77,7 @@ public:
         nTile_ = -1;
     }
 
+    // 清除上一切片的计时上下文。
     __aicore__ inline void ClearSlice()
     {
         if (Enabled()) {
@@ -100,6 +104,7 @@ public:
         return true;
     }
 
+    // 写入当前分块的结束时间。
     __aicore__ inline void EndTile()
     {
         if (!Enabled() || !tileActive_) {
@@ -113,6 +118,7 @@ public:
         tileActive_ = false;
     }
 
+    // 记录当前阶段的起始时刻。
     __aicore__ inline void Start(DEEPEP_MEGAMOE_TIMER_NAMESPACE::FixedTiming type)
     {
         int timingId = static_cast<int>(type);
@@ -124,6 +130,7 @@ public:
         WriteStart(timingId, AscendC::GetSystemCycle());
     }
 
+    // 保存指定阶段的结束时间。
     __aicore__ inline void End(DEEPEP_MEGAMOE_TIMER_NAMESPACE::FixedTiming type)
     {
         int timingId = static_cast<int>(type);
@@ -146,6 +153,7 @@ public:
         activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle());
     }
 
+    // 完成当前时间段的记录。
     __aicore__ inline void EndSpan(DEEPEP_MEGAMOE_TIMER_NAMESPACE::DynamicTimingType type)
     {
         if (!Enabled() || activeType_ != static_cast<int>(type)) {
@@ -157,6 +165,7 @@ public:
         activeIndex_ = -1;
     }
 
+    // 记录等待依赖的开始时刻。
     __aicore__ inline bool BeginWait(DEEPEP_MEGAMOE_TIMER_NAMESPACE::DynamicTimingType type)
     {
         if (!Enabled() || activeType_ < 0 || waitType_ >= 0) {
@@ -182,6 +191,7 @@ public:
         return true;
     }
 
+    // 在依赖满足时写入等待结束时刻。
     __aicore__ inline void EndWait()
     {
         if (!Enabled() || waitType_ < 0) {
@@ -201,6 +211,7 @@ public:
         }
     }
 
+    // 将各阶段实际迭代次数写回打点区。
     __aicore__ inline void FlushDynamicCounts()
     {
         if (!Enabled()) {
@@ -230,6 +241,7 @@ private:
     uint32_t rowStart_ = 0;
     uint32_t rows_ = 0;
 
+    // 保存事件所属的波次和任务信息。
     __aicore__ inline void WriteMetadata(int typeId, int index)
     {
         if (expert_ < 0) {
@@ -244,6 +256,7 @@ private:
         WriteValue(offset + 1, static_cast<int64_t>((static_cast<uint64_t>(nTile_ + 1) << 32) | rows_));
     }
 
+    // 开始一个原始时钟区间。
     __aicore__ inline int BeginRaw(int typeId, int64_t cycle)
     {
         int index = dynamicCounts_[typeId]++;
@@ -257,6 +270,7 @@ private:
         return index;
     }
 
+    // 结束原始时钟区间并写入记录。
     __aicore__ inline void EndRaw(int typeId, int index, int64_t cycle)
     {
         if (index >= 0) {
@@ -264,17 +278,20 @@ private:
         }
     }
 
+    // 将动态迭代编号换算成时间戳索引。
     __aicore__ inline int DynamicTimingIndex(int typeId, int taskIndex) const
     {
         return DEEPEP_MEGAMOE_TIMER_NAMESPACE::FIXED_TIMING_COUNT +
                typeId * DEEPEP_MEGAMOE_TIMER_NAMESPACE::MAX_DYNAMIC_ITER + taskIndex;
     }
 
+    // 计算当前核和事件对应的记录槽。
     __aicore__ inline int32_t BufferIndex(int timingId) const
     {
         return coreId_ * DEEPEP_MEGAMOE_TIMER_NAMESPACE::N_TIMING_COUNTER_PER_CORE_ALIGN + timingId * 2;
     }
 
+    // 向计时区的指定槽写入数值。
     __aicore__ inline void WriteValue(int32_t index, int64_t value) const
     {
         AscendC::GlobalTensor<int64_t> timer;
@@ -282,6 +299,7 @@ private:
         timer(index) = value;
     }
 
+    // 记录当前事件所属的波次。
     __aicore__ inline void WriteWave(int timingId, int64_t waveId)
     {
         WriteValue(DEEPEP_MEGAMOE_TIMER_NAMESPACE::WAVE_ID_OFFSET +
@@ -289,6 +307,7 @@ private:
                    waveId);
     }
 
+    // 写入区间起始时钟。
     __aicore__ inline void WriteStart(int timingId, int64_t cycle)
     {
         int32_t index = BufferIndex(timingId);
@@ -297,6 +316,7 @@ private:
         }
     }
 
+    // 写入区间结束时钟。
     __aicore__ inline void WriteEnd(int timingId, int64_t cycle)
     {
         int32_t index = BufferIndex(timingId);
@@ -308,12 +328,14 @@ private:
 
 class DEEPEP_MEGAMOE_TIMER_TILE_SCOPE {
 public:
+    // 进入分块时记录开始时间。
     __aicore__ inline DEEPEP_MEGAMOE_TIMER_TILE_SCOPE(DEEPEP_MEGAMOE_TIMER_DEVICE* timer,
                                                       DEEPEP_MEGAMOE_TIMER_NAMESPACE::DynamicTimingType type,
                                                       uint32_t m, uint32_t n, uint32_t rows, uint32_t tileN = 256U)
         : timer_(timer != nullptr && timer->StartTile(type, m, n, rows, tileN) ? timer : nullptr)
     {
     }
+    // 分块结束时写回耗时区间。
     __aicore__ inline ~DEEPEP_MEGAMOE_TIMER_TILE_SCOPE()
     {
         if (timer_ != nullptr) {
@@ -329,6 +351,7 @@ private:
 // Declare before prologue resources so their cleanup completes before EndSpan.
 class DEEPEP_MEGAMOE_TIMER_SPAN_SCOPE {
 public:
+    // 为当前阶段建立计时范围。
     __aicore__ inline DEEPEP_MEGAMOE_TIMER_SPAN_SCOPE(DEEPEP_MEGAMOE_TIMER_DEVICE* timer,
                                                       DEEPEP_MEGAMOE_TIMER_NAMESPACE::DynamicTimingType type)
         : timer_(timer), type_(type)
@@ -337,6 +360,7 @@ public:
             timer_->StartSpan(type_);
         }
     }
+    // 在作用域结束时关闭阶段计时。
     __aicore__ inline ~DEEPEP_MEGAMOE_TIMER_SPAN_SCOPE()
     {
         if (timer_ != nullptr) {
@@ -352,11 +376,13 @@ private:
 // 作用域只包围已有的依赖等待，不改变等待条件和 flag 发布顺序。
 class DEEPEP_MEGAMOE_TIMER_WAIT_SCOPE {
 public:
+    // 开始记录依赖等待区间。
     __aicore__ inline DEEPEP_MEGAMOE_TIMER_WAIT_SCOPE(DEEPEP_MEGAMOE_TIMER_DEVICE* timer,
                                                       DEEPEP_MEGAMOE_TIMER_NAMESPACE::DynamicTimingType type)
         : timer_(timer != nullptr && timer->BeginWait(type) ? timer : nullptr)
     {
     }
+    // 完成等待区间的时间记录。
     __aicore__ inline ~DEEPEP_MEGAMOE_TIMER_WAIT_SCOPE()
     {
         if (timer_ != nullptr) {

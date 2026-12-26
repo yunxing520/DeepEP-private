@@ -16,6 +16,7 @@ import tempfile
 DEFAULT_WORKERS = min(16, os.cpu_count() or 1)
 
 
+# 确定当前卡用于参考计算的 token 索引。
 def token_indices(bs, check_tokens):
     import numpy as np
 
@@ -24,6 +25,7 @@ def token_indices(bs, check_tokens):
     return np.arange(bs) if check_tokens == 0 else np.unique(np.linspace(0, bs - 1, min(bs, check_tokens)).astype(int))
 
 
+# 整理用于判断参考数据能否复用的输入约定。
 def contract(config, world, bs, input_kind, routing, check_tokens):
     from . import reference
     from .benchmark import inputs
@@ -52,11 +54,13 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     )
 
 
+# 根据测试配置和卡号定位参考结果缓存。
 def cache_path(directory, spec, rank):
     key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     return Path(directory) / key / f"rank_{rank}.npz"
 
 
+# 对输入内容计算摘要以识别缓存版本。
 def digest(*arrays):
     import numpy as np
 
@@ -66,6 +70,7 @@ def digest(*arrays):
     return result.hexdigest()
 
 
+# 加载与本轮输入匹配的参考输出。
 def load(directory, spec, rank):
     import numpy as np
 
@@ -98,6 +103,7 @@ def load(directory, spec, rank):
     return output, counts, selected
 
 
+# 将参考结果及对应信息写入缓存。
 def save(directory, spec, rank, output, counts, selected):
     import numpy as np
 
@@ -149,6 +155,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     del sources
     output = np.zeros_like(x)
 
+    # 按卡和输入形状组织参考计算任务。
     def jobs():
         for owner in range(world):
             needed = [e for e in range(local) if np.any(ids == owner * local + e)]
@@ -172,6 +179,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             for expert in range(shared):
                 yield np.arange(len(x)), None, tuple((data[expert], scale[expert]) for data, scale in raw)
 
+    # 根据单个测试任务生成参考输出。
     def forward(job):
         token, route_weight, pair = job
         bits = config.get("shared_weight_bits", 8) if route_weight is None else 4
@@ -211,6 +219,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     }
 
 
+# 为当前配置查找或生成可复用的参考数据。
 def prepare(
     config,
     world,
@@ -273,6 +282,7 @@ def compare(actual, expected, *, diff_thd=0.01, pct_thd=0.05, max_diff=0.1):
     )
 
 
+# 根据命令行选项生成或校验各卡的参考结果。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke")

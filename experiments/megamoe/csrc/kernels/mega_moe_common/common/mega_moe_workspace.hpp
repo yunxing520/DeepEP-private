@@ -66,13 +66,16 @@ struct WorkspaceInfo {
     int64_t gmm1TileStatusElementCount{0};
 
     int64_t workspaceSize;
+    // 将工作区基址映射为各阶段使用的张量和标志。
     HOST_DEVICE WorkspaceInfo() = default;
+    // 将工作区基址映射为各阶段使用的张量和标志。
     HOST_DEVICE WorkspaceInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum = 1)
     {
         InitializeWorkspaceLayout(base, tilingData, serverNum);
     }
 
 private:
+    // 根据分块参数依次计算工作区各区域的偏移。
     HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum)
     {
         workspaceSize = 0;

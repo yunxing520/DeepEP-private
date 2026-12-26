@@ -10,6 +10,7 @@
 
 namespace MegaMoeOptimizedImpl {
 namespace schedule_detail {
+// 向上取整计算覆盖全部元素所需的分块数。
 MEGAMOE_SCHEDULE_INLINE uint64_t CeilDiv(uint64_t n, uint64_t d)
 {
     return (n + d - 1U) / d;
@@ -33,6 +34,7 @@ MEGAMOE_SCHEDULE_INLINE uint32_t CalcWaveMGroupsPerWave(bool isA8W4, uint32_t bs
     return static_cast<uint32_t>(fourRounds > oneGmm2Round ? fourRounds : oneGmm2Round);
 }
 
+// 依据负载选择是否延迟一波启动第二层投影。
 MEGAMOE_SCHEDULE_INLINE bool UseGmm2WaveLag(uint32_t bs)
 {
     return bs >= W4A8_GMM2_LAG_MIN_TOKENS;

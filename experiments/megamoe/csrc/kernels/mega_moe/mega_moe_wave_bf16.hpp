@@ -42,6 +42,7 @@ public:
     using TopkWeightBitsT = std::conditional_t<sizeof(TopkWeightT) == sizeof(uint16_t), uint16_t, uint32_t>;
     static constexpr uint32_t TOPK_WEIGHT_COPY_ELEMENTS = TOPK_WEIGHT_COPY_BUFFER_BYTES / sizeof(TopkWeightT);
     using QuantScaleOutType = float;
+    // 初始化 BF16 前向分发、投影与回传所需的状态。
     __aicore__ inline MegaMoeBF16Forward(){};
     __aicore__ inline void Init(GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1,
                                 GM_ADDR weight2, GM_ADDR xActiveMask, GM_ADDR weightScales1, GM_ADDR weightScales2,
@@ -50,6 +51,7 @@ public:
                                 MegaMoeBf16TilingData* tilingData, GM_ADDR transientWorkspaceGM = nullptr,
                                 GM_ADDR dispatchOutputGM = nullptr, bool allowCompactTokenCountExchange = true);
     __aicore__ inline void Process();
+    // 绑定后处理阶段使用的计时器。
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -81,6 +83,7 @@ private:
     };
     struct WaveCounts {
         const uint32_t* values;
+        // 查询指定专家在本轮 BF16 计算中需要处理的行数。
         __aicore__ inline uint64_t operator()(uint32_t expert) const
         {
             return values[expert];
@@ -133,11 +136,13 @@ private:
     __aicore__ inline void Unpermute();
     __aicore__ inline void CrossRankSyncInWorldSize();
 
+    // 构造前向分发使用的逐专家行数布局。
     __aicore__ inline int64_t TokenPerExpertLayout(int64_t dim0, int64_t dim1, int64_t dim2)
     {
         return dim0 * perRankStridesInTokenPerExpert_ + dim1 * expertPerRank_ + dim2;
     }
 
+    // 轮询全局内存标志直到依赖就绪。
     __aicore__ inline void GmSignalWait(__gm__ int32_t* sig_addr, int32_t cmp_val)
     {
         do {
@@ -200,6 +205,7 @@ private:
     MegaMoeBF16Impl::Wave::ForwardScratch scratch_{0, 0, 0};
     __gm__ int32_t* waveReleased_{nullptr};
     __gm__ int32_t* stagedInputDone_{nullptr};
+    // 检查输出槽是否已经被下游释放。
     __aicore__ inline bool OutputSlotAvailable(uint32_t wave) const
     {
         using namespace MegaMoeBF16Impl::Wave;
@@ -207,6 +213,7 @@ private:
                ReadGmByPassDCache(waveReleased_ + (wave % MegaMoeImpl::kWaveScratchSlots) * INT_CACHELINE) >=
                    static_cast<int32_t>((wave / MegaMoeImpl::kWaveScratchSlots) * blockNum_);
     }
+    // 检查当前输入是否已被所有消费者读取。
     __aicore__ inline bool InputsConsumed(const WaveRange& range) const
     {
         using namespace MegaMoeBF16Impl::Wave;
@@ -228,6 +235,7 @@ private:
     uint64_t outputRowsInY_{0};
     // GMM1 reads the Wave's X here. Once the complete Hp row is ready, GMM2 can overwrite X.
     static_assert(MegaMoeBF16Impl::Wave::kGmm1Rows == MegaMoeBF16Impl::Wave::kGmm2Rows);
+    // 定位指定波次切片的输出区域。
     __aicore__ inline GM_ADDR SliceOutput(uint64_t packed) const
     {
         if (packed < outputRowsInY_) return waveOutputInY_ + packed * k_ * sizeof(bfloat16_t);
@@ -243,6 +251,7 @@ private:
     LocalTensor<int32_t> waveSourcePrefix_;
 };
 
+// 根据训练参数绑定前向权重、通信窗口和中间状态。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Init(
     GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1, GM_ADDR weight2,
@@ -303,6 +312,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Init(
         params_.peermemInfo.ptrTokenPerExpert + TokenPerExpertLayout(rankId_, 0, 0) * sizeof(int32_t);
 }
 
+// 建立前向临时区和同步标志的设备视图。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_ADDR workspace)
 {
@@ -329,6 +339,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_
     params_.forwardRawUp = workspace + layout.rawUpOffset;
 }
 
+// 准备发往各专家的输入数据和路由信息。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TPipe& pipe)
 {
@@ -348,6 +359,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::PrepareDispatchInputs(TP
     }
 }
 
+// 初始化首轮使用的缓冲区和控制状态。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FirstBuffInit(TPipe* tPipe)
 {
@@ -363,6 +375,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FirstBuffInit(TPipe* tPi
     tPipe->InitBuffer(ResetFlagBuf_, layout.resetFlagBytes);
 }
 
+// 清理上一轮遗留的工作区标志。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetWorkSpaceFlagList()
 {
@@ -374,6 +387,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetWorkSpaceFlagList()
     }
 }
 
+// 对专家计数求前缀和，定位矩阵乘和激活的行区间。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GetCumsumForMMAIV()
 {
@@ -398,6 +412,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GetCumsumForMMAIV()
                 {static_cast<uint16_t>(worldSize_), static_cast<uint16_t>((expertPerRank_) * sizeof(int32_t)), 0, 0});
 }
 
+// 将各专家收到的 token 数写入统计张量。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ExpertTokenNumCopyOut()
 {
@@ -409,6 +424,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ExpertTokenNumCopyOut()
                 DataCopyParams{1, static_cast<uint16_t>(expertPerRank_ * sizeof(int32_t)), 0, 0});
 }
 
+// 将反向传播需要的前向信息写入保存区。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SaveForwardState()
 {
@@ -469,6 +485,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SaveForwardState()
                                 blockNum_, copyBuffer);
 }
 
+// 在卡间交换每个专家的输入计数。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExpert()
 {
@@ -550,6 +567,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExper
     }
 }
 
+// 用紧凑报文交换各专家的路由计数。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExpertCompact()
 {
@@ -646,6 +664,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncCntPerExper
     }
 }
 
+// 按专家接收顺序收集对应的 TopK 权重。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights()
 {
@@ -694,6 +713,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::GatherRoutedTopkWeights(
     }
 }
 
+// 重置专家计数以供下一阶段复用。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetTokenPerExpert()
 {
@@ -720,6 +740,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetTokenPerExpert()
     SyncFunc<AscendC::HardEvent::MTE3_S>();
 }
 
+// 把专家输出还原到原始 token 并累加。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
 {
@@ -740,6 +761,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
         coreLen, params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U);
 }
 
+// 在前向阶段交换各卡的到达信号。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncInWorldSize()
 {
@@ -749,6 +771,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CrossRankSyncInWorldSize
                                  rankId_, worldSize_, {aivCoreIdx_, blockAivNum_});
 }
 
+// 根据保存策略调度 BF16 前向，衔接各波的输入和输出。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Process()
 {
@@ -779,6 +802,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Process()
     }
 }
 
+// 按指定保存策略执行训练前向。
 template <typename TopkWeightT>
 template <uint32_t SaveMode, bool TransW>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
@@ -833,6 +857,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     FinishForward(oriOverflowMode);
 }
 
+// 计算下一波涉及的专家和行范围。
 template <typename TopkWeightT>
 __aicore__ inline typename MegaMoeBF16Forward<TopkWeightT>::WaveRange MegaMoeBF16Forward<TopkWeightT>::NextWaveRange(
     const MegaMoeBF16Impl::Wave::Cursor& begin) const
@@ -841,6 +866,7 @@ __aicore__ inline typename MegaMoeBF16Forward<TopkWeightT>::WaveRange MegaMoeBF1
                                                 WaveCounts{waveExpertRows_});
 }
 
+// 将某个源卡贡献的输入段复制到波次缓冲区。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t source, uint32_t sourceRow,
                                                                         GM_ADDR waveX, uint32_t localRow,
@@ -932,6 +958,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
 }
 
+// 为当前波次收集远端和本卡的输入。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveRange& range)
 {
@@ -973,6 +1000,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     }
 }
 
+// 计算本波的 gate 和 up 投影。
 template <typename TopkWeightT>
 template <bool TransW>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Gmm1Wave(
@@ -992,6 +1020,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Gmm1Wave(
     }
 }
 
+// 将本波的门控投影转换为第二层输入。
 template <typename TopkWeightT>
 template <uint32_t SaveMode, class Epilogue>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SwigluWave(const WaveRange& range, Epilogue& epilogue,
@@ -1053,6 +1082,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SwigluWave(const WaveRan
     }
 }
 
+// 确认 SiTUGLU 分块依赖满足后再读取。
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::SituTileWaitSafe(const SituEpiState& st,
                                                                          const WaveRange& dispatch) const
@@ -1083,6 +1113,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::SituTileWaitSafe(const S
     return !waveCompletion_.pending || wave < lagWaves || waveCompletion_.cursor.wave > wave - lagWaves;
 }
 
+// 推进 SiTUGLU 奇数分块的处理进度。
 template <typename TopkWeightT>
 template <uint32_t SaveMode, class Epilogue>
 __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiState& st, Epilogue& epilogue,
@@ -1175,6 +1206,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::StepSituOddTile(SituEpiS
     }
 }
 
+// 将本波激活投影回隐藏维。
 template <typename TopkWeightT>
 template <bool TransW>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Gmm2Wave(
@@ -1197,6 +1229,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Gmm2Wave(
     }
 }
 
+// 从当前波中取出下一个可处理的行片段。
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::NextWaveSlice(MegaMoeBF16Impl::Wave::Cursor& cursor,
                                                                       uint32_t& groups, WaveSlice& slice)
@@ -1205,6 +1238,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::NextWaveSlice(MegaMoeBF1
                                                      waveCount_, WaveCounts{waveExpertRows_}, slice);
 }
 
+// 查找下一项待确认的 down 投影写回。
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::NextDownCompletion(MegaMoeBF16Impl::Wave::Cursor& cursor,
                                                                            uint32_t& groups, uint32_t& startBlock,
@@ -1218,6 +1252,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::NextDownCompletion(MegaM
     return false;
 }
 
+// 检查 down 投影是否已经完成写回。
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::PollDownCompletion()
 {
@@ -1237,6 +1272,7 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::PollDownCompletion()
     return true;
 }
 
+// 将已就绪的切片送回源卡参与归并。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveSlice& slice, uint64_t scratchRow)
 {
@@ -1281,6 +1317,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
         });
 }
 
+// 在同一波中衔接分发、计算、激活和回传。
 template <typename TopkWeightT>
 template <uint32_t SaveMode, bool TransW>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& firstPipe)
@@ -1648,6 +1685,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SaveDispatchWeights()
     }
 }
 
+// 收尾前向流水并确认各阶段已释放资源。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FinishForward(int64_t oriOverflowMode)
 {

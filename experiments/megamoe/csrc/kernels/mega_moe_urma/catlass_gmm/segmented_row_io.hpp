@@ -26,6 +26,7 @@ struct GmSegmentSource {
         const __gm__ Segment* segments;
         uint32_t count;
         uint32_t index = 0U;
+        // 取出下一段连续行并推进游标。
         __aicore__ inline bool Next(Segment& value)
         {
             if (index == count) return false;
@@ -38,6 +39,7 @@ struct GmSegmentSource {
             return true;
         }
     };
+    // 为指定行区间建立跨分段读写游标。
     __aicore__ inline Cursor MakeCursor(const __gm__ Segment* segments, uint32_t count) const
     {
         return {segments, count, 0U};
@@ -69,6 +71,7 @@ struct SegmentedRowIO {
     uint32_t outputStride = 0;
     SegmentSource source{};
 
+    // 把分散的输入行收集到连续的矩阵分块。
     template <class TensorL1>
     __aicore__ inline void Gather(TensorL1& dst, uint32_t tileBegin, uint32_t tileRows, uint32_t columnBegin,
                                   uint32_t columns) const
@@ -106,6 +109,7 @@ struct SegmentedRowIO {
         }
     }
 
+    // 按分段映射将连续结果写回对应的目标行。
     template <class Copy, class TensorC, class TensorL0C>
     __aicore__ inline void Scatter(Copy& copy, TensorC& prototype, TensorL0C& src, uint32_t tileBegin,
                                    uint32_t tileRows, uint32_t columnBegin, uint32_t columns) const

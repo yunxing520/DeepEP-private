@@ -22,6 +22,7 @@ struct SwiGluOaiParams {
     float beta = 0.0F;
 };
 
+// 按 SwiGLUOAI 的门控与裁剪约定计算激活。
 template <typename InputType, bool FuseTopkWeight>
 __aicore__ inline void RunSwiGLUOAI(const GatedActivationTileContext<InputType>& context, const SwiGluOaiParams& params)
 {

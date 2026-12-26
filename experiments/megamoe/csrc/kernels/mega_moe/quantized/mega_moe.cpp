@@ -55,6 +55,7 @@ __schedmode__(1) __global__
 #endif
 }
 
+// 启动采用优化波次调度的量化前向内核。
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, bool is_a8w4, uint8_t* context, uint8_t* x, uint8_t* x_scales,
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,

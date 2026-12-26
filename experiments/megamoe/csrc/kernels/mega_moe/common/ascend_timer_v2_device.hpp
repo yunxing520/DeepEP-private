@@ -19,6 +19,7 @@ struct MegaMoeTimerSchema {
     static constexpr int kHeaderWords = 0, kMetadataWords = 2;
     static constexpr bool kWaveIds = true, kPairWaitSlots = true, kStandaloneWait = false;
     static constexpr bool kIndependentSpans = false;
+    // 判断该类分块打点结束前是否需要排空流水。
     __aicore__ static inline bool DrainTile(int type)
     {
         return type == AscendTimer::AIV_COMBINE;

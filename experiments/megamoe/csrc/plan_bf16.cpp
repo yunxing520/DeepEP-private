@@ -36,6 +36,7 @@ using namespace AscendC;
 
 namespace optiling {
 
+// 计算 BF16 计划各阶段共用的工作区容量。
 size_t CalcWorkspaceSize(const MegaMoeBf16TilingData& td)
 {
     size_t bytes = 0;
@@ -48,6 +49,7 @@ size_t CalcWorkspaceSize(const MegaMoeBf16TilingData& td)
     return bytes;
 }
 
+// 计算提前收集路由权重需要的额外空间。
 inline size_t CalcBf16EarlyTopkWeightWorkspaceSize(const MegaMoeBf16TilingData& td)
 {
     return AlignUp(static_cast<int64_t>(td.maxOutputSize) * MegaMoeBF16Impl::TopkWeightBytes(td.topkWeightType),
@@ -61,6 +63,7 @@ struct BufferSizes {
     uint64_t peer_bytes;
 };
 
+// 将前向保存策略转换为设备使用的枚举。
 uint32_t SaveMode(const std::string& mode)
 {
     using namespace MegaMoeBF16Impl;
@@ -70,11 +73,13 @@ uint32_t SaveMode(const std::string& mode)
     return kSaveBf16;
 }
 
+// 校验并转换激活裁剪上限。
 float ClampLimit(double limit)
 {
     return limit > 0.0 ? static_cast<float>(limit) : kMegaMoeSwigluLimitDisabled;
 }
 
+// 解析设备支持的门控激活类型。
 MegaMoeImpl::MegaMoeActMode ActMode(const std::string& activation)
 {
     if (activation == "swiglu") return MegaMoeImpl::MegaMoeActMode::SWIGLU;
@@ -92,6 +97,7 @@ struct ActivationParams {
     float beta2;
 };
 
+// 组合激活函数与对应参数并检查合法性。
 ActivationParams ResolveActivation(const std::string& activation, double activation_beta1, double activation_beta2)
 {
     const auto mode = ActMode(activation);
@@ -107,6 +113,7 @@ ActivationParams ResolveActivation(const std::string& activation, double activat
     return {mode, ClampLimit(activation_beta1), 0.0F};
 }
 
+// 根据形状和训练模式构造 BF16 设备分块参数。
 BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, int64_t f, int64_t topk,
                            int64_t world_size, int64_t expert_per_rank, int64_t max_recv_tokens, int rank,
                            double swiglu_limit, const std::string& save_gmm1_output, uint32_t topk_weight_type,
@@ -183,6 +190,7 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 
 constexpr std::size_t kDeviceLargePageBytes = 2 * 1024 * 1024;
 
+// 建立 BF16 各卡窗口地址与执行上下文。
 void InitializeMegaMoeBF16Context(torch::Tensor context, void* symmetric_buffer, int rank, int world_size)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
@@ -198,6 +206,7 @@ void InitializeMegaMoeBF16Context(torch::Tensor context, void* symmetric_buffer,
     context.narrow(0, 0, static_cast<int64_t>(sizeof(host_context))).copy_(host_tensor, /*non_blocking=*/false);
 }
 
+// 计算单次前向临时区的字节数。
 uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
 {
     using namespace MegaMoeBF16Impl;
@@ -212,12 +221,14 @@ uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
     return bytes;
 }
 
+// 为本次前向创建按需释放的临时缓冲区。
 torch::Tensor AllocateForwardTransientWorkspace(const torch::Tensor& like, const MegaMoeBf16TilingData& tiling)
 {
     return torch::empty({static_cast<int64_t>(ForwardTransientWorkspaceBytes(tiling))},
                         like.options().dtype(torch::kUInt8));
 }
 
+// 计算对称窗口中必须预留的同步区域。
 std::size_t MegaMoeWindowControlRegionBytes(int64_t worldSize, int64_t expertPerRank, bool compactTokenCountExchange)
 {
     // Clear the optional compact inbox and the unchanged dense token table.
@@ -232,12 +243,14 @@ std::size_t MegaMoeWindowControlRegionBytes(int64_t worldSize, int64_t expertPer
 
 namespace deepep::megamoe::bf16 {
 
+// 确定路由权重的数据类型以选择设备实例。
 uint32_t BF16Plan::TopkWeightType(torch::ScalarType dtype)
 {
     TORCH_CHECK(dtype == torch::kBFloat16 || dtype == torch::kFloat32, "topk_weights must be bfloat16 or float32");
     return dtype == torch::kFloat32 ? MegaMoeBF16Impl::kTopkWeightFp32 : MegaMoeBF16Impl::kTopkWeightBf16;
 }
 
+// 根据保存模式推导反向传播需要保留的区域。
 MegaMoeBF16Impl::TrainingSavedStateLayout BF16Plan::MakeSavedStateLayout(const MegaMoeBf16TilingData& tiling, int64_t k,
                                                                          int64_t n, int64_t max_recv_tokens)
 {
@@ -250,6 +263,7 @@ MegaMoeBF16Impl::TrainingSavedStateLayout BF16Plan::MakeSavedStateLayout(const M
         false, TopkWeightBytes(tiling.topkWeightType));
 }
 
+// 检查专家权重的实际排布并确定寻址方式。
 BF16Plan::WeightLayout BF16Plan::ResolveWeightLayout(const torch::Tensor& weight1, const torch::Tensor& weight2,
                                                      int64_t k)
 {
@@ -269,6 +283,7 @@ BF16Plan::WeightLayout BF16Plan::ResolveWeightLayout(const torch::Tensor& weight
     return {weight1.size(2), false};
 }
 
+// 首次使用前清理窗口中的控制标志。
 void BF16Plan::ClearWindowControl() const
 {
     const auto worldSize = tiling_.epWorldSize;
@@ -288,6 +303,7 @@ void BF16Plan::ClearWindowControl() const
                                              stream));
 }
 
+// 为 BF16 前向或反向分配计时缓冲区。
 torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights,
                                       const torch::Tensor& weight1, const torch::Tensor& weight2, int64_t maxRecv,
                                       int phase, const std::string& mode)
@@ -341,6 +357,7 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
     return timer;
 }
 
+// 创建 BF16 执行计划，绑定通信组和持久缓冲区。
 BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like,
                    bool weight_before_gmm2, int ranks_per_node)
     : address_(address),
@@ -362,6 +379,7 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
     platform_ = GetPlatformInfo();
 }
 
+// 计算给定容量下 BF16 对称窗口的字节数。
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,
                     int64_t local_experts, int64_t max_recv, bool need_grad)
 {
@@ -375,6 +393,7 @@ int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, in
     return static_cast<int64_t>(deepep::megamoe::AlignUp(total, uint64_t{kDeviceLargePageBytes}));
 }
 
+// 按当前 token 数和执行选项准备前向资源。
 void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv,
                        double limit, const std::string& save_type, bool fp32_p, const std::string& activation,
                        double activation_beta2)
@@ -410,6 +429,7 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
     workspace_ = std::move(workspace);
 }
 
+// 以当前调用的形状和激活参数更新分块配置。
 MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, int64_t topk, int64_t experts,
                                               int64_t max_recv, double limit, const std::string& mode,
                                               uint32_t weight_type, bool trans_w, const std::string& activation,
@@ -429,6 +449,7 @@ MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, i
     return tiling;
 }
 
+// 跟踪计划持有的设备内存及其分配流。
 void BF16Plan::RememberAllocation(const torch::Tensor& tensor)
 {
     const auto& storage = tensor.storage();
@@ -439,6 +460,7 @@ void BF16Plan::RememberAllocation(const torch::Tensor& tensor)
                             storage.nbytes(), c10_npu::getCurrentNPUStream(tensor.get_device()).unwrap()});
 }
 
+// 跨流使用张量时登记使用流，避免分配器提前复用。
 void BF16Plan::RecordIfForeign(const torch::Tensor& tensor) const
 {
     const auto stream = c10_npu::getCurrentNPUStream(tensor.get_device());
@@ -452,6 +474,7 @@ void BF16Plan::RecordIfForeign(const torch::Tensor& tensor) const
     c10_npu::NPUCachingAllocator::recordStream(storage.data_ptr(), stream);
 }
 
+// 释放执行计划持有的上下文和张量。
 void BF16Plan::close()
 {
     allocations_.clear();
@@ -462,6 +485,7 @@ void BF16Plan::close()
     workspace_stream_.reset();
 }
 
+// 取得 BF16 设备上下文。
 torch::Tensor BF16Plan::Context(const torch::Tensor& like)
 {
     TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
@@ -490,11 +514,13 @@ torch::Tensor BF16Plan::Context(const torch::Tensor& like)
     return context_;
 }
 
+// 返回当前计划绑定的对称缓冲区。
 void* BF16Plan::SymmetricBuffer() const
 {
     return reinterpret_cast<void*>(address_);
 }
 
+// 返回已绑定对称区的容量，单位为字节。
 std::size_t BF16Plan::SymmetricBufferBytes() const
 {
     return static_cast<std::size_t>(bytes_);

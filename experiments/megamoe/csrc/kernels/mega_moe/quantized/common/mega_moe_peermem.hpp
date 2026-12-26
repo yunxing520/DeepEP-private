@@ -69,6 +69,7 @@ HOST_DEVICE int64_t CalcMteExpertCountRankStride(int64_t moeExpertPerRank)
     return Ops::Base::CeilAlign(moeExpertPerRank, static_cast<int64_t>(ALIGN_32 / sizeof(int32_t)));
 }
 
+// 计算 MTE 交换专家计数的接收区大小。
 HOST_DEVICE int64_t CalcMteExpertCountRecvSize(int64_t moeExpertPerRank, int64_t epWorldSize)
 {
     return Ops::Base::CeilAlign(
@@ -85,6 +86,7 @@ constexpr uint32_t RAIL_PACKET_BYTES = 512U;
 constexpr uint32_t RAIL_PACKET_WORDS = RAIL_PACKET_BYTES / sizeof(int32_t);
 constexpr uint32_t RAIL_PACKET_DATA_WORDS = RAIL_PACKET_WORDS - 1U;
 
+// 从通信组规模推导参与分层通信的服务器数。
 HOST_DEVICE int64_t CalcServerNum(int64_t epWorldSize)
 {
     return Ops::Base::CeilDiv(epWorldSize, MEGA_MOE_SERVER_SIZE);
@@ -203,7 +205,9 @@ struct PeermemInfo {
     GM_ADDR quantTokenScalePtr;
     GM_ADDR combineSendPtr;
 
+    // 按分块参数将对称窗口划分为各阶段的收发区。
     __aicore__ inline PeermemInfo() = default;
+    // 按分块参数将对称窗口划分为各阶段的收发区。
     __aicore__ inline PeermemInfo(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData, uint32_t elemsPerByte = 1,
                                   uint32_t serverNum = 1)
     {

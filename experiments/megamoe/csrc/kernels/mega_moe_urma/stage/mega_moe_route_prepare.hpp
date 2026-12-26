@@ -24,6 +24,7 @@ constexpr uint32_t kExpertRoutesPerWorker = (kExperts + 2U * kMinAic - 1U) / (2U
 // A worker owns complete experts. Each output slot can hold the entire input
 // batch, including repeated expert IDs in one token's top-k list. Flat route
 // IDs retain the top-k slot; only Pack divides by top-k to read X.
+// 筛出当前核负责的有效专家，形成紧凑建表输入。
 __simd_vf__ inline void CompactOwnedExpertsVF(__ubuf__ int32_t* ids, __ubuf__ int32_t* routes, __ubuf__ int32_t* counts,
                                               uint32_t valid, uint32_t flatBegin, uint32_t expertBegin,
                                               uint32_t expertCount, uint32_t outputStride)
@@ -76,12 +77,14 @@ struct ExpertRouteUb {
 static_assert(ExpertRouteUb::end <= kRequiredUbBytes);
 static_assert(kRouteInfoUb + sizeof(DeviceRouteInfo) <= kRequiredUbBytes);
 
+// 确保先前路由数据写入在发布标志前可见。
 template <HardEvent E>
 __aicore__ inline void RouteFence()
 {
     SetFlag<E>(EVENT_ID0);
     WaitFlag<E>(EVENT_ID0);
 }
+// 从全局路由区读取当前阶段需要的数据。
 __aicore__ inline void RouteLoad(uint64_t gm, uint32_t ub, uint32_t bytes)
 {
     RouteFence<HardEvent::S_MTE2>();
@@ -92,6 +95,7 @@ __aicore__ inline void RouteLoad(uint64_t gm, uint32_t ub, uint32_t bytes)
     DataCopyPad(dst, src, {1U, bytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
     RouteFence<HardEvent::MTE2_S>();
 }
+// 将本地生成的路由数据写入全局区。
 __aicore__ inline void RouteSave(uint64_t gm, uint32_t ub, uint32_t bytes)
 {
     if (!bytes) return;
@@ -105,6 +109,7 @@ __aicore__ inline void RouteSave(uint64_t gm, uint32_t ub, uint32_t bytes)
 }
 // Startup-only scratch at UB offset 0 is retired before RouteOwnedExperts
 // reuses it. Assign whole 128B slots so AIV workers never share a cache line.
+// 在新一轮计算前清除指定区域的完成标志。
 template <class S>
 __aicore__ inline void ResetFlagRegion(uint64_t address, uint64_t bytes, uint32_t worker)
 {
@@ -118,6 +123,7 @@ __aicore__ inline void ResetFlagRegion(uint64_t address, uint64_t bytes, uint32_
     }
 }
 
+// 重置本次前向使用的同步标志。
 template <class S>
 __aicore__ inline void ResetInvocationFlags(const Arguments& a, uint32_t worker)
 {
@@ -190,6 +196,7 @@ __aicore__ inline void RouteStore(uint64_t address, uint32_t index, const T& val
     const auto* src = reinterpret_cast<const uint32_t*>(&value);
     for (uint32_t i = 0; i < sizeof(T) / 4U; ++i) dst[i] = src[i];
 }
+// 结束在途路由搬运并交付结果。
 __aicore__ inline void RouteFlush(uint64_t address, uint64_t bytes)
 {
     if (bytes == 0U) return;
@@ -236,6 +243,7 @@ static_assert(RouteDescriptorUb::batchBytes % sizeof(PeerReorderRange) == 0U);
 template <uint32_t UbOffset, uint32_t CapacityBytes = RouteDescriptorUb::batchBytes>
 class RouteDescriptorDmaStream {
 public:
+    // 组织路由描述符的分批 DMA 传输。
     __aicore__ explicit RouteDescriptorDmaStream(uint64_t address) : address_(address) {}
 
     // CompileDeviceRoutes writes each table in increasing, contiguous byte
@@ -254,6 +262,7 @@ public:
         if (usedBytes_ == CapacityBytes) Flush();
     }
 
+    // 提交已经装入描述符缓冲区的路由数据。
     __aicore__ inline void Flush()
     {
         if (usedBytes_ == 0U) return;
@@ -276,6 +285,7 @@ __aicore__ inline void InvalidateRouteSummary(const Arguments& a)
     RouteFlush(a.routeInfo, sizeof(DeviceRouteInfo));
 }
 
+// 发布本轮按实际路由量生成的动态参数。
 __aicore__ inline void RoutePublishDynamicConfig(const Arguments& a)
 {
     const auto& c = a.config;
@@ -289,6 +299,7 @@ __aicore__ inline void RoutePublishDynamicConfig(const Arguments& a)
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
+// 划分当前核负责建表的专家范围。
 template <class S>
 __aicore__ inline void RouteOwnedExperts(const Arguments& a, uint32_t worker)
 {
@@ -341,6 +352,7 @@ __aicore__ inline void RouteOwnedExperts(const Arguments& a, uint32_t worker)
     RouteSave(a.routeHistogram + uint64_t(first) * 4U, ExpertRouteUb::totals, owned * 4U);
 }
 
+// 计算各专家的行前缀以定位输入分段。
 template <class S>
 __aicore__ inline void RouteExpertPrefix(const Arguments& a)
 {
@@ -365,6 +377,7 @@ __aicore__ inline void RouteExpertPrefix(const Arguments& a)
     RouteSave(a.routeInfo, kRouteInfoUb, (experts + 1U) * 4U);
 }
 
+// 在卡间交换建表需要的路由统计。
 template <class S>
 __aicore__ inline void RouteExchange(const Arguments& a, uint32_t worker)
 {
@@ -396,15 +409,19 @@ __aicore__ inline void RouteExchange(const Arguments& a, uint32_t worker)
 struct RouteScheduleOutput {
     RouteDescriptorDmaStream<0U> batches;
     RouteDescriptorDmaStream<4096U> tasks;
+    // 布置设备生成的调度任务输出位置。
     __aicore__ explicit RouteScheduleOutput(const Arguments& a) : batches(a.computeBatches), tasks(a.computeTasks) {}
+    // 写入当前计算批次的路由描述。
     __aicore__ inline void Batch(uint32_t i, const ComputeBatch& x)
     {
         batches.Append(uint64_t(i) * sizeof(x), x);
     }
+    // 把一项分组矩阵乘任务追加到设备调度表。
     __aicore__ inline void Task(uint32_t i, const ComputeBatchTask& x)
     {
         tasks.Append(uint64_t(i) * sizeof(x), x);
     }
+    // 将建表过程中暂存的调度描述写回全局内存。
     __aicore__ inline void Finish()
     {
         batches.Flush();
@@ -412,6 +429,7 @@ struct RouteScheduleOutput {
     }
 };
 
+// 保存各阶段需要共享的路由统计。
 template <class S>
 __aicore__ inline void RouteSummary(Arguments& a)
 {
@@ -438,6 +456,7 @@ __aicore__ inline void RouteSummary(Arguments& a)
     RoutePublishDynamicConfig(a);
 }
 
+// 重新读取其他核发布的动态路由配置。
 __aicore__ inline void RouteReloadConfig(Arguments& a)
 {
     auto& c = a.config;
@@ -490,6 +509,7 @@ __aicore__ inline void RouteLocalConfig(Arguments& a)
     a.config.receiveRows = a.config.gmm1Tiles = a.config.gmm2Tiles = 0U;
 }
 
+// 等待向量核清理上一轮的同步状态。
 template <class S>
 __aicore__ inline void WaitAivResetDone(const Arguments& a)
 {
@@ -503,6 +523,7 @@ __aicore__ inline void WaitAivResetDone(const Arguments& a)
 
 // AIV-only route preparation used when S1 BF16 SharedGmm1 runs concurrently on AIC
 // from t=0 without a cross-core SyncAll stall.
+// 由向量核生成路由描述，允许 Cube 在建表期间继续准备计算。
 template <class S>
 __aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
 {
@@ -547,9 +568,11 @@ __aicore__ inline void PrepareDeviceRoutesAivOnly(Arguments& a, Timer& timer)
 }
 
 struct NoPreSyncHook {
+    // 在没有额外建表工作时提供空回调，使各调度路径共用同一入口。
     __aicore__ inline void operator()() const {}
 };
 
+// 组织设备端路由交换、前缀计算及任务表生成。
 template <class S, class PreSyncHook = NoPreSyncHook>
 __aicore__ inline void PrepareDeviceRoutes(Arguments& a, Timer& timer, PreSyncHook&& preSync = NoPreSyncHook{})
 {
@@ -603,10 +626,12 @@ __aicore__ inline void PrepareDeviceRoutes(Arguments& a, Timer& timer, PreSyncHo
 }  // namespace MegaMoeUrma
 
 namespace MegaMoeUrma {
+// 定位指定路由阶段的同步槽。
 __aicore__ inline __gm__ int32_t* RoutePhaseFlag(const Arguments& a, uint32_t index)
 {
     return reinterpret_cast<__gm__ int32_t*>(a.localFlags + uint64_t(index) * kFlagBytes);
 }
+// 等待路由准备推进到所需阶段。
 __aicore__ inline void WaitRoutePhase(const Arguments& a, uint32_t index, uint32_t value)
 {
     while (AscendC::ReadGmByPassDCache(RoutePhaseFlag(a, index)) != static_cast<int32_t>(value)) {
@@ -639,6 +664,7 @@ __aicore__ inline void ReadRouteSource(const Arguments& a, uint32_t source)
     AscendC::AtomicAdd(RoutePhaseFlag(a, kLocalFlagRouteSourcesDone), 1);
 }
 
+// 为本核负责的专家构造路由分段。
 template <class S>
 __aicore__ inline void BuildOwnedRouteExperts(const Arguments& a, uint32_t core)
 {
@@ -676,6 +702,7 @@ __aicore__ inline void BuildOwnedRouteExperts(const Arguments& a, uint32_t core)
 }
 
 // Called only by block0 AIV0, after all 28 expert shards are committed.
+// 汇总各核已经生成的专家分片，发布完整的路由统计。
 template <class S>
 __aicore__ inline void FinishParallelRouteSummary(Arguments& a)
 {
@@ -698,6 +725,7 @@ __aicore__ inline void FinishParallelRouteSummary(Arguments& a)
 
 // No SyncAll: AIV1 continues Pack/Dispatch throughout these AIV0-only phases.
 // S0 invokes this AFTER the existing startup Pack join, not before it.
+// 在打包同步点之后由 AIV0 汇总分片路由信息。
 template <class S>
 __aicore__ inline void RunAiv0RouteSummary(Arguments& a, uint32_t core, Timer& timer)
 {
@@ -716,14 +744,17 @@ __aicore__ inline void RunAiv0RouteSummary(Arguments& a, uint32_t core, Timer& t
 }  // namespace MegaMoeUrma
 
 namespace MegaMoeUrma {
+// 定位路由摘要的发布标志。
 __aicore__ inline __gm__ int32_t* RouteSummaryFlag(const Arguments& a)
 {
     return reinterpret_cast<__gm__ int32_t*>(a.localFlags + kLocalFlagRouteSummaryDone * kFlagBytes);
 }
+// 检查路由摘要是否已经可读。
 __aicore__ inline bool RouteSummaryReady(const Arguments& a)
 {
     return AscendC::ReadGmByPassDCache(RouteSummaryFlag(a)) == 1;
 }
+// 在读取摘要前取得相应的同步保证。
 __aicore__ inline void AcquireRouteSummary(Arguments& a, bool skipRouteInfoFlush = false)
 {
     if (!skipRouteInfoFlush) {
@@ -732,6 +763,7 @@ __aicore__ inline void AcquireRouteSummary(Arguments& a, bool skipRouteInfoFlush
     RouteReloadConfig(a);
     RouteFence<AscendC::HardEvent::S_MTE2>();
 }
+// 等待其他核完成路由统计和发布。
 __aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer, bool skipRouteInfoFlush = false)
 {
     const uint64_t start = timer.TraceWaitBegin();
@@ -747,6 +779,7 @@ __aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer, bool skipRou
 // this loop advances the SAME nextPackRound cursor used by normal activation.
 // AIV0 builds the summary; helpers never wait for a remote source while they
 // still have local Pack work. No low-UB ownership is transferred to this loop.
+// 为激活处理准备本轮需要的专家行范围和调度描述。
 template <class S>
 __aicore__ inline void PrepareActivationRoutes(Arguments& a, uint32_t helper, uint32_t& nextPackRound,
                                                PackBatch<S>& pack, Timer& timer)

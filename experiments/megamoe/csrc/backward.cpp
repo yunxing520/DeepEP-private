@@ -21,6 +21,7 @@ constexpr std::size_t kA5Fp32PerVectorRegister = 64ULL;
 
 using MegaMoeBF16BackwardWorkspaceLayout = MegaMoeBF16Impl::BackwardWorkspaceLayout;
 
+// 分配反向计算各阶段共用的临时工作区。
 torch::Tensor AllocateBackwardWorkspace(const MegaMoeBF16BackwardWorkspaceLayout& layout, const torch::Tensor& like)
 {
     // dO, recomputed gate/up, dZ, Hp and dP partials are payload regions.
@@ -41,6 +42,7 @@ torch::Tensor AllocateBackwardWorkspace(const MegaMoeBF16BackwardWorkspaceLayout
 
 namespace deepep::megamoe::bf16 {
 
+// 根据前向保存状态组织专家权重、输入和路由权重的梯度计算。
 BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights, torch::Tensor weight1,
                                   torch::Tensor weight2, torch::Tensor expertTokenNums,
                                   torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,

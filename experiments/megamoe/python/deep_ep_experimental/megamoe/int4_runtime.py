@@ -24,6 +24,7 @@ LARGE_BATCHES = range(448, 513)
 TRACE_SHAPE = (24 if TRACE_DETAIL else 12, 84, 192)
 
 
+# 检查请求的 token 数是否符合缓冲区容量和当前调度模式。
 def check_batch(bs, capacity, *, schedule=None):
     if type(bs) is not int or not 1 <= bs <= min(capacity, 512):
         raise ValueError(f"Expected integer BS in [1, 512] within capacity {capacity}, got {bs}")
@@ -32,6 +33,7 @@ def check_batch(bs, capacity, *, schedule=None):
         raise ValueError(f"Expected integer BS in [1, 10] or [448, 512] within capacity {capacity}, got {bs}")
 
 
+# 在建立通信资源前核对 EP 规模、专家布局、TopK、矩阵形状和量化约定。
 def check_config(group, experts, capacity, topk, hidden, intermediate, spec, schedule):
     import torch.distributed as dist
 
@@ -52,6 +54,7 @@ def check_config(group, experts, capacity, topk, hidden, intermediate, spec, sch
 class EagerRuntime:
     """Serialize submissions on the creating stream. Process group lifetime is caller-owned."""
 
+    # 为当前流和分组规格建立即时执行上下文，保存后续计算共用的资源。
     def __init__(self, stream, schedule, group_k):
         self.kernels = None
         if schedule == "grouped":
@@ -61,10 +64,12 @@ class EagerRuntime:
         self.stream = stream
         self.closed = False
 
+    # 拦截已关闭上下文上的调用，避免访问释放后的设备资源。
     def ensure_alive(self):
         if self.closed:
             raise RuntimeError("Integer SymmBuffer has been destroyed")
 
+    # 结束即时执行上下文的生命周期，阻止后续任务继续使用该上下文。
     def close(self):
         if not self.closed:
             self.stream.synchronize()
@@ -76,6 +81,7 @@ class Routes:
     slots: Tensor
     counts: Tensor
 
+    # 根据 TopK 编号确定去往各卡和专家的行顺序，同时保存还原槽位顺序的索引。
     @classmethod
     def build(cls, ids, world, local):
         import torch
@@ -96,6 +102,7 @@ class Exchange:
     inverse: Tensor
     counts: list[int]
 
+    # 交换各卡的发送行数，计算双向传输需要的分段长度。
     @classmethod
     def build(cls, outgoing, group, device):
         import torch
@@ -116,6 +123,7 @@ class Exchange:
             incoming.sum(0).tolist(),
         )
 
+    # 按分段长度执行跨卡数据交换，回传时对调收发方向。
     def transfer(self, data, group, *, returning=False):
         import torch.distributed as dist
 
@@ -127,6 +135,7 @@ class Exchange:
         return out if returning else out.index_select(0, self.order)
 
 
+# 核对一个张量的设备、数据类型和形状，提前报告不匹配的输入。
 def _tensor(value, name, device, dtype, shape):
     import torch
 
@@ -136,6 +145,7 @@ def _tensor(value, name, device, dtype, shape):
         raise ValueError(f"{name} expected {dtype} {shape}, got {value.dtype} {tuple(value.shape)}")
 
 
+# 区分调用者提供的 BF16 输入与缓冲区内的 INT8 输入及行比例。
 def _inputs(buf, bs, x):
     import torch
 
@@ -158,6 +168,7 @@ def _inputs(buf, bs, x):
     return ids
 
 
+# 在前向启动前检查输入、输出和打点区，并校验图捕获期间所需资源。
 def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
     import torch
 
@@ -239,6 +250,7 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
     return ids
 
 
+# 按每个专家的接收计数切分本卡激活，依次计算并拼接专家输出。
 def _experts(q, sx, counts, weights):
     import torch
 
@@ -255,6 +267,7 @@ def _experts(q, sx, counts, weights):
     return result, scales
 
 
+# 执行 W4A8 对外前向入口，校验输入后按运行时选择 URMA 或分步执行，并将结果写入 y。
 def int8_int4_mega_moe(y, weights, sym_buffer, *, x=None, cumulative_local_expert_recv_stats=None, timer=None):
     """EP16 forward. BF16 output is overwritten, stats accumulate once per call.
 

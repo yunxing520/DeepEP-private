@@ -53,6 +53,7 @@ __aicore__ inline void WaitForGmm1InputReady(const GMMAddrInfo& gmmAddrInfo, con
 
 namespace GmmKernel {
 
+// 在激活写回后通知第二层计算可以开始。
 template <bool IsWaveFlagGrained>
 __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t flagSlotIdx = 0U)
 {
@@ -109,6 +110,7 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
     }
 }
 
+// 在 AIV1 上处理 A8W4 第一层的单个结果块。
 template <typename ElementC, typename MakeLayoutC, bool IsWaveFlagGrained, typename TensorC, typename ActivationQuantOp,
           typename Config, typename ActualShape>
 __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQuantOp, TensorC& l0cOutGm,
@@ -185,6 +187,7 @@ __aicore__ inline void Gmm1Aiv0PrologueA8W4(BlockPrologue& blockPrologue, Schedu
     }
 }
 
+// 让 AIV1 按分配顺序消费第一层投影。
 template <typename ElementC, typename MakeLayoutC, bool IsWaveFlagGrained, typename WorkSet, typename Config,
           typename ActivationQuantOp>
 __aicore__ inline void Gmm1Aiv1EpilogueA8W4(WorkSet& workSet, const GMMAddrInfo& gmmAddrInfo, const Config& config,
@@ -354,6 +357,7 @@ __aicore__ inline void RunGmm1A8W4(
     startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }
 
+// 协调 A8W4 权重展开、第一层矩阵乘和门控激活。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false,
           bool IsWaveFlagGrained = false, bool FuseGateUp = false>
@@ -370,6 +374,7 @@ __aicore__ inline void RunGmm1A8W4(
                                                gmm1TileReadySequence, blockJob, expertBeforeCnt, expertIdx);
 }
 
+// 切换到当前路由专家的第一层输入和权重地址。
 template <typename ActivationType, typename WeightType, typename ActivationOutType, typename QuantScaleType,
           uint32_t ActivationElementsPerByte, bool EnableA8W4, typename BlockEpilogue>
 __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(

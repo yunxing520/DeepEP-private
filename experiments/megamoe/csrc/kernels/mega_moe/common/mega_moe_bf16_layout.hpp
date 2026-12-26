@@ -33,6 +33,7 @@ constexpr uint64_t kMaxEpRanks = 1024;
 constexpr uint64_t kMaxLocalExperts = 32;
 constexpr uint64_t kMaxTotalExperts = 2048;
 
+// 计算保存路由权重所需的字节数。
 MEGA_MOE_BF16_HOST_DEVICE constexpr uint64_t TopkWeightBytes(uint32_t type)
 {
     return type == kTopkWeightFp32 ? sizeof(float) : kBf16Bytes;
@@ -60,11 +61,13 @@ static_assert(kMaxEpRanks * kPeerRankSyncSlotBytes <= kPeerSyncCountOffset);
 // 64-byte generation-counter slots.
 static_assert(72 * kPeerRankSyncSlotBytes <= kPeerDataOffset - kPeerSyncCountOffset);
 
+// 按缓冲区对齐要求向上取整，供主机和设备使用相同偏移。
 MEGA_MOE_BF16_HOST_DEVICE constexpr uint64_t AlignUp(uint64_t value, uint64_t alignment)
 {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+// 判断当前专家规模能否采用紧凑计数交换。
 MEGA_MOE_BF16_HOST_DEVICE constexpr bool CanUseCompactTokenCountExchange(uint64_t worldSize, uint64_t expertPerRank)
 {
     return worldSize >= 2 && worldSize <= kMaxEpRanks && expertPerRank > 0 &&
@@ -93,6 +96,7 @@ struct CompactTokenCountExchangeLayout {
     uint64_t tokenCountsBytes;
     uint64_t payloadOffset;
 
+    // 计算紧凑计数报文的各字段偏移。
     MEGA_MOE_BF16_HOST_DEVICE constexpr CompactTokenCountExchangeLayout(uint64_t worldSize, uint64_t expertPerRank,
                                                                         bool allowCompact = true)
         : enabled(allowCompact && CanUseCompactTokenCountExchange(worldSize, expertPerRank)),
@@ -112,6 +116,7 @@ struct CompactTokenCountExchangeLayout {
 struct PeerPayloadLayout {
     uint64_t routeIndexOffset, weightOffset, returnOffset, topkGradOffset, totalBytes;
 
+    // 布置每个对端的分发与回传载荷。
     MEGA_MOE_BF16_HOST_DEVICE constexpr PeerPayloadLayout(uint64_t base, uint64_t m, uint64_t h, uint64_t topK,
                                                           uint64_t weightBytes)
         : routeIndexOffset(base + m * h * kBf16Bytes),
@@ -133,21 +138,25 @@ MEGA_MOE_BF16_HOST_DEVICE constexpr bool UseStreamedTopkGrad(uint32_t mode, uint
 {
     return (mode == kSaveNone || mode == kSaveBf16 || mode == kSaveMxFp8) && f > 16384 && f % 256 == 0;
 }
+// 判断路由权重梯度是否适合整行计算。
 MEGA_MOE_BF16_HOST_DEVICE constexpr bool UseWholeRowTopkGrad(uint32_t mode, uint64_t f)
 {
     return UseStreamedTopkGrad(mode, f) ||
            (f > 0 && f <= 16384 &&
             ((mode == kSaveMxFp8 && f % 256 == 0) || ((mode == kSaveBf16 || mode == kSaveNone) && f % 64 == 0)));
 }
+// 判断是否逐行发布重算所需的中间梯度。
 MEGA_MOE_BF16_HOST_DEVICE constexpr bool UseRecomputeDhpRowReady(uint32_t mode, uint64_t f)
 {
     return mode == kSaveNone && UseWholeRowTopkGrad(mode, f) && !UseStreamedTopkGrad(mode, f);
 }
 constexpr uint32_t kWholeRowTopkResultBytes = 8U * 1024U;
+// 判断反向计算能否按波次分段执行。
 MEGA_MOE_BF16_HOST_DEVICE constexpr bool UseBackwardStagedWave(uint32_t mode, uint64_t f)
 {
     return f > 0 && f <= 16384 && ((mode == kSaveBf16 && f % 64 == 0) || (mode == kSaveMxFp8 && f % 32 == 0));
 }
+// 选择一次处理的路由权重梯度行数。
 MEGA_MOE_BF16_HOST_DEVICE constexpr uint32_t TopkGradBatchRows(uint32_t columns)
 {
     if (columns == 0) return 0;
@@ -162,6 +171,7 @@ struct TopkGradReductionPlan {
     uint32_t width;
     uint32_t stripesPerGroup;
 };
+// 规划路由权重梯度的分片和归约方式。
 MEGA_MOE_BF16_HOST_DEVICE constexpr TopkGradReductionPlan MakeTopkGradReductionPlan(uint64_t rows, uint32_t columns,
                                                                                     uint32_t cores)
 {
@@ -210,10 +220,12 @@ MEGA_MOE_BF16_HOST_DEVICE constexpr TopkGradReductionPlan MakeTopkGradReductionP
     return {width, static_cast<uint32_t>(ceilDiv(stripes, ceilDiv(blocks, outerA)))};
 }
 
+// 计算每行需保存多少个梯度部分和。
 MEGA_MOE_BF16_HOST_DEVICE constexpr uint64_t BackwardTopkPartialCount(uint32_t mode, uint64_t f)
 {
     return UseWholeRowTopkGrad(mode, f) ? 1U : (f + 255U) / 256U;
 }
+// 判断反向数据梯度是否通过全局内存中转。
 MEGA_MOE_BF16_HOST_DEVICE constexpr bool UseGmForBackwardDataGrad(uint32_t savedMode)
 {
     return savedMode != kSaveNone;
@@ -222,6 +234,7 @@ MEGA_MOE_BF16_HOST_DEVICE constexpr bool UseGmForBackwardDataGrad(uint32_t saved
 // v2 appends three uint32 bit planes only for explicit MXFP8 with clipping.
 // All v1 prefix/data/scale offsets are retained. No GM header or initialization.
 enum SavedClipMaskKind : uint32_t { kClipMaskNone = 0, kClipMaskThreeBitplanesV1 = 1 };
+// 判断是否需要为反向计算保留门控裁剪掩码。
 MEGA_MOE_BF16_HOST_DEVICE constexpr bool SaveGateUpClipMasks(float tilingLimit, uint32_t mode)
 {
     return mode == kSaveMxFp8 && tilingLimit != FLT_MAX;
@@ -293,6 +306,7 @@ struct ForwardDispatchUbLayout {
     uint64_t resetFlagBytes;
     uint64_t totalBytes;
 
+    // 为 BF16 前向分发划分 UB 缓冲区。
     MEGA_MOE_BF16_HOST_DEVICE constexpr ForwardDispatchUbLayout(uint64_t worldSize, uint64_t expertPerRank, uint64_t k,
                                                                 uint64_t dispatchRows)
         : syncBytes(AlignUp(worldSize * expertPerRank, kAlignment128) * kInt32Bytes),
@@ -320,6 +334,7 @@ struct DispatchOutputLayout {
     uint64_t topkWeightsBytes;
     uint64_t totalBytes;
 
+    // 计算分发输出及关联数据的存储偏移。
     MEGA_MOE_BF16_HOST_DEVICE constexpr DispatchOutputLayout(uint64_t k, uint64_t maxRecvTokens,
                                                              uint64_t weightBytes = kBf16Bytes)
         : tokensOffset(0),
@@ -360,6 +375,7 @@ struct TrainingSavedStateLayout {
     uint32_t layoutVersion;
     uint64_t totalBytes;
 
+    // 安排前向需要保留到反向阶段的数据。
     MEGA_MOE_BF16_HOST_DEVICE constexpr TrainingSavedStateLayout(uint64_t m, uint64_t k, uint64_t topk,
                                                                  uint64_t worldSize, uint64_t expertPerRank,
                                                                  uint64_t maxRecvTokens, uint64_t n, bool saveMxFp8,
@@ -409,6 +425,7 @@ struct ForwardTransientWorkspaceLayout {
     uint64_t swigluToGmm2FlagOffset;
     uint64_t totalBytes;
 
+    // 计算仅在本次前向期间使用的临时区布局。
     MEGA_MOE_BF16_HOST_DEVICE constexpr ForwardTransientWorkspaceLayout(uint64_t n, uint64_t expertPerRank,
                                                                         uint64_t maxRecvTokens)
         : ptrA2Offset(0),

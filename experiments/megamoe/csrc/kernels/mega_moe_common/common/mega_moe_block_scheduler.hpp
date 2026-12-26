@@ -16,6 +16,7 @@ public:
     struct Params {
         AscendC::Te::Shape<int64_t, int64_t> tileShape;
     };
+    // 按矩阵形状建立分块到计算核的映射。
     CATLASS_DEVICE BlockScheduler(const ProblemShape& shape, const Params& params)
         : tileM_(AscendC::Std::get<0>(params.tileShape)),
           tileN_(AscendC::Std::get<1>(params.tileShape)),
@@ -25,15 +26,18 @@ public:
               {tileM_, tileN_})
     {
     }
+    // 返回覆盖当前矩阵所需的分块总数。
     CATLASS_DEVICE uint32_t GetTileNum() const
     {
         return swizzle_.GetCoreLoops();
     }
+    // 将线性块编号换算为矩阵坐标。
     CATLASS_DEVICE BlockCoord GetBlockCoord(uint32_t index)
     {
         const auto coord = swizzle_.GetBlockCoord(index);
         return {coord.m() * tileM_, coord.n() * tileN_, 0};
     }
+    // 计算当前块的实际形状并裁去末端越界部分。
     CATLASS_DEVICE BlockShape GetBlockShape(const BlockCoord& coord)
     {
         const auto shape =

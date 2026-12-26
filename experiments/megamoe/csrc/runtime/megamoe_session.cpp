@@ -12,6 +12,7 @@
 namespace deepep::megamoe {
 namespace {
 
+// 按训练模式和传输后端选择对称区容量、通信能力及队列资源模式。
 SessionOptions options_for(bool bf16, const std::string& backend)
 {
     SessionOptions options;
@@ -51,6 +52,7 @@ SessionOptions options_for(bool bf16, const std::string& backend)
 
 }  // namespace
 
+// 将通信组、端点与资源配置组合为 MegaMoE 专用会话。
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
                                         unsigned timeout, bool bf16, const std::string& backend)
 {

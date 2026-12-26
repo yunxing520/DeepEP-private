@@ -78,7 +78,9 @@ struct ForwardWorkspaceInfo {
     int64_t workspaceSize;
     int64_t savedStateSize;
     int64_t transientWorkspaceSize;
+    // 将前向工作区基址解析为各阶段张量。
     __aicore__ inline ForwardWorkspaceInfo() = default;
+    // 将前向工作区基址解析为各阶段张量。
     __aicore__ inline ForwardWorkspaceInfo(GM_ADDR base, const MegaMoeBf16TilingData* tilingData)
     {
         workspaceSize = 0;
@@ -194,7 +196,9 @@ struct ForwardWorkspaceInfo {
 // Forward-only buffers deliberately remain null so backward cannot accidentally
 // depend on transient storage whose lifetime ended when forward returned.
 struct BackwardSavedStateInfo : ForwardWorkspaceInfo {
+    // 恢复反向所需的前向保存状态视图。
     __aicore__ inline BackwardSavedStateInfo() = default;
+    // 恢复反向所需的前向保存状态视图。
     __aicore__ inline BackwardSavedStateInfo(GM_ADDR savedStateBase, GM_ADDR dispatchOutputBase,
                                              const MegaMoeBf16TilingData* tilingData)
     {
@@ -228,8 +232,10 @@ struct BackwardWorkspaceInfo {
     GM_ADDR ptrStagedReady;
     int64_t workspaceSize;
 
+    // 将反向工作区解析为各梯度及同步区地址。
     __aicore__ inline BackwardWorkspaceInfo() = default;
 
+    // 将反向工作区解析为各梯度及同步区地址。
     __aicore__ inline BackwardWorkspaceInfo(GM_ADDR base, const MegaMoeBf16TilingData* tilingData,
                                             uint32_t splitExperts)
     {
@@ -267,7 +273,9 @@ struct Bf16PeermemInfo {
     uint64_t tokenCountsOffset;
     uint64_t payloadOffset;
     bool compactTokenCountExchange;
+    // 解析 BF16 跨卡收发数据和控制区的位置。
     __aicore__ inline Bf16PeermemInfo() = default;
+    // 解析 BF16 跨卡收发数据和控制区的位置。
     __aicore__ inline Bf16PeermemInfo(GM_ADDR base, const MegaMoeBf16TilingData* tilingData,
                                       bool allowCompactTokenCountExchange = false)
     {

@@ -15,6 +15,7 @@ using namespace AscendC;
 
 namespace Mxfp8 {
 
+// 为一个 token 计算 FP8 表示及其比例。
 template <typename InputType, typename Fp8Type>
 __aicore__ inline void ComputeFp8Token(__ubuf__ InputType* srcAddr, __ubuf__ uint16_t* maxExpAddr,
                                        __ubuf__ uint16_t* mxScaleAddr, __ubuf__ uint16_t* halfScaleAddr,

@@ -21,6 +21,7 @@ struct SwiGluParams {
     uint32_t weightIndex = WEIGHT_INDEX;
 };
 
+// 对 gate 应用 SiLU 后与 up 逐元素相乘。
 template <typename InputType, bool FuseTopkWeight, bool IsStep, bool SeparateSigmoid = false>
 __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
 {

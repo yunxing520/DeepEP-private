@@ -108,6 +108,7 @@ struct Config {
         typename BlockMmad::L1Params l1Params;
     };
 
+    // 为当前矩阵选择乘加分块规格。
     static __aicore__ inline BlockMmadTilingConfig SelectBlockMmadTilingConfig(uint32_t, uint32_t, uint32_t tileM)
     {
         // A8W4 selects kaL1/kbL1 from the actual slice M/N inside the CATLASS blocks.
@@ -146,6 +147,7 @@ struct Config {
         LayoutBiasType bias;
     };
 
+    // 补齐分组矩阵乘配置中依赖形状的字段。
     __aicore__ static inline void FinalizeProblemConfig(ProblemConfig& config, const BlockJobContext& blockJob,
                                                         uint32_t gmm1TileM)
     {
@@ -157,6 +159,7 @@ struct Config {
         config.blockMmadTiling = SelectBlockMmadTilingConfig(config.m, config.k, config.tileM);
     }
 
+    // 根据第一层输入和门控宽度构造矩阵乘参数。
     __aicore__ static inline ProblemConfig BuildGmm1ProblemConfig(const ProblemShape& problemShape,
                                                                   const BlockJobContext& blockJob, uint32_t gmm1TileM)
     {
@@ -174,6 +177,7 @@ struct Config {
         return config;
     }
 
+    // 根据激活宽度和输出维度构造第二层矩阵乘参数。
     __aicore__ static inline ProblemConfig BuildGmm2ProblemConfig(const ProblemShape& problemShape,
                                                                   const BlockJobContext& blockJob, uint32_t gmm1TileM)
     {
@@ -190,6 +194,7 @@ struct Config {
         return config;
     }
 
+    // 为操作数和输出生成与分块匹配的内存布局。
     __aicore__ static inline LayoutBundle BuildLayouts(const ProblemConfig& config)
     {
         LayoutBundle layouts;
@@ -213,6 +218,7 @@ struct BlockMmadInitConfig {
     uint64_t kL1 = 0U;
     uint64_t scaleKL1 = 0U;
 
+    // 判断分块配置变化后是否需要重新初始化。
     __aicore__ inline bool operator!=(const BlockMmadInitConfig& other) const
     {
         return problemK != other.problemK || problemN != other.problemN || tileM != other.tileM ||

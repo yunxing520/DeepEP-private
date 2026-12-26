@@ -178,6 +178,7 @@ __simd_vf__ inline void ComputeExpertCountTablesVF(__ubuf__ int32_t* count, __ub
     }
 }
 
+// 统计各专家的接收行数及其分段信息。
 __aicore__ inline void ComputeExpertCountTables(LocalTensor<int32_t> countTensor,
                                                 LocalTensor<int32_t> expertCountTensor, uint32_t expertCount,
                                                 uint32_t worldSize, uint32_t maxOutputSize)
@@ -188,6 +189,7 @@ __aicore__ inline void ComputeExpertCountTables(LocalTensor<int32_t> countTensor
                                             maxOutputSize);
 }
 
+// 根据当前任务的核编号和并行度确定分工。
 __aicore__ inline WorkRange TilingByJobContext(uint32_t totalLen, uint32_t jobIndex, uint32_t totalJobs,
                                                uint32_t align = ALIGN_32)
 {
@@ -204,6 +206,7 @@ __aicore__ inline WorkRange TilingByJobContext(uint32_t totalLen, uint32_t jobIn
     return {jobOffset, jobLen};
 }
 
+// 划分各同步组使用的标志槽位。
 __aicore__ inline GroupSyncSlotLayout CalcGroupSyncSlotLayout(uint32_t expertTokenCount, uint32_t logicalCoreCount)
 {
     uint32_t groupCount = Ops::Base::CeilDiv(expertTokenCount, COMBINE_TOKEN_GROUP_SIZE);
@@ -211,12 +214,14 @@ __aicore__ inline GroupSyncSlotLayout CalcGroupSyncSlotLayout(uint32_t expertTok
     return {totalSyncSlotCount / groupCount, totalSyncSlotCount % groupCount};
 }
 
+// 定位 Combine 的跨核同步计数器。
 __aicore__ inline __gm__ int32_t* GetCombineSyncCounterAddress(__gm__ int32_t* expertCounterBase,
                                                                uint32_t localSyncSlotIndex)
 {
     return expertCounterBase + static_cast<uint64_t>(localSyncSlotIndex) * INT_CACHELINE;
 }
 
+// 计算当前同步组拥有的槽位范围。
 __aicore__ inline void GetGroupSyncSlotRange(uint32_t groupIndex, const GroupSyncSlotLayout& slotLayout,
                                              uint32_t& firstSyncSlot, uint32_t& syncSlotCount)
 {
@@ -336,26 +341,31 @@ __aicore__ inline void ResetWorkspaceRegion(const AivJobContext& job, GM_ADDR re
 
 #endif
 
+// 通知配对的 Cube 核可以继续执行。
 __aicore__ inline void NotifyCube(uint16_t value = 0)
 {
     CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIV_SYNC_AIC_FLAG + value);
 }
 
+// 等待配对向量核完成当前工作。
 __aicore__ inline void WaitForVector(uint16_t value = 0)
 {
     CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG + value);
 }
 
+// 通知向量核对应计算结果已就绪。
 __aicore__ inline void NotifyVector(uint16_t value = 0)
 {
     CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG + value);
 }
 
+// 等待配对 Cube 完成当前计算。
 __aicore__ inline void WaitForCube(uint16_t value = 0)
 {
     CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIC_SYNC_AIV_FLAG + value);
 }
 
+// 在阶段结束时汇合参与执行的核。
 template <bool IsPingPong = false>
 __aicore__ inline void EndSync(int32_t vecSetSyncCom, uint16_t pingpongIdx = 0)
 {
@@ -376,6 +386,7 @@ __aicore__ inline void EndSync(int32_t vecSetSyncCom, uint16_t pingpongIdx = 0)
     }
 }
 
+// 把任务均匀切分给参与执行的核。
 __aicore__ inline void TilingByCore(int32_t totalLen, int32_t& coreLen, int32_t& coreOffset, int32_t align = ALIGN_32)
 {
     int32_t coreIdx = GetBlockIdx();
@@ -409,6 +420,7 @@ __aicore__ inline uint64_t GetExpertCountWorkspaceOffset(const BlockWorkspaceCon
            static_cast<uint64_t>(INT32_PER_256B) * workspace.blockIdx;
 }
 
+// 使用全局内存信号等待参与方到齐。
 __aicore__ inline void GmSignalWaitBarrier(__gm__ int32_t* sigAddr, int32_t compareValue)
 {
     do {
@@ -418,6 +430,7 @@ __aicore__ inline void GmSignalWaitBarrier(__gm__ int32_t* sigAddr, int32_t comp
     } while (true);
 }
 
+// 提取当前通信上下文中的 URMA 句柄。
 __aicore__ inline uint64_t GetUrmaCommHandle(__gm__ Mc2MoeContext* mc2Context, uint32_t rankId, uint32_t epRankId)
 {
     uint32_t index = rankId > epRankId ? rankId - 1U : rankId;
@@ -426,11 +439,13 @@ __aicore__ inline uint64_t GetUrmaCommHandle(__gm__ Mc2MoeContext* mc2Context, u
 
 inline GM_ADDR g_winRankAddr_[HCCL_MAX_RANK_SIZE];
 
+// 通过对端窗口基址和字节偏移定位传输地址。
 __aicore__ inline GM_ADDR GetRankWinAddrWithOffset(uint32_t rankId, uint64_t offset)
 {
     return (GM_ADDR)(g_winRankAddr_[rankId] + offset);
 }
 
+// 取得当前张量所对应的数据地址。
 __aicore__ inline GM_ADDR GetTensorAddr(uint16_t index, GM_ADDR tensorPtr)
 {
 #if defined(ASCEND_DEEPEP_DIRECT_TENSOR_INPUT)
@@ -444,6 +459,7 @@ __aicore__ inline GM_ADDR GetTensorAddr(uint16_t index, GM_ADDR tensorPtr)
 #endif
 }
 
+// 根据专家编号定位权重，兼容按专家寻址的存储方式。
 template <typename ElementType>
 __aicore__ inline GM_ADDR GetExpertWeightAddr(GM_ADDR tensorListAddr, bool isPerExpertWeightTensor, uint32_t expertIdx,
                                               uint64_t elementOffset)
@@ -467,18 +483,21 @@ __aicore__ inline GM_ADDR GetExpertWeightAddr(GM_ADDR tensorListAddr, bool isPer
     return tensorAddr + elementOffset * sizeof(ElementType);
 }
 
+// 按编译期索引逐层取出分块配置中的对应分量。
 template <size_t I, typename T>
 __aicore__ constexpr inline decltype(auto) Get(T&& value)
 {
     return AscendC::Std::get<I>(AscendC::Std::forward<T>(value));
 }
 
+// 按编译期索引逐层取出分块配置中的对应分量。
 template <size_t First, size_t Second, size_t... Rest, typename T>
 __aicore__ constexpr inline decltype(auto) Get(T&& value)
 {
     return Get<Second, Rest...>(AscendC::Std::get<First>(AscendC::Std::forward<T>(value)));
 }
 
+// 初始化专家遍历时需要维护的行和分块进度。
 __aicore__ inline ExpertLoopState CreateExpertLoopState(const MoeStageCommonConfig& context)
 {
     ExpertLoopState state;
@@ -700,6 +719,7 @@ __aicore__ inline void CrossRankSyncInWorldSize(GM_ADDR rankSyncInWorldPtr, uint
     SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);
 }
 
+// 按编译期配置执行核间同步。
 template <AscendC::HardEvent event, int32_t eventId>
 __aicore__ inline void SyncFuncStatic()
 {

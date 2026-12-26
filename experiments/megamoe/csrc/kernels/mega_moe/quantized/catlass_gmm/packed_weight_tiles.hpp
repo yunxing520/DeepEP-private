@@ -14,11 +14,13 @@ MEGAMOE_PACKED_INLINE uint32_t PackedWeightWindowK(uint32_t fullK, uint32_t k)
     const uint32_t left = fullK - k / 512U * 512U;
     return left < 512U ? left : 512U;
 }
+// 计算压缩权重块在存储区中的字节偏移。
 MEGAMOE_PACKED_INLINE uint64_t PackedWeightByteOffset(uint32_t fullK, uint32_t n, uint32_t k)
 {
     return uint64_t(n / 256U) * fullK * 128U + uint64_t(k / 512U) * 65536U +
            uint64_t(n % 256U / 128U) * PackedWeightWindowK(fullK, k) * 64U + uint64_t(k % 512U) * 64U;
 }
+// 将物理分块位置换算为逻辑权重偏移。
 MEGAMOE_PACKED_INLINE uint64_t PackedWeightLogicalOffset(uint32_t fullK, uint32_t n, uint32_t k)
 {
     // GlobalTensor<fp4x2>以4bit元素寻址，内部再除2，不能直接传字节偏移。

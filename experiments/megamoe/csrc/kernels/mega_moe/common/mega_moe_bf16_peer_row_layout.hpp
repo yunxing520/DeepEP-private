@@ -9,6 +9,7 @@ template <class Prefix>
 struct PeerCounts {
     Prefix prefix;
     uint32_t experts, expert, rows;
+    // 查询指定源卡对当前专家贡献的行数。
     MEGA_MOE_PEER_HOST_DEVICE inline uint32_t Get(uint32_t source) const
     {
         const uint32_t begin = source ? prefix.Get((source - 1U) * experts + expert) : 0U;
@@ -25,17 +26,20 @@ struct PeerRowLayout {
     uint32_t peers, experts, rank;
     uint32_t ranksPerNode = 0;
 
+    // 把分片内行号换算成源卡行号。
     MEGA_MOE_PEER_HOST_DEVICE inline uint32_t SourceRow(const Slice& s, const MegaMoeImpl::PeerTransfer& t) const
     {
         return sourcePrefix.Get(t.sourceRank * experts + s.expert) + t.sourceOrdinalBegin;
     }
 
+    // 定位该行在训练保存区的位置。
     MEGA_MOE_PEER_HOST_DEVICE inline uint64_t SavedRow(const Slice& s, const MegaMoeImpl::PeerTransfer& t) const
     {
         const uint32_t before = t.sourceRank ? countsPrefix.Get((t.sourceRank - 1) * experts + s.expert) : 0;
         return s.packed - s.row + before + t.sourceOrdinalBegin;
     }
 
+    // 遍历与目标行区间相交的连续来源段。
     template <class Visit>
     MEGA_MOE_PEER_HOST_DEVICE inline void ForEachSpan(const Slice& slice, uint64_t begin, uint64_t end,
                                                       MegaMoeImpl::PeerRowLimitsCache& cache, Visit visit) const
@@ -58,6 +62,7 @@ struct PeerExpert {
     uint32_t rows, firstSliceRows;
 };
 
+// 描述指定对端在某专家下的有效行范围。
 template <class Prefix>
 MEGA_MOE_PEER_HOST_DEVICE inline PeerExpert DescribePeerExpert(const Prefix& prefix, uint32_t peers, uint32_t experts,
                                                                uint32_t expert, uint64_t capacity, uint32_t groups)
@@ -83,6 +88,7 @@ MEGA_MOE_PEER_HOST_DEVICE inline PeerExpert DescribePeerExpert(const Prefix& pre
 struct PeerSlice {
     uint32_t begin, end;
 };
+// 按行位置查找所属对端片段。
 MEGA_MOE_PEER_HOST_DEVICE inline PeerSlice PeerSliceAt(uint32_t row, uint32_t rows, uint32_t firstSliceRows,
                                                        uint32_t groups)
 {
@@ -96,6 +102,7 @@ MEGA_MOE_PEER_HOST_DEVICE inline PeerSlice PeerSliceAt(uint32_t row, uint32_t ro
 template <class Counts>
 class PeerRowCursor {
 public:
+    // 初始化遍历对端行段的游标。
     MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCursor(const Counts& counts, uint32_t peers, uint32_t rank, uint32_t groups,
                                                    uint32_t rows, uint32_t firstSliceRows, uint32_t begin, uint32_t end)
         : counts_(counts),
@@ -110,6 +117,7 @@ public:
     {
     }
 
+    // 取出下一段连续行并推进游标。
     MEGA_MOE_PEER_HOST_DEVICE inline bool Next(MegaMoeImpl::PeerTransfer& transfer)
     {
         while (next_ < end_) {

@@ -31,6 +31,7 @@ struct ReorderSpan {
 #define URMA_REORDER_INLINE inline
 #endif
 
+// 计算当前结果片段需要重排的连续范围。
 URMA_REORDER_INLINE constexpr ReorderSpan PlanReorderSpan(const RowSegment& segment, uint32_t rank, uint32_t sliceBegin,
                                                           uint32_t sliceRows)
 {
@@ -46,6 +47,7 @@ URMA_REORDER_INLINE constexpr ReorderSpan PlanReorderSpan(const RowSegment& segm
 namespace MegaMoeUrma {
 static_assert(kReorderUbBytes == ActivationUbContract::inputEnd);
 
+// 定位第二层输出在远端回传区中的目标行。
 template <class S>
 __aicore__ inline uint64_t Gmm2RemoteRow(const Arguments& args, const RowSegment& segment)
 {
@@ -61,6 +63,7 @@ __aicore__ inline uint64_t Gmm2RemoteRow(const Arguments& args, const RowSegment
 
 // The paired AIC already filled low128KiB via FIX. Consume it in place and
 // drain MTE3 before the caller releases the single RX ownership credit.
+// 将第二层投影分块整理成回传需要的源卡行序。
 template <class S>
 __aicore__ inline void ReorderGmm2Tile(const Arguments& args, const Fragment& fragment, uint32_t fragmentIndex,
                                        uint32_t tile, Timer& timer)
@@ -156,6 +159,7 @@ namespace MegaMoeUrma {
 // ready spans; Finish() certifies GM stores once before a PUT or UB handoff.
 class PeerReorderPipeline {
 public:
+    // 根据对端行段和目标布局准备重排流水。
     template <class S>
     __aicore__ inline void Init(const Arguments& args, const Chunk& chunk)
     {
@@ -171,6 +175,7 @@ public:
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
 
+    // 将已完成的结果块复制到重排目标位置。
     __aicore__ inline void Copy(const PeerReorderSpan& span)
     {
         using namespace AscendC;
@@ -189,6 +194,7 @@ public:
         }
     }
 
+    // 等待剩余行完成重排并释放搬运资源。
     __aicore__ inline void Finish()
     {
         using namespace AscendC;
@@ -208,6 +214,7 @@ private:
 
 // Whole-ready-CV entry retained for the DMA contract checks. The communication
 // loop uses ReorderReadyPeerSpans to prepare partial CVs before all groups finish.
+// 按对端的接收布局重排当前回传数据块。
 template <class S>
 __aicore__ inline void ReorderPeerChunk(const Arguments& args, uint32_t chunkIndex, const Chunk& chunk, Timer& timer)
 {
@@ -239,6 +246,7 @@ constexpr uint32_t kPeerReorderBitmapBytes = kPeerReorderBitmapWords * sizeof(ui
 constexpr uint32_t kReorderCvSubmitted = UINT32_MAX;
 constexpr uint32_t kCombinePutRows = 128U;
 
+// 读取当前对端待重排行的起止位置。
 template <class S>
 __aicore__ inline PeerReorderRange LoadPeerReorderRange(const Arguments& args, uint32_t chunkIndex)
 {
@@ -256,6 +264,7 @@ __aicore__ inline PeerReorderRange PeerReorderSpanRange(const Arguments& args, u
     return {0U, rows};  // sparse span bits use peer-local first row, not dense span ordinal
 }
 
+// 清空本轮重排使用的完成位图。
 __aicore__ inline void ClearReorderBitmap(AscendC::LocalTensor<uint32_t> copied, uint32_t spans)
 {
     const uint32_t words = (spans + 31U) / 32U;
@@ -268,6 +277,7 @@ __aicore__ inline void ClearReorderBitmap(AscendC::LocalTensor<uint32_t> copied,
 // The lazy cursor partitions a CV in destination-row order. Bits are consumed
 // only after ReorderReadyPeerSpans has drained its MTE3 writes. A count of
 // ready rows is insufficient: an unready hole must never enter a payload PUT.
+// 计算该对端从起点开始已完成重排的连续行数。
 template <class S>
 __aicore__ inline uint32_t ReorderedPeerPrefixRows(const Arguments& args, const PeerReorderRange& range,
                                                    uint32_t peerSpanBegin, AscendC::LocalTensor<uint32_t> copied)
@@ -287,6 +297,7 @@ __aicore__ inline uint32_t ReorderedPeerPrefixRows(const Arguments& args, const 
 // producer groups never block another span/CV. All groups have M<=256, so a
 // full-width span needs ceil(H/256) completed N tiles regardless of its rows.
 // Return the number of NEW spans whose local GM writes have completed.
+// 优先重排输入已就绪的对端行段。
 template <class S>
 __aicore__ inline uint32_t ReorderReadyPeerSpans(const Arguments& args, const PeerReorderRange& range,
                                                  const Chunk& chunk, uint32_t peerSpanBegin,

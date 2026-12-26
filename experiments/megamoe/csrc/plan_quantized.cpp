@@ -27,6 +27,7 @@ namespace {
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
+// 计算常规量化路径的缓冲区容量。
 int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
     TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
@@ -40,6 +41,7 @@ int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t
                             2LL << 20);
 }
 
+// 计算每次分发需要复制的数据量。
 uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
     const uint32_t token = AlignUp(t.h, uint32_t{256});
@@ -47,6 +49,7 @@ uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
     return token + scale;
 }
 
+// 计算主机侧同步标志需要的元素数。
 uint64_t HostFlagElements(const MegaMoeTilingData& t)
 {
     const uint64_t waves = CeilDiv<uint64_t>(t.maxOutputSize, 256U);
@@ -82,6 +85,7 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
     return count + uint64_t(t.scratchWaveSlots) * MegaMoeImpl::INT_CACHELINE;
 }
 
+// 按核配置发送掩码生成任务。
 void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 {
     const uint32_t reset_per_core =
@@ -106,6 +110,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
         quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(t, fixed, rail ? max_experts : base, ub);
 }
 
+// 根据量化格式和通信规模生成设备分块配置。
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                              int64_t world, int64_t max_tokens, bool is_a8w4, int64_t shared_experts,
                              const PlatformInfo& p)
@@ -161,6 +166,7 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
 
 }  // namespace
 
+// 确定推理阶段单卡最多接收的 token 行数。
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts)
 {
     // Each source token can select each local expert at most once.
@@ -169,6 +175,7 @@ uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t to
     return static_cast<uint32_t>(rows);
 }
 
+// 将各卡对称窗口地址写入设备上下文。
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 {
     for (int64_t peer = 0; peer < world; ++peer) {
@@ -178,8 +185,10 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
     }
 }
 
+// 释放量化执行计划持有的通信资源。
 Plan::~Plan() = default;
 
+// 在图捕获前触发内核编译和缓存。
 void Plan::warmup_jit(uint32_t shared_mode)
 {
     if (urma_plan_) {
@@ -187,6 +196,7 @@ void Plan::warmup_jit(uint32_t shared_mode)
     }
 }
 
+// 归还执行计划持有的 URMA 通道。
 void Plan::release_urma_channels() noexcept
 {
     if (urma_plan_) {
@@ -194,6 +204,7 @@ void Plan::release_urma_channels() noexcept
     }
 }
 
+// 根据输入样例、量化规格和并行配置创建量化前向执行计划。
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
@@ -295,6 +306,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     context_.copy_(host_tensor, /*non_blocking=*/false);
 }
 
+// 计算量化前向所需的对称窗口容量。
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized, const std::string& backend, bool route_weight_before_quant)
 {
@@ -313,6 +325,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     return legacy_bytes;
 }
 
+// 返回各候选执行路径所需工作区的上限。
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
@@ -349,6 +362,7 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
     return max_bytes;
 }
 
+// 为量化前向分配匹配当前布局的打点张量。
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER

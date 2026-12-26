@@ -4,14 +4,17 @@
 #include "aiv1_async_events.hpp"
 namespace MegaMoeOptimizedImpl {
 struct Aiv1ActivationUb {
+    // 初始化 AIV1 激活暂存区的生产和消费事件。
     __aicore__ static inline void Init()
     {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(Aiv1AsyncEvents::ActivationUb);
     }
+    // 等待循环槽位可供本轮生产者写入。
     __aicore__ static inline void Acquire()
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(Aiv1AsyncEvents::ActivationUb);
     }
+    // 在激活数据消费结束后归还对应的 UB 槽。
     __aicore__ static inline void Release()
     {
         // 量化输出和下轮输入重叠：MTE3最后一次读完 -> V -> 下轮MTE2覆盖。
@@ -20,6 +23,7 @@ struct Aiv1ActivationUb {
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(Aiv1AsyncEvents::ActivationUb);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(Aiv1AsyncEvents::ActivationUb);
     }
+    // 完成 AIV1 上仍在使用激活缓冲区的操作。
     __aicore__ static inline void Finish()
     {
         // 包括从未使用的初始credit；保证不遗留到下次kernel/最终Unpermute。

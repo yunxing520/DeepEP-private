@@ -20,6 +20,7 @@ struct MegaMoeTrainTimerSchema {
     static constexpr int kMetadataWords = MegaMoeTrainTimer::kMetadataWords;
     static constexpr bool kWaveIds = true, kPairWaitSlots = false, kStandaloneWait = true;
     static constexpr bool kIndependentSpans = true;
+    // 判断该类分块打点结束前是否需要排空流水。
     __aicore__ static inline bool DrainTile(int)
     {
         return false;
@@ -30,6 +31,7 @@ class MegaMoeTrainTimerDevice : public BasicAscendTimerDevice<MegaMoeTrainTimerS
     using Base = BasicAscendTimerDevice<MegaMoeTrainTimerSchema>;
 
 public:
+    // 绑定训练计时区，初始化当前核的记录索引。
     __aicore__ inline void Init(GM_ADDR address)
     {
         int cores = 0, capacity = 0;
@@ -48,12 +50,14 @@ public:
         BasicAscendTimerDevice::Init(address, cores, capacity, withWaves);
     }
 
+    // 标记后续事件所属的行切片。
     __aicore__ inline void SetSlice(int expert, uint32_t rowStart, uint32_t rows)
     {
         Base::SetSlice(expert, rowStart, rows);
         expert_ = expert;
     }
 
+    // 在训练流水中标记阶段等待的起点。
     __aicore__ inline bool BeginStageWait(MegaMoeTrainTimer::DynamicTimingType type)
     {
         if (!Enabled()) return false;
@@ -69,6 +73,7 @@ public:
         return true;
     }
 
+    // 依赖就绪后记录阶段等待终点。
     __aicore__ inline void EndStageWait(MegaMoeTrainTimer::DynamicTimingType type)
     {
         // CrossCoreWaitFlag queues a V-pipe dependency. Retire that pipe
@@ -90,6 +95,7 @@ private:
 
 class MegaMoeTrainTimerTileScope : public BasicAscendTimerTileScope<MegaMoeTrainTimerDevice> {
     using Base = BasicAscendTimerTileScope<MegaMoeTrainTimerDevice>;
+    // 为本轮训练初始化计时区域和索引。
     __aicore__ static inline MegaMoeTrainTimerDevice* Prepare(MegaMoeTrainTimerDevice* timer, uint32_t expert,
                                                               uint32_t rows, uint32_t cols, uint32_t depth,
                                                               uint32_t tileM, uint32_t tileN, uint32_t flags,
@@ -103,6 +109,7 @@ class MegaMoeTrainTimerTileScope : public BasicAscendTimerTileScope<MegaMoeTrain
     }
 
 public:
+    // 开始记录训练分块的耗时。
     __aicore__ inline MegaMoeTrainTimerTileScope(MegaMoeTrainTimerDevice* timer,
                                                  MegaMoeTrainTimer::DynamicTimingType type, uint32_t expert, uint32_t m,
                                                  uint32_t n, uint32_t rows, uint32_t cols, uint32_t depth,
@@ -113,6 +120,7 @@ public:
           type_(type)
     {
     }
+    // 结束训练分块的计时。
     __aicore__ inline ~MegaMoeTrainTimerTileScope()
     {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -141,6 +149,7 @@ using MegaMoeTrainTimerSpanScope = BasicAscendTimerSpanScope<MegaMoeTrainTimerDe
 // Record GM pipeline issue intervals. SwiGLU's input wait ends at MTE2 completion.
 class MegaMoeTrainTimerPassiveScope {
 public:
+    // 记录无需额外同步的训练阶段起点。
     __aicore__ inline MegaMoeTrainTimerPassiveScope(MegaMoeTrainTimerDevice* timer,
                                                     MegaMoeTrainTimer::DynamicTimingType type, uint32_t expert,
                                                     uint32_t row, uint32_t rows, uint32_t n = static_cast<uint32_t>(-1),
@@ -154,6 +163,7 @@ public:
         timer_->SetTaskContext(source, flags);
         index_ = timer_->BeginPassiveInterval(type_, n, tileN);
     }
+    // 保存该阶段的结束时钟。
     __aicore__ inline ~MegaMoeTrainTimerPassiveScope()
     {
         if (timer_ == nullptr) return;
@@ -177,11 +187,13 @@ private:
 
 class MegaMoeTrainTimerWaitScope {
 public:
+    // 记录训练阶段进入等待的时间。
     __aicore__ inline MegaMoeTrainTimerWaitScope(MegaMoeTrainTimerDevice* timer,
                                                  MegaMoeTrainTimer::DynamicTimingType type)
         : timer_(timer != nullptr && timer->BeginStageWait(type) ? timer : nullptr), type_(type)
     {
     }
+    // 记录训练阶段解除等待的时间。
     __aicore__ inline ~MegaMoeTrainTimerWaitScope()
     {
         if (timer_ != nullptr) timer_->EndStageWait(type_);
@@ -195,6 +207,7 @@ private:
 // Fixed stages do not share the dynamic tile/WAIT state.
 class MegaMoeTrainTimerFixedScope {
 public:
+    // 为固定槽位记录计时起点。
     __aicore__ inline MegaMoeTrainTimerFixedScope(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::FixedTiming type)
         : timer_(g_coreType == AscendC::AIV ? timer : nullptr), type_(type)
     {
@@ -202,6 +215,7 @@ public:
             timer_->Start(type_);
         }
     }
+    // 将计时终点写入固定槽位。
     __aicore__ inline ~MegaMoeTrainTimerFixedScope()
     {
         if (timer_ != nullptr) {

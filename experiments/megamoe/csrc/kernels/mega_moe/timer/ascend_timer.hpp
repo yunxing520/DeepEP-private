@@ -79,26 +79,32 @@ constexpr int kMaxCapacity = 16384;
 struct Layout {
     int cores;
     int capacity;
+    // 返回当前计时布局中的事件条数。
     constexpr int Items() const
     {
         return FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT * capacity;
     }
+    // 计算相邻计时记录之间的元素跨度。
     constexpr int TimingStride() const
     {
         return (Items() * 2 + 15) / 16 * 16;
     }
+    // 计算各组计数记录的存储跨度。
     constexpr int CountStride() const
     {
         return (DYNAMIC_TYPE_COUNT + 15) / 16 * 16;
     }
+    // 定位计时区中的动态计数表。
     constexpr int CountsOffset() const
     {
         return kHeaderWords + cores * TimingStride();
     }
+    // 定位打点记录的元数据区。
     constexpr int MetadataOffset() const
     {
         return CountsOffset() + cores * CountStride();
     }
+    // 计算完整计时缓冲区所需的元素数量。
     constexpr int64_t Elements(bool withWaves) const
     {
         const int64_t metadataEnd =

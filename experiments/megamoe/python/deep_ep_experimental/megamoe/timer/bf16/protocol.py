@@ -65,6 +65,7 @@ DYNAMIC_NAMES = [
 ]
 
 
+# 确定训练计时记录中各阶段和元数据的存储位置。
 def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES)):
     if not 0 < cores <= 192 or cores % 3 or not 0 < capacity <= 16384:
         raise ValueError("invalid training Timer lane count or capacity")

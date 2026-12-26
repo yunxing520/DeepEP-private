@@ -4,6 +4,7 @@
 """Offline timer decoding; no Torch/NPU imports."""
 
 
+# 将指定的卡号列表解析为需要采集的 rank。
 def parse_rank_list(value, limit):
     result = []
     for part in value.split(","):

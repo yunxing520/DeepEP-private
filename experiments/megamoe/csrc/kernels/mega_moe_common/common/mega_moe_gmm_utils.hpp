@@ -16,6 +16,7 @@ __aicore__ inline constexpr bool IsFp4()
     return std::is_same_v<T, fp4x2_e2m1_t> || std::is_same_v<T, fp4x2_e1m2_t>;
 }
 
+// 取两个标量中的较小值以限制有效范围。
 template <typename T>
 __aicore__ inline constexpr T ScalarMin(T a, T b)
 {

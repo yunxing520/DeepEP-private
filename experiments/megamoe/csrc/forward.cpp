@@ -19,6 +19,7 @@
 
 namespace deepep::megamoe {
 
+// 核对本次前向参数，按执行计划提交量化或 BF16 内核。
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
@@ -260,6 +261,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 namespace deepep::megamoe::bf16 {
 namespace {
 
+// 为反向传播分配需要跨越前向调用保存的状态。
 torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedStateLayout& savedStateLayout,
                                          const torch::Tensor& like)
 {
@@ -282,6 +284,7 @@ torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedSta
 
 }  // namespace
 
+// 核对本次前向参数，按执行计划提交量化或 BF16 内核。
 ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tensor topkIds, torch::Tensor topkWeights,
                                 torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens,
                                 double activationBeta1, const std::string& save_gmm1_output, bool captureTimer,

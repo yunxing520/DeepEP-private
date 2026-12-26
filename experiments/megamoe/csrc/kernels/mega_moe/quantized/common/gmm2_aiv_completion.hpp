@@ -15,24 +15,28 @@ struct Gmm2AivCompletionChannel {
     static constexpr unsigned AIV1 = 16U;
     static_assert(FULL != EMPTY && EMPTY < GmmKernel::A8W4BufferPlan::BFull);
 
+    // 初始化消费者跟踪的完成序号。
     __aicore__ static inline void InitConsumer()
     {
         if constexpr (g_coreType == AscendC::AIV) {
             if (AscendC::GetSubBlockIdx() == 1U) AscendC::CrossCoreSetFlag<MODE, PIPE_S>(EMPTY);
         }
     }
+    // 等待 GMM2 可以复用的生产槽位。
     __aicore__ static inline void WaitProducerSlot()
     {
         if constexpr (g_coreType == AscendC::AIC) {
             AscendC::CrossCoreWaitFlag<MODE, PIPE_FIX>(AIV1 | EMPTY);
         }
     }
+    // 向向量核公布已生产的第二层分块。
     __aicore__ static inline void PublishProducerSlot()
     {
         if constexpr (g_coreType == AscendC::AIC) {
             AscendC::CrossCoreSetFlag<MODE, PIPE_FIX>(AIV1 | FULL);
         }
     }
+    // 通知消费者本批第二层结果已经就绪。
     __aicore__ static inline void PublishCompleted(__gm__ int32_t* issued, int32_t sequence)
     {
         if constexpr (g_coreType == AscendC::AIC) {
@@ -43,10 +47,12 @@ struct Gmm2AivCompletionChannel {
             AscendC::WriteGmByPassDCache(issued, sequence);
         }
     }
+    // 判断指定分块的计算是否已经提交。
     __aicore__ static inline bool IsIssued(__gm__ int32_t* issued, int32_t sequence)
     {
         return AscendC::ReadGmByPassDCache(issued) >= sequence;
     }
+    // 等待第二层投影结果可供向量核读取。
     __aicore__ static inline void WaitConsumer()
     {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -54,12 +60,14 @@ struct Gmm2AivCompletionChannel {
             if (AscendC::GetSubBlockIdx() == 1U) AscendC::CrossCoreWaitFlag<MODE, PIPE_S>(FULL);
         }
     }
+    // 消费者读完后归还当前槽位。
     __aicore__ static inline void ReleaseConsumer()
     {
         if constexpr (g_coreType == AscendC::AIV) {
             if (AscendC::GetSubBlockIdx() == 1U) AscendC::CrossCoreSetFlag<MODE, PIPE_S>(EMPTY);
         }
     }
+    // 回收仍在途的生产者槽位。
     __aicore__ static inline void DrainProducer()
     {
         if constexpr (g_coreType == AscendC::AIC) {

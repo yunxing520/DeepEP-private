@@ -25,6 +25,7 @@ constexpr uint32_t kCommunicationQp = 0U;
 
 // One AIV1 owns QP0 for each remote peer. Dispatch submissions precede Combine.
 // The SO atomic API uses QP0; all payloads must use that same ordered queue.
+// 将通信核的连续编号映射到对端 rank，跳过本卡。
 __aicore__ inline uint32_t PeerForOwner(uint32_t rank, uint32_t owner)
 {
     return owner < rank ? owner : owner + 1U;
@@ -34,6 +35,7 @@ __aicore__ inline uint32_t PeerForOwner(uint32_t rank, uint32_t owner)
 // peer. Do not pass an already translated MTE peer pointer to this function.
 // The caller completes local GM producers before submitting and retains src
 // unchanged until Quiet(peer, qp) returns. This transport deliberately has no GET.
+// 用本地对称地址提交异步写，由 SHMEM 完成远端地址转换。
 __aicore__ inline void Put(__gm__ uint8_t* symmetricBase, uint64_t dstOffset, __gm__ uint8_t* src, uint32_t bytes,
                            uint32_t peer)
 {
@@ -50,6 +52,7 @@ __aicore__ inline void Put(__gm__ uint8_t* symmetricBase, uint64_t dstOffset, __
 // The receiver resets this invocation's slots before publishing its start.
 // SO is ordered after every preceding RO/SO on this PE/QP. Ordinary NO PUTs
 // would not provide this guarantee. This is async and has no per-CV quiet.
+// 在载荷所在的 QP 上有序发布完成序号，确保先前写入对接收卡可见。
 __aicore__ inline void PublishOrdered(__gm__ uint8_t* symmetricBase, uint64_t signalOffset, uint32_t peer,
                                       uint64_t epoch)
 {
@@ -59,6 +62,7 @@ __aicore__ inline void PublishOrdered(__gm__ uint8_t* symmetricBase, uint64_t si
 
 // Blocking completion of all local submissions, including the final SO flag.
 // The one-owner rule also applies here: no second worker may poll the same CQ.
+// 等待该对端的通信队列完成已提交请求，使发送缓冲区可以复用。
 __aicore__ inline void Quiet(uint32_t peer)
 {
     aclshmemx_udma_qp_quiet(peer, kCommunicationQp);
@@ -98,6 +102,7 @@ struct DirectUrmaLane {
     uint64_t tokenValue = 0;
     uint64_t remoteBase = 0;
 
+    // 绑定直连 HCOMM 通道，设置当前对端的发送队列和完成队列游标。
     __aicore__ inline void Init(uint64_t tableAddr, uint32_t peer, uint32_t qpIdx = 0U, uint32_t world = 0U)
     {
         auto* table = reinterpret_cast<__gm__ uint64_t*>(tableAddr);
@@ -136,6 +141,7 @@ struct DirectUrmaLane {
         }
     }
 
+    // 检查下一条直连完成记录，成功时推进回收位置并检查硬件错误。
     __aicore__ inline bool PollOne()
     {
         if (completed == completions) return false;
@@ -164,6 +170,7 @@ struct DirectUrmaLane {
         return true;
     }
 
+    // 在提交直连请求前回收足够的队列空间，防止覆盖未完成的条目。
     __aicore__ inline void EnsureSpace(uint32_t needWqes, uint32_t needCqes)
     {
         while ((head - startHead) + needWqes + 4U >= sqDepth || (completions - completed) + needCqes >= cqDepth) {
@@ -171,6 +178,7 @@ struct DirectUrmaLane {
         }
     }
 
+    // 将一次直连写的地址、长度和完成要求编码到发送队列。
     __aicore__ inline void WriteWqe(uint64_t dstOffset, uint64_t srcAddr, uint32_t bytes, bool ordered, bool cqe)
     {
         if (bytes == 0U) return;
@@ -196,6 +204,7 @@ struct DirectUrmaLane {
         ++head;
     }
 
+    // 通知直连硬件处理已经填好的发送请求。
     __aicore__ inline void Commit()
     {
         asc_store_dev(sqHeadPtr, head);
@@ -205,6 +214,7 @@ struct DirectUrmaLane {
         PollOne();
     }
 
+    // 等待直连通道上的未完成请求全部回收。
     __aicore__ inline void Drain()
     {
         while (completed != completions) {
@@ -213,6 +223,7 @@ struct DirectUrmaLane {
     }
 };
 
+// 由对应的通信核为直连通道收尾，保证后续阶段可复用源数据。
 __aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint32_t qpIdx = 0U)
 {
     const uint32_t peer = PeerForOwner(a.config.rank, owner);
@@ -229,6 +240,7 @@ __aicore__ inline void DirectUrmaQuiet(const Arguments& a, uint32_t owner, uint3
 // Each (source peer, CV chunk, phase) owns a separate 128B destination slot.
 // The caller supplies 32B of UB and a free event ID; no hidden TPipe/UB state
 // is introduced. MTE3_S protects both publication and immediate UB reuse.
+// 向对端的同步槽发布当前阶段完成序号。
 __aicore__ inline void PublishDone(__gm__ uint8_t* symmetricBase, uint64_t signalOffset, uint32_t peer,
                                    uint64_t sequence, AscendC::LocalTensor<uint64_t> signalUb,
                                    AscendC::TEventID eventId)
@@ -251,6 +263,7 @@ __aicore__ inline void PublishDone(__gm__ uint8_t* symmetricBase, uint64_t signa
 // Local polling only: this is not a remote read/GET and may be used by AIC or
 // AIV. ReadGmByPassDCache avoids a stale locally cached signal. Payload consumers
 // must likewise use the stage's coherent/cache-bypassing input access policy.
+// 等待本卡同步槽收到所需完成值，再放行后续操作。
 __aicore__ inline void WaitLocalDone(__gm__ uint8_t* localSlot, uint64_t sequence)
 {
     auto* value = reinterpret_cast<__gm__ uint64_t*>(localSlot);
@@ -262,6 +275,7 @@ __aicore__ inline void WaitLocalDone(__gm__ uint8_t* localSlot, uint64_t sequenc
 // observes the old start. Accept a later start only here; CV data readiness
 // still requires the exact epoch. Any nonempty edge prevents such advancement
 // until its old payload has been consumed and locally reduced.
+// 等待对端序号达到本轮目标，允许更快的对端已进入后续轮次。
 __aicore__ inline void WaitStartAtLeast(__gm__ uint8_t* localSlot, uint64_t sequence)
 {
     auto* value = reinterpret_cast<__gm__ uint64_t*>(localSlot);
@@ -276,6 +290,7 @@ __aicore__ inline void WaitStartAtLeast(__gm__ uint8_t* localSlot, uint64_t sequ
 // peer reaching the next barrier before a slow peer observes this barrier.
 // Protect returnY reuse after reduce with a final barrier or a next-invocation
 // peer handshake whose publication follows completion of every local reducer.
+// 组织各卡交换到达信号，确保同一阶段的资源可以安全复用。
 __aicore__ inline void RankBarrier(__gm__ uint8_t* symmetricBase, uint64_t barrierOffset, uint32_t rank,
                                    uint64_t sequence, AscendC::LocalTensor<uint64_t> signalUb,
                                    AscendC::TEventID eventId, uint32_t world = kWorldSize)
@@ -296,11 +311,13 @@ __aicore__ inline void RankBarrier(__gm__ uint8_t* symmetricBase, uint64_t barri
 
 namespace MegaMoeUrma {
 
+// 定位本卡跨核协作使用的完成标志。
 __aicore__ inline __gm__ int32_t* LocalCompletionFlag(const Arguments& args, uint32_t index)
 {
     return reinterpret_cast<__gm__ int32_t*>(args.localFlags + static_cast<uint64_t>(index) * kFlagBytes);
 }
 
+// 为指定对端和阶段定位独立的同步槽。
 template <class S>
 __aicore__ inline uint64_t PeerPhaseSlot(const Arguments& args, uint32_t phase, uint32_t source)
 {
@@ -309,11 +326,13 @@ __aicore__ inline uint64_t PeerPhaseSlot(const Arguments& args, uint32_t phase, 
 
 // AIC completion certifies contiguous scratch, not self returnY. Communication
 // owners must also finish their self-CV stores before the aggregate bypass.
+// 发布本卡矩阵计算完成信号，供回传流水检查。
 __aicore__ inline void MarkCubeComplete(const Arguments& args)
 {
     AscendC::AtomicAdd(LocalCompletionFlag(args, kLocalFlagAicDone), 1);
 }
 
+// 发布重排完成状态，避免通信核读取尚未写好的结果。
 __aicore__ inline void MarkReorderComplete(const Arguments& args)
 {
     AscendC::AtomicAdd(LocalCompletionFlag(args, kLocalFlagReorderDone), 1);
@@ -326,6 +345,7 @@ __aicore__ inline void MarkReorderComplete(const Arguments& args)
 // These observations also permit single-slot route-inbox reuse: all peers
 // publish finished only after acquiring their incoming summary, even for
 // empty streams. Keep the observers and final local join before returning.
+// 检查对端发往本卡的数据是否达到当前阶段的完成条件。
 template <class S>
 __aicore__ inline bool ObserveIncomingCompletion(const Arguments& args, uint32_t owner, bool& peerCounted,
                                                  bool& selfCounted)
@@ -357,6 +377,7 @@ __aicore__ inline bool ObserveIncomingCompletion(const Arguments& args, uint32_t
 
 // The caller has already submitted SO finished and completed its final quiet.
 // Only incoming observations remain; Reduce gets no additional timer/poll work.
+// 为一个对端完成回传通知与接收同步，确保规约能读取结果。
 template <class S>
 __aicore__ inline void FinishCombinePeer(const Arguments& args, uint32_t owner, bool& peerCounted, bool& selfCounted)
 {

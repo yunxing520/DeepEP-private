@@ -19,12 +19,14 @@ from .protocol import CYCLE_TO_US
 SYNC_ANCHOR_EVENT = "AIV_INPUT_CROSS_RANK_SYNC"
 
 
+# 读取逐行导出的设备时间戳。
 def read_rows(path: Path):
     with path.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         return reader.fieldnames or [], list(reader)
 
 
+# 根据计时协议把事件编号映射到阶段名称。
 def event_names(fields):
     field_set = set(fields)
     result = []
@@ -37,6 +39,7 @@ def event_names(fields):
     return result
 
 
+# 将原始时钟映射到压缩后的时间轴。
 def compressed_cycle(cycle, removed):
     delta = 0
     for start, end in removed:
@@ -50,6 +53,7 @@ def compressed_cycle(cycle, removed):
     return cycle - delta
 
 
+# 按展示选项调整输入同步区间。
 def apply_input_sync_mode(events, mode):
     if mode == "keep":
         return events
@@ -70,12 +74,14 @@ def apply_input_sync_mode(events, mode):
     return result
 
 
+# 根据选择的模式保留或拆分等待区间。
 def apply_wait_mode(events, include_wait):
     if include_wait:
         return events
     return [event for event in events if "WAIT" not in event["name"]]
 
 
+# 提取指定 rank 的原始逐核事件。
 def raw_events_for_rank(path: Path, rank: int):
     fields, rows = read_rows(path)
     names = event_names(fields)
@@ -126,10 +132,12 @@ def raw_events_for_rank(path: Path, rank: int):
     return events
 
 
+# 找到当前时间线的最早有效起点。
 def first_start_cycle(events):
     return min((event["start_cycle"] for event in events), default=0)
 
 
+# 选取跨卡时钟对齐使用的公共事件。
 def synchronization_anchor(events):
     ends = [event["end_cycle"] for event in events if event["name"] == SYNC_ANCHOR_EVENT]
     if not ends:
@@ -137,6 +145,7 @@ def synchronization_anchor(events):
     return int(median(ends))
 
 
+# 由各卡同步锚点推算统一时间基准。
 def synchronized_rank_bases(raw_by_rank):
     anchors = {rank: synchronization_anchor(events) for rank, events in raw_by_rank.items()}
     missing = [rank for rank, anchor in anchors.items() if anchor is None]
@@ -152,6 +161,7 @@ def synchronized_rank_bases(raw_by_rank):
     return bases, anchors
 
 
+# 将多卡原始事件映射为可视化流水。
 def trace_events(
     raw_events,
     input_sync_mode,
@@ -213,6 +223,7 @@ def trace_events(
     return result
 
 
+# 解析各核事件、对齐卡间时钟并生成流水图。
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--timer-dir", type=Path, default=Path("timer"))

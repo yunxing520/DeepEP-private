@@ -24,20 +24,24 @@ class IntWeightSpec:
     smooth_id: str = ""
     folded: bool = False
 
+    # 判断投影是否采用带步长和偏移的 LiquidQuant 权重格式。
     @property
     def is_liquid(self):
         return self.encoding in ("liquid64", "liquid256")
 
+    # 构建每 64 个 K 元素共享参数的规格，记录层标识、平滑向量标识和半字节顺序。
     @classmethod
     def liquid64(cls, layer_id: int, smooth_id: str, *, nibble_order="low_first"):
         """Phase-one LiquidQuant with independent step and offset per 64 K values."""
         return cls("liquid64", group_k=64, nibble_order=nibble_order, layer_id=layer_id, smooth_id=smooth_id, folded=True)
 
+    # 构建每 256 个 K 元素共享参数的规格，供旧权重和对应内核配套使用。
     @classmethod
     def liquid256(cls, layer_id: int, smooth_id: str, *, nibble_order="low_first"):
         """Bind a projection to the layer and Smooth identity from its checkpoint."""
         return cls("liquid256", nibble_order=nibble_order, layer_id=layer_id, smooth_id=smooth_id, folded=True)
 
+    # 在创建权重规格时校验编码方式、分组大小和存储顺序的组合。
     def __post_init__(self):
         if not self.is_liquid and self.encoding not in ("signed_group", "unsigned_group"):
             raise ValueError(f"Unsupported INT4 encoding {self.encoding!r}")
@@ -70,6 +74,7 @@ class Int4Projection:
     smooth: Tensor | None = None
     smooth_hash: str = ""
 
+    # 恢复序列化权重，并在图捕获前将旧版 K32 布局一次性转换为当前布局。
     def __setstate__(self, state):
         # Upgrade previously serialized K32 pairs once, before graph capture.
         tiles = state["tiles"]
@@ -79,11 +84,13 @@ class Int4Projection:
             state["tiles"] = _pack_g64(packed)
         self.__dict__.update(state)
 
+    # 返回本层投影持有的设备张量，便于统一管理存储和生命周期。
     def tensors(self):
         if self.params is not None:
             return self.tiles, self.scales, self.params, self.smooth
         return (self.tiles, self.scales) if self.zeros is None else (self.tiles, self.scales, self.zeros)
 
+    # 将内核使用的分块权重和参数还原为逻辑布局，供参考计算或校验。
     def unpack(self):
         """Recover the exact checkpoint bytes and logical metadata, including nibble order."""
         experts, nb, groups = self.tiles.shape[:3]
@@ -116,15 +123,18 @@ class Int4Weights:
     w1: Int4Projection
     w2: Int4Projection
 
+    # 提供两层投影对应的量化规格，供缓冲区检查兼容性。
     @property
     def spec(self):
         return self.w1.spec, self.w2.spec
 
 
+# 交换每个字节的高低半字节，使 K 方向的编码顺序与解码逻辑一致。
 def _swap_nibbles(packed):
     return (packed >> 4) | ((packed & 15) << 4)
 
 
+# 按 G64 设备解码的读取顺序重排压缩权重，逐专家处理以限制临时内存。
 def _pack_g64(packed):
     """Pair q[k] and q[k+32] within a channel before uploading each K256 tile."""
     experts, n, half_k = packed.shape
@@ -138,6 +148,7 @@ def _pack_g64(packed):
     return tiles
 
 
+# 检查实际出现的最大编码与步长、偏移组合，避免并行解码时跨字节进位。
 def _validate_liquid(packed, step, offset, name, group_k):
     """Check actual nibble maxima in bounded chunks before using byte arithmetic."""
     import torch
@@ -158,6 +169,7 @@ def _validate_liquid(packed, step, offset, name, group_k):
         raise ValueError(f"{name} LiquidQuant code would overflow a byte")
 
 
+# 将逻辑投影权重、通道比例和分组参数转换成设备分块布局，第一层同步交错 gate 和 up。
 def _pack(raw, spec, *, gate_up, smooth):
     import torch
 
@@ -207,9 +219,11 @@ def _pack(raw, spec, *, gate_up, smooth):
         if not ((zeros >= low) & (zeros <= high)).all().item():
             raise ValueError(f"{name} zero points must be in [{low},{high}]")
 
+    # 将输出通道调整为该投影使用的物理顺序，使权重与比例按同一列取值。
     def physical(tensor):
         return _interleave_gate_up_128(tensor) if gate_up else tensor
 
+    # 将分组步长和偏移按权重块的访问顺序重排。
     def metadata(tensor):
         return physical(tensor).reshape(experts, n // 256, 256, groups).transpose(2, 3).contiguous()
 
@@ -228,6 +242,7 @@ def _pack(raw, spec, *, gate_up, smooth):
     return Int4Projection(tiles, metadata(scales), metadata(zeros) if expected == 3 else None, spec, gate_up)
 
 
+# 在推理前校验并打包两层专家权重，保存各层平滑参数供多次前向复用。
 def prepare_int8_int4_weights(
     w1, w2, *, spec1: IntWeightSpec, spec2: IntWeightSpec, smooth1=None, smooth2=None
 ) -> Int4Weights:

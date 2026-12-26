@@ -31,6 +31,7 @@ struct TopkWeightGatherPlanFor {
     bool twoWindows = false;
     uint32_t windowCount = 0;
 
+    // 选择收集 TopK 权重的分批方式。
     __host_aicore__ constexpr TopkWeightGatherPlanFor(uint64_t totalRoutes, uint32_t coreIndex, uint32_t coreCount,
                                                       bool allowMultipleWindows = false)
     {
@@ -52,6 +53,7 @@ struct TopkWeightGatherPlanFor {
         count = static_cast<uint32_t>(remaining < perCore ? remaining : perCore);
     }
 
+    // 计算覆盖全部权重行需要的批次数。
     __host_aicore__ constexpr uint32_t BatchCount(uint32_t offset) const
     {
         if (offset >= count) {
@@ -60,6 +62,7 @@ struct TopkWeightGatherPlanFor {
         return count - offset < kBatchRoutes ? count - offset : kBatchRoutes;
     }
 
+    // 确定单个搬运窗口能容纳的行数。
     __host_aicore__ static constexpr uint32_t WindowRows(uint64_t totalRoutes, uint32_t window)
     {
         const uint64_t first = static_cast<uint64_t>(window) * kMaxRoutes;
@@ -146,6 +149,7 @@ __aicore__ inline void MergeWeightWindows(AscendC::LocalTensor<int32_t> indices,
     }
 }
 
+// 交替使用两个窗口收集路由权重。
 __aicore__ inline bool GatherTopkWeightsTwoWindows(AscendC::TPipe& pipe, GM_ADDR weightsAddr, GM_ADDR sortedIndicesAddr,
                                                    GM_ADDR outputAddr, uint64_t totalRoutes,
                                                    const TopkWeightGatherPlan& plan)
@@ -199,6 +203,7 @@ __aicore__ inline bool GatherTopkWeightsTwoWindows(AscendC::TPipe& pipe, GM_ADDR
     return true;
 }
 
+// 生成每个权重窗口在数据区的偏移。
 template <uint32_t ElementBytes>
 __aicore__ inline void MakeWeightWindowOffsetsFor(AscendC::LocalTensor<int32_t> indices,
                                                   AscendC::LocalTensor<uint32_t> offsets, uint32_t count,
@@ -272,6 +277,7 @@ __aicore__ inline void MergeWeightWindow(AscendC::LocalTensor<int32_t> indices,
     }
 }
 
+// 按窗口遍历路由并收集专家对应权重。
 template <typename WeightBitsT>
 __aicore__ inline bool GatherTopkWeightsWindows(AscendC::TPipe& pipe, GM_ADDR weightsAddr, GM_ADDR sortedIndicesAddr,
                                                 GM_ADDR outputAddr, uint64_t totalRoutes,

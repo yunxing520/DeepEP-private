@@ -97,6 +97,7 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
             .ranksPerNode = params.tilingData->dispatchRanksPerNode};
 }
 
+// 选择当前分发搬运使用的缓冲槽。
 template <typename ActivationType>
 __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenDispatchConfig& context,
                                                                     const TokenDispatchScratch<ActivationType>& scratch,
@@ -108,6 +109,7 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
         context.quantTokenScaleAlignBytes / sizeof(ActivationType));
 }
 
+// 一起获取待分发的 token 及路由元数据。
 template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
 __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
                                                      TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
@@ -217,6 +219,7 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig& c
     }
 }
 
+// 等待所有在途分发搬运完成后再复用缓冲区。
 template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
 __aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& context, const Params& params,
                                                 TokenDispatchScratch<ActivationType>& scratch,
@@ -401,6 +404,7 @@ struct DispatchPeerCounts {
     LocalTensor<int32_t> prefix;
     uint32_t expertRankBegin;
 
+    // 获取指定来源在当前专家下的分发行数。
     __aicore__ inline uint32_t Get(uint32_t peer) const
     {
         uint32_t index = expertRankBegin + peer;
@@ -526,6 +530,7 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
     }
 }
 
+// 读取经 MTE 交换的各专家计数。
 template <typename ActivationType>
 __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
                                            TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch)
@@ -688,6 +693,7 @@ __aicore__ inline void ReloadDispatchCumsumRange(const MoeStageCommonConfig& com
     SyncFuncStatic<AscendC::HardEvent::MTE2_S, SYNC_EVENT_ID2>();
 }
 
+// 将紧凑布局中的专家计数导出到统计区。
 template <typename ActivationType>
 __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig& common,
                                                       const BlockWorkspaceContext& countWorkspace, const Params& params,

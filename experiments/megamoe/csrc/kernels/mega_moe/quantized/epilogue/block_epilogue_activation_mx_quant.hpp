@@ -60,6 +60,7 @@ template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM = 256, uin
           bool TopkWeightsPrefetch = false, bool IsInterleaved_ = false>
 class BlockEpilogueActivationMxQuant {
 public:
+    // 绑定门控激活和 MX 量化共享的片上资源。
     __aicore__ inline BlockEpilogueActivationMxQuant() {}
 
     static constexpr uint32_t MAX_SINGLE_MN = TileM * TileN;
@@ -77,6 +78,7 @@ public:
         uint32_t ubBaseBytes{0U};
         bool routeWeightBeforeQuant{false};
         bool deepInferQuant{false};
+        // 收集后处理所需的张量和配置。
         Arguments() = default;
     };
 
@@ -94,6 +96,7 @@ public:
 public:
     __aicore__ inline void Init(Params const& params);
     __aicore__ inline auto GetTopkWeightTensor();
+    // 将当前激活分块需要的路由权重读入 UB。
     __aicore__ inline void LoadRouteWeights(GM_ADDR metadata, uint32_t row, uint32_t count)
     {
         if (!routeWeightBeforeQuant_ || metadata == nullptr) return;
@@ -158,6 +161,7 @@ private:
     bool deepInferQuant_{false};
 };
 
+// 将量化后的激活分块写入输出张量。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void
@@ -183,6 +187,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
     AscendC::DataCopyPad(dst[offset], src, ub2GmParams);
 }
 
+// 按紧凑布局保存分组比例。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void
@@ -203,6 +208,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
     AscendC::DataCopyPad<int8_t, AscendC::PaddingMode::Compact>(dst[offset], src, ub2GmParams);
 }
 
+// 绑定门控输入、量化输出及分组比例缓冲区。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
@@ -250,6 +256,7 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     }
 }
 
+// 切换当前处理区间的全局张量地址。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
@@ -261,6 +268,7 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     }
 }
 
+// 切换到下一组矩阵时更新形状与偏移。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void
@@ -273,6 +281,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         MXFP_MULTI_BASE_SIZE;
 }
 
+// 对当前分块计算门控激活。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void
@@ -383,6 +392,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
     }
 }
 
+// 将当前激活分块编码为 MX 数据和分组比例。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
@@ -410,6 +420,7 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     }
 }
 
+// 返回当前分块使用的 TopK 权重视图。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline auto BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
@@ -418,6 +429,7 @@ __aicore__ inline auto BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     return weightUb_;
 }
 
+// 执行一个输出块的门控激活与 MX 量化，并保存编码和比例。
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
           bool IsInterleaved_>
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,

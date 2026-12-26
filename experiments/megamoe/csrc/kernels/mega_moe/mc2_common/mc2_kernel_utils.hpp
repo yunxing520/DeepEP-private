@@ -19,6 +19,7 @@
 
 namespace AscendC {
 
+// 按指定同步方式汇合参与当前阶段的核。
 template <AscendC::HardEvent event>
 __aicore__ inline void SyncFunc()
 {

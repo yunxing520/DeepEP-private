@@ -21,6 +21,7 @@ struct Overlap {
     uint32_t rows;
 };
 
+// 取当前矩阵分块和有效行段的交集。
 MEGAMOE_SEGMENTED_INLINE constexpr Overlap Intersect(uint32_t segmentBegin, uint32_t segmentRows, uint32_t tileBegin,
                                                      uint32_t tileRows)
 {
@@ -31,6 +32,7 @@ MEGAMOE_SEGMENTED_INLINE constexpr Overlap Intersect(uint32_t segmentBegin, uint
     return end > begin ? Overlap{begin - tileBegin, begin - segmentBegin, end - begin} : Overlap{0, 0, 0};
 }
 
+// 将元素数向上对齐到 16。
 MEGAMOE_SEGMENTED_INLINE constexpr uint32_t RoundUp16(uint32_t value)
 {
     return (value + 15U) / 16U * 16U;
@@ -43,18 +45,21 @@ MEGAMOE_SEGMENTED_INLINE constexpr uint64_t AOffset(uint32_t row, uint32_t colum
            column % 32U;
 }
 
+// 计算行段对应的量化比例偏移。
 MEGAMOE_SEGMENTED_INLINE constexpr uint64_t ScaleOffset(uint32_t row, uint32_t column, uint32_t scaleColumns)
 {
     return static_cast<uint64_t>(row / 16U) * ((scaleColumns + 1U) / 2U * 2U) * 16U +
            static_cast<uint64_t>(column / 2U) * 32U + (row % 16U) * 2U + column % 2U;
 }
 
+// 定位当前行块在累加缓冲区中的位置。
 MEGAMOE_SEGMENTED_INLINE constexpr uint64_t L0COffset(uint32_t row, uint32_t column, uint32_t tileRows)
 {
     return static_cast<uint64_t>(column / 16U) * RoundUp16(tileRows) * 16U + static_cast<uint64_t>(row) * 16U +
            column % 16U;
 }
 
+// 将行段位置转换为输出矩阵偏移。
 MEGAMOE_SEGMENTED_INLINE constexpr uint64_t OutputOffset(uint64_t row, uint32_t column, uint32_t stride)
 {
     return row * stride + column;

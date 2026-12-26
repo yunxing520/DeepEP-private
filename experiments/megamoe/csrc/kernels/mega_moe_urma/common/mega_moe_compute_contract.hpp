@@ -67,29 +67,34 @@ struct ComputeBatchRange {
 #define MEGAMOE_URMA_COMPUTE_INLINE inline
 #endif
 
+// 计算分配给跨卡通信的工作核数。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t CommunicationWorkers()
 {
     return S::kEp - 1U;
 }
 
+// 确定负责中间激活的工作核数。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t ActivationWorkers()
 {
     return S::kCubeCores - CommunicationWorkers<S>();
 }
 
+// 确定参与最终规约的工作核数。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t ReduceWorkers()
 {
     return S::kVectorCores - CommunicationWorkers<S>();
 }
 
+// 将物理核编号转换成本组内的逻辑编号。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t LocalWorkerIndex(uint32_t block, uint32_t subblock)
 {
     return 2U * block + subblock;
 }
 
+// 计算本核负责的本地行数。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t LocalOwnedRows(uint64_t rows, uint32_t worker,
                                                               uint32_t workers = kLocalWorkers)
 {
@@ -118,6 +123,7 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t ReduceWorkerIndex(uint32_t block,
                : (block >= communicationWorkers ? S::kCubeCores + block - communicationWorkers : ReduceWorkers<S>());
 }
 
+// 判断是否沿用原有规约分工。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr bool UseLegacyReduce(const Config& config)
 {
@@ -125,6 +131,7 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr bool UseLegacyReduce(const Config& config)
            ReduceWorkers<S>() >= kReduceWorkers;
 }
 
+// 计算当前规约核负责的输出行数。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t ReduceOwnedRows(uint64_t rows, uint32_t worker)
 {
@@ -132,6 +139,7 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t ReduceOwnedRows(uint64_t rows, ui
     return worker < workers && worker < rows ? (rows - 1U - worker) / workers + 1U : 0U;
 }
 
+// 定位当前规约核的首行。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t ReduceRowBegin(uint64_t rows, uint32_t worker)
 {
@@ -140,6 +148,7 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t ReduceRowBegin(uint64_t rows, uin
     return static_cast<uint64_t>(worker) * (rows / workers) + (worker < remainder ? worker : remainder);
 }
 
+// 判断展开后的路由行是否来自本卡。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr bool IsSelfExpandedRow(uint64_t row, const Config& config)
 {
     return row >= config.selfSendRow && row - config.selfSendRow < config.selfRows;
@@ -152,11 +161,13 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t SelfReceiveRow(uint64_t expandedR
     return config.selfRecvRow + (expandedRow - config.selfSendRow);
 }
 
+// 将本卡专家行映射到本地回传位置。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t SelfReturnRow(uint64_t receivedRow, const Config& config)
 {
     return config.selfSendRow + (receivedRow - config.selfRecvRow);
 }
 
+// 计算一个计算批中两层投影的任务总数。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint64_t ComputeBatchTaskCount(uint32_t batchCount)
 {
     return static_cast<uint64_t>(batchCount) * 2U;
@@ -175,11 +186,13 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr ComputeBatchTask ComputeBatchTaskAt(uint64
     return {ComputeBatchStage::Gmm2, static_cast<uint32_t>(step / 2U - 1U)};
 }
 
+// 取得计算批覆盖的专家片段区间。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr ComputeBatchRange ComputeBatchFragments(const ComputeBatch& batch)
 {
     return {batch.fragmentBegin, batch.fragmentBegin + batch.fragmentCount};
 }
 
+// 确定当前向量核需要处理的激活行范围。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr ActivationRowSlice ActivationSlice(uint32_t tileRowBegin, uint32_t tileRows,
                                                                          uint32_t offset)
 {
@@ -187,11 +200,13 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr ActivationRowSlice ActivationSlice(uint32_
     return {tileRowBegin + offset, remaining < kActivationTileM ? remaining : kActivationTileM};
 }
 
+// 计算覆盖当前矩阵所需的乘加分块数。
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t ComputeTileCount(uint32_t rows, uint32_t columns)
 {
     return ((rows + kComputeTileM - 1U) / kComputeTileM) * ((columns + kComputeTileN - 1U) / kComputeTileN);
 }
 
+// 计算第一层投影需要调度的分块数量。
 template <class S>
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t Gmm1ComputeTileCount(uint32_t rows)
 {

@@ -7,6 +7,7 @@
 #include <c_api/asc_simd.h>
 
 namespace MegaMoeOptimizedImpl {
+// 融合门控激活与中间量化，输出第二层投影的输入及比例。
 template <bool ApplyRouteWeight>
 __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
                                              __ubuf__ uint8_t* output, __ubuf__ int16_t* scales,

@@ -16,6 +16,7 @@ from deep_ep._timer import core_info, validate_event_lane
 from .protocol import CYCLE_TO_US, FIXED_NAMES, LAYOUT, MAX_DYNAMIC_ITER, N_CORE_COUNT, layout_for_size, task_metadata
 
 
+# 读取设备计时文件中的原始数值。
 def load_raw(path: Path):
     # 原始二进制采用 little-endian int64，避免数千万 Python int 的内存开销。
     values = array("q")
@@ -36,6 +37,7 @@ def load_raw(path: Path):
     return values
 
 
+# 根据计时协议把事件编号映射到阶段名称。
 def event_names(dynamic_counts: list[int], layout=LAYOUT) -> list[tuple[str, int]]:
     result = [(name, index) for index, name in enumerate(FIXED_NAMES)]
     for type_id, prefix in enumerate(layout.names):
@@ -56,6 +58,7 @@ def event_names(dynamic_counts: list[int], layout=LAYOUT) -> list[tuple[str, int
     return result
 
 
+# 将设备侧时钟记录解码成可分析的阶段事件。
 def decode(raw_path: Path, output_path: Path) -> None:
     raw = load_raw(raw_path)
     layout = layout_for_size(len(raw))
@@ -105,6 +108,7 @@ def decode(raw_path: Path, output_path: Path) -> None:
     print(f"[TIMER] parsed {raw_path} -> {output_path}")
 
 
+# 根据命令行参数将原始计时记录解码为可分析的事件表。
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir", type=Path, default=Path("timer"))

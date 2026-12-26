@@ -16,6 +16,7 @@ namespace UrmaMegaMoeImpl::GmmKernel {
 // follows its NO_SPLIT stride/subblock handling, but preserves the existing
 // W4 GM-output PER_TENSOR *64 restoration before the BF16 cast.
 constexpr AscendC::FixpipeConfig kPairedUbFixConfig{AscendC::CO2Layout::ROW_MAJOR, true};
+// 将计算结果写入向量核可消费的 UB。
 template <class TensorL0C>
 __aicore__ inline void StoreUb(const TensorL0C& src, uint32_t rows, uint32_t columns, uint8_t unitFlag)
 {
@@ -50,12 +51,14 @@ struct ContinuousComputeRows
     static constexpr bool kMayOutputToUb = true;
     bool gather = true;
     bool storeToUb = false;
+    // 将计算结果写入向量核可消费的 UB。
     template <class TensorL0C>
     __aicore__ inline void StoreUb(const TensorL0C& source, uint32_t rows, uint32_t columns) const
     {
         UrmaMegaMoeImpl::GmmKernel::StoreUb(source, rows, columns, 0b11);
     }
 
+    // 把分散的输入行收集到连续的矩阵分块。
     template <class TensorL1>
     __aicore__ inline void Gather(TensorL1& dst, uint32_t tileBegin, uint32_t tileRows, uint32_t columnBegin,
                                   uint32_t columns) const
@@ -92,6 +95,7 @@ public:
     using Pipeline::End;
     using Pipeline::SetRowIO;
 
+    // 切换专家时更新当前矩阵的维度和数据地址。
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& config, const UrmaMegaMoeImpl::GMMAddrInfo& addr, bool gmm1)
     {
@@ -101,6 +105,7 @@ public:
         halfN_ = config.outputN;
     }
 
+    // 计算指定行列范围的矩阵乘分块。
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns)
     {
         if (fused_) {
@@ -113,6 +118,7 @@ public:
         }
     }
 
+    // 将压缩权重转换为矩阵乘使用的数值格式。
     __aicore__ inline void Dequantize(uint32_t n, uint32_t rows, uint32_t columns)
     {
         if (fused_)

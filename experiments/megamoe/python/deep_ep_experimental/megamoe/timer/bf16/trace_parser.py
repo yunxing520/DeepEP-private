@@ -17,6 +17,7 @@ from deep_ep._timer import core_info, merge_intervals, validate_event_lane, writ
 from . import protocol as p
 
 
+# 将设备侧时钟记录解码成可分析的阶段事件。
 def decode(path, rank):
     path = Path(path)
     raw = array("q")
@@ -135,6 +136,7 @@ def decode(path, rank):
     )
 
 
+# 将逐核记录转换为 Chrome Trace 时间线事件。
 def chrome_events(events, origin, *, include_wait=True):
     # A task envelope can contain more than one real dependency wait. Cut
     # those intervals from its displayed work without moving other events.
@@ -392,12 +394,14 @@ def backward_events(detail, *, include_wait=False):
     return overview
 
 
+# 将解析后的时间线写入跟踪文件。
 def write_trace(path, events):
     # Chrome uses the display unit when deciding if one slice encloses another.
     # Event timestamps and durations are still expressed in trace-format microseconds.
     path.write_text(json.dumps({"displayTimeUnit": "ns", "traceEvents": events}, ensure_ascii=False), encoding="utf-8")
 
 
+# 为指定 rank 导出设备时间线。
 def export_rank(directory, rank, *, include_wait=False, output_dir=None):
     directory = Path(directory)
     output = Path(output_dir) if output_dir is not None else directory

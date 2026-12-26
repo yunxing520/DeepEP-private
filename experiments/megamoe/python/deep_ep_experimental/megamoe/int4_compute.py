@@ -5,6 +5,7 @@ from __future__ import annotations
 from .int4_weights import Int4Projection
 
 
+# 按 token 平滑并量化激活，返回整数行与恢复浮点值所需的比例。
 def quantize_rows(x, smooth=None, *, liquid=False):
     import torch
 
@@ -22,6 +23,7 @@ def quantize_rows(x, smooth=None, *, liquid=False):
     return codes, scales
 
 
+# 取出指定专家的压缩权重和分组参数，恢复整数矩阵乘需要的权重。
 def _decode_groups(weight: Int4Projection, expert):
     """Expand one expert from its physical tiles to [groups,N,256]."""
     import torch
@@ -53,6 +55,7 @@ def _decode_groups(weight: Int4Projection, expert):
     return codes
 
 
+# 对整数激活和权重执行矩阵乘，保留 INT32 累加结果。
 def _integer_mm(lhs, rhs):
     import torch
 
@@ -64,6 +67,7 @@ def _integer_mm(lhs, rhs):
     return lhs.int() @ rhs.int()
 
 
+# 分组计算投影并应用量化比例，得到当前专家的浮点输出。
 def _group_project(q, sx, weight, expert, codes):
     groups, columns, _ = codes.shape
     lhs = q.reshape(q.size(0), groups, 256).transpose(0, 1).contiguous()
@@ -77,6 +81,7 @@ def _group_project(q, sx, weight, expert, codes):
     return (total * sx[:, None]).bfloat16()
 
 
+# 根据权重编码方式选择投影算法，将量化激活映射到专家输出通道。
 def project(q, sx, weight: Int4Projection, expert):
     """LiquidQuant restores signed bytes before one full-K INT32 dot product."""
     codes = _decode_groups(weight, expert)
@@ -94,6 +99,7 @@ def project(q, sx, weight: Int4Projection, expert):
     return result
 
 
+# 对一个专家串联 gate/up 投影、SwiGLU、中间量化和 down 投影。
 def expert_forward(q, sx, weights, expert):
     import torch
 
@@ -108,6 +114,7 @@ def expert_forward(q, sx, weights, expert):
     return quantize_rows(y2, liquid=liquid)
 
 
+# 按槽位顺序恢复各专家输出并乘路由权重求和，可在加权前复现 BF16 舍入。
 def reduce_slots(q, scales, route_weights, *, round_bf16=False):
     """Accumulate contributions in original TopK slot order."""
     import torch

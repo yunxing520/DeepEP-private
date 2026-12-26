@@ -12,6 +12,7 @@ import os
 URMA_MAX_BS: int = 16384
 
 
+# 读取用户指定的通信后端覆盖选项。
 def get_backend_override() -> str | None:
     raw = os.environ.get("DEEPEP_MEGAMOE_BACKEND", "").strip().lower()
     if raw in ("", "auto"):
@@ -21,6 +22,7 @@ def get_backend_override() -> str | None:
     raise ValueError("DEEPEP_MEGAMOE_BACKEND must be auto, urma, or mte")
 
 
+# 检查当前硬件是否支持 UDMA 传输。
 def _board_supports_udma() -> bool:
     try:
         from deep_ep._machine import board_id, physical_device
@@ -32,6 +34,7 @@ def _board_supports_udma() -> bool:
     return product != 0x6C
 
 
+# 查询调度策略允许选择 URMA 的最小批量。
 def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
     """Roofline-calibrated minimum per-rank BS where URMA outperforms MTE.
 
@@ -51,6 +54,7 @@ def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: in
     return math.ceil(4.0 * i_eff * scale / float(topk))
 
 
+# 检查当前形状和功能组合是否满足 URMA 约束。
 def urma_config_supported(
     ext,
     world: int,
@@ -82,6 +86,7 @@ def urma_config_supported(
     )
 
 
+# 检查当前形状和数据格式是否能用 MTE 执行。
 def mte_config_supported(
     world: int,
     num_experts: int,
@@ -107,6 +112,7 @@ def mte_config_supported(
     return True
 
 
+# 创建会话前选择满足模型配置和硬件条件的通信资源。
 def select_session_backend(
     ext,
     world: int,
@@ -146,6 +152,7 @@ def select_session_backend(
     return "mte"
 
 
+# 根据本次实际 BS 和已建立的通信资源决定使用哪个后端。
 def select_call_backend(
     sym_buffer,
     bs: int,

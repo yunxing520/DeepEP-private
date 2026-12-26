@@ -21,6 +21,7 @@ static_assert(CooperativeUb::selfCounts + kMaxPeerChunks * 4U <= kRequiredUbByte
 
 // A contiguous row prefix is safe only after every N tile of each intersecting
 // M-group has reached its final layout. Counters are published after MTE3 drain.
+// 计算参与重排的核均已写完的连续前缀，限定回传可读取的范围。
 template <class S>
 __aicore__ inline uint32_t PairedReorderedPrefix(const Arguments& a, const Chunk& c)
 {
@@ -44,6 +45,7 @@ struct DirectReorderWork {
     uint32_t pendingFragment = 0U;
     uint32_t pendingSlot = 0U;
     uint32_t nextSlot = 0U;
+    // 提交尚未完成交接的重排和回传工作。
     __aicore__ inline void FlushPending()
     {
         if (!hasPending) return;
@@ -56,16 +58,19 @@ struct DirectReorderWork {
         AscendC::AtomicAdd(done, 1);
         hasPending = false;
     }
+    // 激活本核负责的对端收发状态。
     template <class TimerT>
     __aicore__ inline void Activate(const RoutedCompletionItem& item, TimerT& timer)
     {
         FlushPending();
         activation.Run<S>(a, item.fragment, item.group, item.tile, timer);
     }
+    // 在下一次重排前处理前一块的依赖。
     __aicore__ inline void Before()
     {
         pack.Close();
     }
+    // 异步重排已完成的第二层输出。
     template <class TimerT>
     __aicore__ inline uint32_t ReorderAsync(const RoutedCompletionItem& item, TimerT& timer)
     {
@@ -74,6 +79,7 @@ struct DirectReorderWork {
         ReorderGmm2TileAsync<S>(a, item.fragment, item.group, item.tile, slot, timer);
         return slot;
     }
+    // 提交上一块并记录其待完成状态。
     __aicore__ inline void CommitPrevAndTrack(uint32_t group, uint32_t slot)
     {
         FlushPending();
@@ -83,9 +89,11 @@ struct DirectReorderWork {
     }
 };
 struct CooperativeNoWait {
+    // 为同步执行的重排路径保留空的前置回调。
     __aicore__ inline void Before() {}
 };
 
+// 为协作传输描述数据块的行区间和目标。
 __aicore__ inline TraceMeta CooperativeChunkMeta(const Chunk& c, uint32_t offset, uint32_t rows)
 {
     TraceMeta m;
@@ -96,12 +104,14 @@ __aicore__ inline TraceMeta CooperativeChunkMeta(const Chunk& c, uint32_t offset
     return m;
 }
 
+// 计算 EP4 直连时每个对端分配的队列数。
 template <class S>
 __aicore__ inline constexpr uint32_t Ep4DirectQpsPerPeer()
 {
     return 2U;  // QP0 = 6-port CLOS (2/3 traffic) + QP1 = FullMesh P2P (1/3 traffic)
 }
 
+// 判断当前对端能否并用多个队列。
 template <class S>
 __aicore__ inline bool UseMultiQp(const Arguments& a)
 {
@@ -115,6 +125,7 @@ __aicore__ inline bool UseMultiQp(const Arguments& a)
 template <class S>
 class CooperativePeer {
 public:
+    // 建立跟踪单个对端收发进度的状态。
     __aicore__ CooperativePeer(Arguments& a, uint32_t core, Timer& timer, DispatchReceiveObserver& observer)
         : a_(a),
           core_(core),
@@ -147,19 +158,23 @@ public:
             lane_.Init(a.directUrmaChannels, peer_, qpIdx_, a.config.world);
         }
     }
+    // 检查对端是否还有生效中的协作任务。
     __aicore__ inline bool Active() const
     {
         return active_;
     }
+    // 判断该对端所有分发任务是否已完成。
     __aicore__ inline bool DispatchDone() const
     {
         return nextDispatch_ == dispatchCount_;
     }
+    // 检查当前对端的分发和回传是否均已结束。
     __aicore__ inline bool Done() const
     {
         return !active_ || (initialized_ && finished_ && selfFinished_);
     }
 
+    // 在数据和队列可用时推进下一次分发。
     __aicore__ inline bool TryDispatch(PackBatch<S>& pack, bool packDone)
     {
         if (!active_ || !TryStart() || DispatchDone()) return false;
@@ -243,6 +258,7 @@ public:
         return true;
     }
 
+    // 轮询传输完成状态并释放可复用的缓冲槽。
     __aicore__ inline void PollSlotCompletions()
     {
         if (!useDirectUrma_ || a_.gmm2RingCvs == 0U || slotPendingMask_ == 0U) return;
@@ -261,6 +277,7 @@ public:
         }
     }
 
+    // 尝试回传已经就绪的计算结果。
     __aicore__ inline bool TryCombine(bool packDone)
     {
         // Even an empty outgoing Dispatch edge must observe the receiver's
@@ -317,6 +334,7 @@ public:
         return progress;
     }
 
+    // 完成路由专家阶段尚未交接的通信任务。
     __aicore__ inline void FinishRouted(SharedIncoming<S>& incoming)
     {
         if (!active_ || secondary_) return;
@@ -331,6 +349,7 @@ public:
     }
 
 private:
+    // 判断当前工作核是否负责指定分发块。
     __aicore__ inline bool OwnsDispatchIdx(uint32_t idx) const
     {
         if (!multiQp_) return true;
@@ -340,12 +359,14 @@ private:
         }
         return secondary_ ? ((idx & 1U) != 0U) : ((idx & 1U) == 0U);
     }
+    // 跳过其他核负责的分发块，定位下一项本核任务。
     __aicore__ inline void AdvanceDispatchToOwned()
     {
         while (nextDispatch_ < dispatchCount_ && !OwnsDispatchIdx(nextDispatch_)) {
             ++nextDispatch_;
         }
     }
+    // 在资源就绪时启动当前协作任务。
     __aicore__ inline bool TryStart()
     {
         if (started_) return true;
@@ -353,6 +374,7 @@ private:
         started_ = ReadGmByPassDCache(flag) >= a_.config.epoch;
         return started_;
     }
+    // 为后续接收设置行范围和完成状态。
     __aicore__ inline void InitReceive()
     {
         const auto* r = RouteInfo(a_);
@@ -392,6 +414,7 @@ private:
         }
         initialized_ = true;
     }
+    // 推进远端数据的收发与就绪检查。
     __aicore__ inline bool TryRemote()
     {
         if (!remaining_) return false;
@@ -468,6 +491,7 @@ private:
         }
         return false;
     }
+    // 处理本卡贡献，省去跨卡传输。
     __aicore__ inline bool TrySelf()
     {
         if (!selfRemaining_) return false;
@@ -516,6 +540,7 @@ private:
     uint32_t slotTargetHead_[16]{};
 };
 
+// 在 AIV1 上交错处理分发、回传和本地数据任务。
 template <class S>
 __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& timer, SharedIncoming<S>& incoming)
 {

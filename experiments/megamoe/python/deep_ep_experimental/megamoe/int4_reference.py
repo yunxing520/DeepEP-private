@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 
+# 将参考权重转换为指定 K 分组和半字节顺序的 LiquidQuant 表示。
 def liquid_quantize(folded, *, group_k=256, high_first=False):
     """Create test weights from an already smoothed FP32 or BF16 [E,N,K] tensor."""
     import torch
@@ -24,6 +25,7 @@ def liquid_quantize(folded, *, group_k=256, high_first=False):
     return low + high * 16, channel, step.byte(), (lo + 128).byte()
 
 
+# 按原始分组参数还原单个专家的权重，作为设备解码的独立对照。
 def restore(raw, expert, *, high_first=False):
     """Use signed wide integers, independent of tile order and device XOR."""
     import torch
@@ -39,6 +41,7 @@ def restore(raw, expert, *, high_first=False):
     return value.flatten(1)
 
 
+# 按行峰值对参考激活做 INT8 量化，返回编码及反量化比例。
 def quantize(values):
     import torch
 
@@ -46,6 +49,7 @@ def quantize(values):
     return torch.round(values / scale).clamp(-127, 127).int(), scale
 
 
+# 按 TopK 分配逐专家计算两层投影，生成校验融合前向所需的参考结果。
 def forward(x, ids, probs, w1, w2, smooth1, smooth2, *, high_first=(False, False)):
     """Evaluate logical weights in global expert order. Inputs and weights are CPU tensors."""
     import torch

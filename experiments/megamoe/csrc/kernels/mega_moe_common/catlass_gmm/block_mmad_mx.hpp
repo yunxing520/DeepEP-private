@@ -154,6 +154,7 @@ public:
     // to the initial state. if tow blockmmad instances need to be consecutively invoked at the kernel layer,
     // RestoreStatus() must be inserted between them.
     CATLASS_DEVICE
+    // 恢复矩阵计算前保存的硬件状态。
     void RestoreStatus()
     {
         for (int i = 0; i < L1A_STAGES; ++i) {
@@ -170,6 +171,7 @@ public:
 
     /// Construct
     CATLASS_DEVICE
+    // 为 MX 矩阵乘准备数据和比例的片上缓冲区。
     MegaMoeBlockMmadMx(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0)
     {
         if constexpr (ENABLE_UNIT_FLAG && tla::detail::isRowMajor<LayoutC>::value) {
@@ -243,6 +245,7 @@ public:
 
     /// Destructor
     CATLASS_DEVICE
+    // 回收 MX 矩阵乘使用的同步事件。
     ~MegaMoeBlockMmadMx()
     {
         if constexpr (ENABLE_UNIT_FLAG && tla::detail::isRowMajor<LayoutC>::value) {
@@ -627,6 +630,7 @@ public:
     }
 
 protected:
+    // 为左矩阵尾块准备 L1 补零区。
     template <class TensorL1, class Shape>
     CATLASS_DEVICE void InitZeroInL1A(TensorL1& tensorL1, Shape actualShape)
     {
@@ -661,6 +665,7 @@ protected:
         }
     }
 
+    // 为右矩阵尾块准备 L1 补零区。
     template <class TensorL1, class Shape>
     CATLASS_DEVICE void InitZeroInL1B(TensorL1& tensorL1, Shape actualShape)
     {

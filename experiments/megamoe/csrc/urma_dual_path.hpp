@@ -62,8 +62,10 @@ struct DirectUrmaContext {
     void* dev_table = nullptr;
     uint32_t refs = 0;
 
+    // 在上下文析构时回收直连资源。
     ~DirectUrmaContext() = default;
 
+    // 释放 HCOMM 通道及其关联的设备资源。
     void Destroy() noexcept
     {
         if (!channels.empty()) {
@@ -102,6 +104,7 @@ struct DirectUrmaContext {
         }
     }
 
+    // 将十六进制端点标识转换为通信库需要的表示。
     static bool ParseHexEid(const std::string& hex, EidBytes& out)
     {
         if (hex.size() != COMM_ADDR_EID_LEN * 2U) return false;
@@ -265,6 +268,7 @@ struct DirectUrmaContext {
         }
     }
 
+    // 检查 HCOMM 状态并报告失败的通信操作。
     static void CheckHcomm(int rc, const char* op)
     {
         if (rc != 0) {
@@ -272,6 +276,7 @@ struct DirectUrmaContext {
         }
     }
 
+    // 将 ACL 调用的错误码转换为包含操作名称的异常。
     static void CheckAcl(aclError rc, const char* op)
     {
         if (rc != ACL_SUCCESS) {
@@ -279,6 +284,7 @@ struct DirectUrmaContext {
         }
     }
 
+    // 判断指定设备是否存在直连邻接关系。
     static bool HasNeighbor(const PeerProbe& probe, int32_t peerLocalId) noexcept
     {
         const uint32_t count = std::min<uint32_t>(probe.neighborCount, kMaxMeshNeighbors);
@@ -288,6 +294,7 @@ struct DirectUrmaContext {
         return false;
     }
 
+    // 根据本机拓扑和对称区地址建立各对端的直连通道。
     void Init(uint32_t r, uint32_t w, uint64_t symmetric_address, uint64_t symmetric_bytes, bool clos_mode)
     {
         rank = r;
@@ -593,12 +600,14 @@ struct DirectUrmaCache {
     std::unordered_map<uint64_t, DirectUrmaContext*>* cache = new std::unordered_map<uint64_t, DirectUrmaContext*>();
 };
 
+// 取得用于复用直连通道的进程内缓存。
 inline DirectUrmaCache& GetDirectUrmaCache()
 {
     static DirectUrmaCache instance;
     return instance;
 }
 
+// 按部署拓扑和环境配置选择 Clos 直连路径。
 inline bool UseClosDirectUrma()
 {
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_CLOS");
@@ -617,6 +626,7 @@ inline bool UseClosDirectUrma()
     throw std::invalid_argument("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1");
 }
 
+// 按设备、通信组和窗口匹配已有通道，缺失时创建。
 inline uint64_t GetOrCreateDirectUrmaChannels(uint32_t rank, uint32_t world, uint64_t symmetric_address,
                                               uint64_t symmetric_bytes)
 {
@@ -648,6 +658,7 @@ inline uint64_t GetOrCreateDirectUrmaChannels(uint32_t rank, uint32_t world, uin
     return reinterpret_cast<uint64_t>(ctx->dev_table);
 }
 
+// 归还缓存中的通道引用并回收无人使用的资源。
 inline void ReleaseDirectUrmaChannels(uint32_t world, uint64_t symmetric_address) noexcept
 {
     auto& state = GetDirectUrmaCache();

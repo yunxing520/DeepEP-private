@@ -30,6 +30,7 @@ MEGA_MOE_WAVE_MATH_HD constexpr uint64_t WaveScratchRows(uint64_t capacity, uint
     return ring && ring < capacity ? ring : capacity;
 }
 
+// 将逻辑行号映射到循环复用的波次暂存行。
 MEGA_MOE_WAVE_MATH_HD constexpr uint64_t WaveScratchRow(uint32_t wave, uint64_t first, uint64_t packed,
                                                         uint32_t slotRows)
 {
@@ -49,6 +50,7 @@ MEGA_MOE_WAVE_MATH_HD constexpr uint32_t GetGmmFirstOwnedTile(uint32_t physicalB
     return (logicalBlockIdx < startBlockIdx ? logicalBlockIdx + blockNum : logicalBlockIdx) - startBlockIdx;
 }
 
+// 计算下一次分组矩阵乘的起始分核位置。
 MEGA_MOE_WAVE_MATH_HD constexpr uint32_t GetGmmNextStartBlock(uint32_t startBlockIdx, uint32_t tiles, uint32_t blockNum)
 {
     return (startBlockIdx + tiles) % blockNum;
@@ -64,6 +66,7 @@ MEGA_MOE_WAVE_MATH_HD constexpr uint32_t GetGmm2SliceTiles(uint32_t rows, uint32
     return mTiles * nTiles;
 }
 
+// 统计指定第二层切片实际参与计算的生产核数量。
 MEGA_MOE_WAVE_MATH_HD constexpr uint32_t GetGmm2ProducerCount(uint32_t tiles, uint32_t cores)
 {
     return tiles < cores ? tiles : cores;

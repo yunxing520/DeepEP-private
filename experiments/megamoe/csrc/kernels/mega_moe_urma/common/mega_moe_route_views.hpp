@@ -15,6 +15,7 @@ __aicore__ inline const volatile __gm__ DeviceRouteInfo* RouteInfo(const Argumen
 {
     return reinterpret_cast<const volatile __gm__ DeviceRouteInfo*>(a.routeInfo);
 }
+// 从展开行号查找所属专家。
 template <class S>
 __aicore__ inline uint32_t RuntimeExpertForExpandedRow(const Arguments& a, uint64_t row)
 {
@@ -52,6 +53,7 @@ struct RuntimeGroupSegments {
         uint32_t source = 0U;
         uint32_t nextRow = 0U;
 
+        // 取出下一段连续行并推进游标。
         __aicore__ inline bool Next(RowSegment& segment)
         {
             while (source < world) {
@@ -90,6 +92,7 @@ struct RuntimeGroupSegments {
     }
 };
 
+// 从运行时分组表读取专家编号。
 template <class S>
 __aicore__ inline uint32_t RuntimeExpertForGroup(const Arguments& args, uint32_t group)
 {
@@ -105,6 +108,7 @@ __aicore__ inline uint32_t RuntimeExpertForGroup(const Arguments& args, uint32_t
     return lo;
 }
 
+// 取得当前路由组对应的有效行段。
 template <class S>
 __aicore__ inline RuntimeGroupSegments RuntimeSegments(const Arguments& args, uint32_t expert, uint32_t first,
                                                        uint32_t rows)
@@ -113,6 +117,7 @@ __aicore__ inline RuntimeGroupSegments RuntimeSegments(const Arguments& args, ui
             S::kSourceRowCapacity};
 }
 
+// 取得当前路由组对应的有效行段。
 template <class S>
 __aicore__ inline RuntimeGroupSegments RuntimeSegments(const Arguments& args, const Fragment& fragment)
 {
@@ -121,6 +126,7 @@ __aicore__ inline RuntimeGroupSegments RuntimeSegments(const Arguments& args, co
     return RuntimeSegments<S>(args, fragment.expert, first, fragment.rows);
 }
 
+// 取出指定计算片段的行范围和布局。
 template <class S>
 __aicore__ inline Fragment RuntimeFragment(const Arguments& args, uint32_t group)
 {
@@ -169,12 +175,14 @@ __aicore__ inline uint32_t RuntimeSendCvCount(const Arguments& args, uint32_t pe
     return (rows + args.config.cvRows - 1U) / args.config.cvRows;
 }
 
+// 查询某对端参与接收的计算核组数量。
 __aicore__ inline uint32_t RuntimeReceiveCvCount(const Arguments& args, uint32_t peer)
 {
     const auto* routes = RouteInfo(args);
     return routes->recvCvBase[peer + 1U] - routes->recvCvBase[peer];
 }
 
+// 查找需要向指定对端发送的数据块。
 template <class S>
 __aicore__ inline Chunk RuntimeSendChunk(const Arguments& args, uint32_t peer, uint32_t cv)
 {
@@ -197,6 +205,7 @@ __aicore__ inline Chunk RuntimeSendChunk(const Arguments& args, uint32_t peer, u
             0U};
 }
 
+// 查找接收数据块及其目标区间。
 template <class S>
 __aicore__ inline Chunk RuntimeReceiveChunk(const Arguments& args, uint32_t peer, uint32_t cv)
 {
@@ -218,6 +227,7 @@ __aicore__ inline Chunk RuntimeReceiveChunk(const Arguments& args, uint32_t peer
             0U};
 }
 
+// 确定当前打包轮次实际覆盖的行数。
 template <class S>
 __aicore__ inline uint64_t RuntimePackRoundRows(const Arguments& args, uint32_t round)
 {
@@ -246,6 +256,7 @@ __aicore__ inline uint32_t RuntimePeerRowExpert(const Arguments& args, uint32_t 
 }  // namespace MegaMoeUrma
 
 namespace MegaMoeUrma {
+// 按全局接收序号读取数据块描述。
 template <class S>
 __aicore__ inline Chunk RuntimeReceiveChunkByIndex(const Arguments& a, uint32_t index)
 {
@@ -263,6 +274,7 @@ struct RuntimePeerSpans {
     const volatile __gm__ DeviceRouteInfo* info;
     uint32_t peer, rank, row, end, expert;
     uint64_t sourcePitch;
+    // 枚举指定对端在分段布局中的连续范围。
     __aicore__ RuntimePeerSpans(const Arguments& a, const Chunk& chunk)
         : info(RouteInfo(a)),
           peer(chunk.peer),
@@ -273,6 +285,7 @@ struct RuntimePeerSpans {
           sourcePitch(S::kSourceRowCapacity)
     {
     }
+    // 取出下一段连续行并推进游标。
     __aicore__ inline bool Next(PeerReorderSpan& span, uint32_t& bit)
     {
         if (row >= end) return false;
@@ -288,6 +301,7 @@ struct RuntimePeerSpans {
         return true;
     }
 };
+// 确定指定对端需要重排的结果行范围。
 template <class S>
 __aicore__ inline PeerReorderRange RuntimePeerReorderRange(const Arguments& a, uint32_t index)
 {

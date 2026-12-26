@@ -22,12 +22,14 @@ namespace {
 
 namespace optimized = MegaMoeOptimizedImpl;
 
+// 计算每次分发需要复制的数据量。
 uint32_t DispatchCopyBytes(const MegaMoeOptimizedTilingData& t)
 {
     // The optimized communication record reserves 32 bytes for route weights.
     return AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U) + 32U;
 }
 
+// 按核配置发送掩码生成任务。
 void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, uint32_t ub)
 {
     const uint32_t reset_per_core = static_cast<uint32_t>(CeilDiv(flag_elements, t.blockAivNum));
@@ -57,6 +59,7 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
 
 }  // namespace
 
+// 建立采用优化后端的量化前向计划。
 OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, uint32_t topk, uint32_t local_experts,
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
@@ -97,12 +100,14 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     return {std::move(tiling), layout.workspaceSize};
 }
 
+// 推导优化路径所需的缓冲区容量。
 int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
     const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, 1, true};
     return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
 }
 
+// 让后续调用复用本地输入以测量纯计算。
 void Plan::enable_compute_replay()
 {
     TORCH_CHECK(!urma_plan_, "Compute replay is not supported on URMA plans");
@@ -114,12 +119,14 @@ void Plan::enable_compute_replay()
     compute_replay_ = true;
 }
 
+// 退出本地计算回放并恢复正常的跨卡前向。
 void Plan::disable_compute_replay()
 {
     compute_replay_ = false;
     replay_counts_ = torch::Tensor();
 }
 
+// 为纯计算回放准备本卡输入及专家行数。
 void Plan::prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts)
 {
     TORCH_CHECK(local_buffer_.defined(), "prepare_local_compute requires a local-only Plan");
@@ -169,6 +176,7 @@ void Plan::prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch
     compute_replay_ = true;
 }
 
+// 返回本地计算回放产生的结果。
 torch::Tensor Plan::local_compute_output()
 {
     TORCH_CHECK(local_buffer_.defined() && compute_replay_, "Local compute not prepared");

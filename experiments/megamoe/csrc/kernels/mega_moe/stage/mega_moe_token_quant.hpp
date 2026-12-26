@@ -49,6 +49,7 @@ struct QuantProcessScratch {
     LocalTensor<uint16_t> mxTempTensor;
 };
 
+// 把当前 token 分片的 TopK 权重搬入 UB。
 template <typename TopkWeightsType, typename ActivationType, bool TopkWeightsPrefetch>
 __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProcessConfig& config,
                                            QuantProcessScratch<ActivationType>& scratch,
@@ -117,6 +118,7 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+// 在源卡量化本地激活，为跨卡分发生成编码和比例。
 template <int32_t QuantMode, typename QuantOutType, typename ActivationType, typename TopkWeightsType,
           bool TopkWeightsPrefetch>
 __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeStageCommonConfig& common,

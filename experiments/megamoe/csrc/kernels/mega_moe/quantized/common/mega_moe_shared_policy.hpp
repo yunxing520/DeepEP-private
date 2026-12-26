@@ -12,6 +12,7 @@
 namespace MegaMoeOptimizedImpl {
 // bs 始终是本卡实际输入行数，不是接收容量，也不是某个专家 slice 的 M。
 constexpr uint32_t SHARED_DECODE_MAX_BS = 256U;
+// 判断是否通过计数轮次标记输入就绪。
 MEGAMOE_SHARED_POLICY_INLINE constexpr bool UsesCountEpochInputReady(bool isA8W4, uint32_t bs)
 {
     return isA8W4 && bs <= SHARED_DECODE_MAX_BS;
@@ -24,6 +25,7 @@ enum class InputPreparationMode {
     Aiv1RouteOverlap,   // 路由延后交给 AIV1，与 AIC/AIV0 的共享专家 GMM1 重叠。
 };
 
+// 为当前批次选择路由整理与输入打包方式。
 MEGAMOE_SHARED_POLICY_INLINE constexpr InputPreparationMode SelectInputPreparationMode(bool isA8W4,
                                                                                        uint32_t sharedExperts,
                                                                                        uint32_t bs,
@@ -44,6 +46,7 @@ struct SharedExpertPolicy {
     uint32_t gmm1TileN;
     uint32_t gmm2TileN;
 };
+// 按输入类型和工作量选择共享专家的调度方式。
 MEGAMOE_SHARED_POLICY_INLINE constexpr SharedExpertPolicy SelectSharedExpertPolicy(bool isA8W4, uint32_t sharedExperts,
                                                                                    uint32_t bs)
 {

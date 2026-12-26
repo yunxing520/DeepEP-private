@@ -26,16 +26,19 @@ namespace {
 using MegaMoeUrma::Config;
 constexpr uint64_t kAlignment = 512;
 
+// 将工作区长度向上取整到规定边界。
 constexpr uint64_t Align(uint64_t bytes, uint64_t alignment = kAlignment)
 {
     return (bytes + alignment - 1U) / alignment * alignment;
 }
 
+// 提取设备张量的数据地址供内核参数使用。
 uint64_t Address(const torch::Tensor& tensor)
 {
     return reinterpret_cast<uint64_t>(tensor.data_ptr());
 }
 
+// 为通信和计算任务选择参与的核组数量。
 uint32_t SelectCv(int64_t world, int64_t bs, bool variable_token_counts)
 {
     if (variable_token_counts) {
@@ -44,6 +47,7 @@ uint32_t SelectCv(int64_t world, int64_t bs, bool variable_token_counts)
     return world == 16 && bs <= 2560 ? 128U : 256U;
 }
 
+// 根据形状和传输模式确定 URMA 的收发区布局。
 Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidden, int64_t max_recv_rows,
                   int64_t cv_rows, uint32_t topk_weights_type)
 {
@@ -86,6 +90,7 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
     return config;
 }
 
+// 规划 URMA 路由、打包、计算和回传工作区。
 uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared_bf16_x_addr, uint64_t base,
                                   int64_t world, int64_t rank, int64_t intermediate, int64_t topk, int64_t max_tokens,
                                   int64_t hidden, int64_t shared_experts, int64_t shared_intermediate,
@@ -217,6 +222,7 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     return offset;
 }
 
+// 确定默认情况下应为共享专家保留的中间维度。
 int64_t DefaultReservedSharedIntermediate(int64_t intermediate, int64_t shared_intermediate)
 {
     return shared_intermediate > 0 ? shared_intermediate : intermediate;
@@ -224,6 +230,7 @@ int64_t DefaultReservedSharedIntermediate(int64_t intermediate, int64_t shared_i
 
 }  // namespace
 
+// 核对当前形状能否走 URMA 执行路径。
 bool urma_shape_supported(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
                           int64_t intermediate, bool is_a8w4, int64_t shared_experts)
 {
@@ -241,6 +248,7 @@ bool urma_shape_supported(int64_t world, int64_t local_experts, int64_t max_toke
     return true;
 }
 
+// 估算给定配置下 URMA 对称窗口的最大需求。
 int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
                          bool route_weight_before_quant)
 {
@@ -255,6 +263,7 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
         UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type).symmetricBytes);
 }
 
+// 根据机器拓扑判断是否使用机内直连 URMA。
 bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
 {
     if (world > 8 || (ranks_per_node > 0 && world > 0 && ranks_per_node < world)) return false;
@@ -273,6 +282,7 @@ bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
     return true;
 }
 
+// 返回 URMA 计算和路由所需的本地内存大小。
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
                              bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma)
@@ -288,6 +298,7 @@ int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, 
     return static_cast<int64_t>(bytes);
 }
 
+// 为 URMA 阶段和逐核事件分配记录区。
 torch::Tensor allocate_urma_timer(const torch::Tensor& example)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
@@ -302,6 +313,7 @@ torch::Tensor allocate_urma_timer(const torch::Tensor& example)
     return torch::zeros({elements}, example.options().dtype(torch::kInt64));
 }
 
+// 构造 URMA 执行计划，绑定工作区、通信通道和设备参数。
 UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int64_t topk, int64_t local_experts,
                    int64_t world, int64_t max_tokens, int64_t shared_experts, int64_t shared_intermediate,
                    uint64_t ffts, uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
@@ -373,6 +385,7 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
     }
 }
 
+// 解除当前计划对直连通道的引用。
 void UrmaPlan::release_direct_channels() noexcept
 {
     if (!direct_urma_acquired_) return;
@@ -382,11 +395,13 @@ void UrmaPlan::release_direct_channels() noexcept
     }
 }
 
+// 销毁 URMA 计划并归还通信资源。
 UrmaPlan::~UrmaPlan()
 {
     release_direct_channels();
 }
 
+// 将已分配的工作区切分为各阶段使用的地址。
 void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
 {
     TORCH_CHECK(shared_intermediate <= reserved_shared_intermediate_, "Shared intermediate hidden ",
@@ -415,6 +430,7 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.directUrmaChannels = direct_urma_channels_;
 }
 
+// 在图捕获前触发内核编译和缓存。
 void UrmaPlan::warmup_jit(uint32_t shared_mode)
 {
     Config cfg = base_args_.config;
@@ -422,6 +438,7 @@ void UrmaPlan::warmup_jit(uint32_t shared_mode)
     warmup_mega_moe_urma_jit(cfg, shared_experts_ > 0);
 }
 
+// 校验本次输入并按准备好的计划启动 URMA 前向。
 std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,

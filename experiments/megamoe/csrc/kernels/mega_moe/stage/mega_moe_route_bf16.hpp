@@ -23,6 +23,7 @@ __aicore__ inline void PublishDispatchInput(GM_ADDR input, GM_ADDR sourceTokens,
     MegaMoeImpl::CopyContiguous(routeIndices, rows, uint64_t(m) * topK * sizeof(int32_t), core, cores, scratch);
 }
 
+// 遍历源卡上的有效 token 并应用指定路由操作。
 template <class Visit>
 __aicore__ inline void ForEachSourceToken(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices, uint32_t rows,
                                           uint32_t topK, Visit visit)
@@ -75,6 +76,7 @@ __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>&
     return count;
 }
 
+// 由发送行号生成接收端还原顺序需要的逆映射。
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* rows, __gm__ int32_t* inverse,
                                                                 uint32_t begin, uint32_t end)
 {
@@ -85,6 +87,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void InvertRows(__gm__ int32_t* 
 
 }  // namespace Bf16Route
 
+// 初始化 BF16 分发使用的路由表及行计数。
 __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
                                       GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
                                       uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores)

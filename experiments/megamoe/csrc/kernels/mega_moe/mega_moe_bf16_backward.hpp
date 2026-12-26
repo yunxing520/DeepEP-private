@@ -80,12 +80,14 @@ public:
     static_assert(std::is_same_v<TopkWeightT, bfloat16_t> || std::is_same_v<TopkWeightT, float>,
                   "TopK weights must be BF16 or FP32");
     using QuantOutType = bfloat16_t;
+    // 为 BF16 反向计算绑定工作区和执行参数。
     __aicore__ inline MegaMoeBF16Backward(){};
     __aicore__ inline void Init(GM_ADDR context, GM_ADDR gradY, GM_ADDR topkWeights, GM_ADDR weight1, GM_ADDR weight2,
                                 GM_ADDR gradX, GM_ADDR gradTopkWeights, GM_ADDR gradWeight1, GM_ADDR gradWeight2,
                                 GM_ADDR trainingSavedState, GM_ADDR dispatchOutput, GM_ADDR backwardWorkspace,
                                 MegaMoeBf16TilingData* tilingData);
     __aicore__ inline void Process();
+    // 绑定后处理阶段使用的计时器。
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -103,11 +105,13 @@ private:
     __aicore__ inline void ClearGradWeightPlane(GM_ADDR base, uint64_t planeElements, uint32_t expertIdx);
     __aicore__ inline void DispatchTokensBackward(GM_ADDR dstBase, uint32_t expertIdx);
     using WavePlan = MegaMoeBF16Impl::BackwardWavePlan;
+    // 判断是否采用分阶段的反向波次流水。
     __aicore__ inline bool UseStagedWave(uint32_t ordinal) const
     {
         return MegaMoeBF16Impl::UseBackwardStagedWave(savedGateUpMode_, n_ / 2) && params_.peerRowsGroups == 0U &&
                ordinal < splitExperts_;
     }
+    // 判断重算时是否按行等待激活梯度。
     __aicore__ inline bool UseRecomputeDhpRows(uint32_t ordinal) const
     {
         return ordinal < splitExperts_ && MegaMoeBF16Impl::UseRecomputeDhpRowReady(savedGateUpMode_, n_ / 2);
@@ -123,6 +127,7 @@ private:
     {
         return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDHpReady) + expert * INT_CACHELINE + 2;
     }
+    // 将反向波次切成可以独立推进的片段。
     __aicore__ inline void PrepareWaveChunks()
     {
         if (!UseStagedWave(0) || aivCoreIdx_ >= expertPerRank_) return;
@@ -140,6 +145,7 @@ private:
             }
         }
     }
+    // 按专家接收量和工作区容量生成反向调度计划。
     __aicore__ inline WavePlan MakeWavePlan(uint32_t expert, uint32_t rows, uint32_t precedingTiles) const
     {
         const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
@@ -181,6 +187,7 @@ private:
     template <bool TransW>
     __aicore__ inline void GMM2DWPhase();
 
+    // 确定反向使用的专家计数存储布局。
     __aicore__ inline int64_t TokenPerExpertLayout(int64_t dim0, int64_t dim1, int64_t dim2)
     {
         return dim0 * perRankStridesInTokenPerExpert_ + dim1 * expertPerRank_ + dim2;
@@ -251,6 +258,7 @@ private:
     GM_ADDR gradTopkWeightsGmAddr_{nullptr};
 };
 
+// 从前向保存区和传入梯度建立反向流水的张量视图。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, GM_ADDR gradY, GM_ADDR topkWeights,
                                                               GM_ADDR weight1, GM_ADDR weight2, GM_ADDR gradX,
@@ -330,6 +338,7 @@ __aicore__ inline AscendC::LocalTensor<bfloat16_t> MegaMoeBF16Backward<TopkWeigh
     return AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::VECIN, BW_STAGE_BASE_BYTES, bytes / sizeof(bfloat16_t));
 }
 
+// 划分反向各阶段的缓冲区和同步区域。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::InitStageLayout()
 {
@@ -340,6 +349,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::InitStageLayout()
     dispatchCopyElementsPerPing_ = k_ < cols ? k_ : cols;
 }
 
+// 准备把输入梯度还原为原 token 顺序所需的缓冲区。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBuffInit(TPipe* tPipe)
 {
@@ -349,6 +359,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBuffInit(TPipe
     tPipe->InitBuffer(DataResFp32Buf_, unpermuteBufAlign * 2);
 }
 
+// 为路由权重梯度及其部分和分配缓冲区。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::TopkGradBuffInit(TPipe* tPipe)
 {
@@ -362,6 +373,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::TopkGradBuffInit(TPipe*
     }
 }
 
+// 从保存状态恢复各专家的路由行数。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::RestoreTokenPerExpert()
 {
@@ -380,6 +392,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::RestoreTokenPerExpert()
     }
 }
 
+// 重置专家计数以供下一阶段复用。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ResetTokenPerExpert()
 {
@@ -409,6 +422,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ResetTokenPerExpert()
     WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
+// 复制收到的梯度行到当前专家的输入区。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst,
                                                                                 uint32_t source, uint32_t sourceRow,
@@ -442,6 +456,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     });
 }
 
+// 按波次把上游梯度分发给对应专家。
 template <typename TopkWeightT>
 template <class Prefix>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchWaveTokensBackward(GM_ADDR dstBase, uint32_t expertIdx,
@@ -486,6 +501,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchWaveTokensBackw
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+// 交错推进反向分发和分片就绪通知。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(GM_ADDR dstBase, uint32_t expert,
                                                                                 const WavePlan& plan)
@@ -521,6 +537,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+// 根据前向路由将上游梯度发到目标卡。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchTokensBackward(GM_ADDR dstBase, uint32_t expertIdx)
 {
@@ -590,6 +607,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchTokensBackward(
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+// 切换当前反向分组的矩阵形状与行范围。
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Backward<TopkWeightT>::UpdateGroupParams(uint32_t expertIdx)
 {
@@ -696,6 +714,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWei
     }
 }
 
+// 为当前梯度阶段切换全局张量基址。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16GMMAddrInfo& gmmAddrInfo,
                                                                             uint32_t phase, uint32_t expertIdx,
@@ -735,6 +754,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
     }
 }
 
+// 在整个 EP 组内同步反向阶段的进度。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CrossRankSyncInWorldSize()
 {
@@ -744,6 +764,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CrossRankSyncInWorldSiz
                                  rankId_, worldSize_, {aivCoreIdx_, blockAivNum_});
 }
 
+// 重新计算未保存的 gate 和 up 投影。
 template <typename TopkWeightT>
 template <bool TransW>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
@@ -783,6 +804,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
     }
 }
 
+// 计算第二层对中间激活的梯度。
 template <typename TopkWeightT>
 template <bool TransW, bool GmOutput>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
@@ -927,6 +949,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     }
 }
 
+// 将第一层输出梯度反传到专家输入。
 template <typename TopkWeightT>
 template <bool TransW, bool ExpertReady>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
@@ -1044,6 +1067,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     }
 }
 
+// 累加第一层专家权重梯度。
 template <typename TopkWeightT>
 template <bool TransW>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
@@ -1074,6 +1098,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     }
 }
 
+// 累加第二层专家权重梯度。
 template <typename TopkWeightT>
 template <bool TransW>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
@@ -1103,6 +1128,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
     }
 }
 
+// 将各专家输入梯度归并到原始 token。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
 {
@@ -1209,6 +1235,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceDpPartialBatch(ui
     }
 }
 
+// 批量搬运路由权重梯度到目标行区间。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyTopkGradBatch(uint64_t packedRow, uint64_t remoteRow,
                                                                            uint32_t rank, uint32_t rows,
@@ -1260,6 +1287,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyTopkGradBatch(uint6
     SyncFunc<HardEvent::MTE3_V>();
 }
 
+// 合并路由梯度部分和并送回对应源卡。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad()
 {
@@ -1384,6 +1412,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
     }
 }
 
+// 把回传的路由梯度写回原始 TopK 槽位。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
 {
@@ -1405,6 +1434,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
     }
 }
 
+// 按保存模式串联反向分发、梯度计算和归并。
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process()
 {

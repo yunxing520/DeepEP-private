@@ -13,6 +13,7 @@ struct RouteExpertRange {
     int32_t count;
 };
 
+// 将待建表的专家区间切分给不同工作核。
 __aicore__ inline RouteExpertRange SplitRouteExperts(int32_t experts, int32_t job, int32_t jobs)
 {
     const int32_t base = experts / jobs;

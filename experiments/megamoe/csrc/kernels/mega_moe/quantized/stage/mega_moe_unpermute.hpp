@@ -160,6 +160,7 @@ __aicore__ inline void WaitForSharedExpertResult(const MoeStageCommonConfig& com
     WaitUntilGmFlagEquals(counterAddr, static_cast<int32_t>(gmm2NTilesPerGroup));
 }
 
+// 将共享专家的贡献加到当前 token 的规约结果。
 template <uint32_t Gmm1TileM>
 __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig& common, const Params& params,
                                                       TokenUnpermuteScratch& scratch, int32_t tokenIdx,
@@ -192,6 +193,7 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
     SetFlag<HardEvent::V_MTE2>(event);
 }
 
+// 批量还原 token 顺序并合并路由贡献。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void ProcessTokenUnpermuteBatch(
     const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common, const Params& params,

@@ -15,6 +15,7 @@
 namespace MegaMoeImpl {
 namespace MxQuant {
 
+// 归约每个量化组的最大指数。
 __aicore__ inline void ComputeGroupMaxExp(__ubuf__ bfloat16_t* input, __ubuf__ uint16_t* maxExp, uint32_t dataCount,
                                           uint16_t dataLoopCount)
 {
@@ -46,6 +47,7 @@ __aicore__ inline void ComputeGroupMaxExp(__ubuf__ bfloat16_t* input, __ubuf__ u
     }
 }
 
+// 计算 MX 编码使用的共享指数比例。
 template <typename OutputType>
 __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16_t* outputScale,
                                       __ubuf__ uint16_t* reciprocalScale, uint32_t scaleCount, uint16_t scaleLoopCount)
