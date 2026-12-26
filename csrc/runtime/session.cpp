@@ -183,7 +183,10 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
         if (options.dedicated_peer_qp && first) {
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1U), "aclshmemx_set_qp_num(MegaMoE)");
+            // Dedicated EP16 keeps ordered PUTs on QP0. The two in-flight
+            // stream GET groups alternate between QP1 and QP2.
+            const uint32_t peer_qps = size == 16 ? 3U : 1U;
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, peer_qps), "aclshmemx_set_qp_num(MegaMoE)");
 #ifndef shmem_config_state_t
             check(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, false), "aclshmemx_set_shared_jetty(MegaMoE)");
 #endif
