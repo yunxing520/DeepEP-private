@@ -467,10 +467,12 @@ class SymmBuffer:
     ):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if self.mma_type == "bf16xbf16":
-            from ._bf16 import prepare_plan, validate_buffer_inputs
+            from ._bf16 import _resolve_activation, prepare_plan, validate_buffer_inputs
 
             validate_buffer_inputs(self, bs)
-            return prepare_plan(self, bs, limit, save_type)
+            # prepare(bs) 按默认 SwiGLU 建计划。前向指定其他激活参数时会按新配置重新建计划。
+            activation, beta1, beta2 = _resolve_activation("swiglu", limit)
+            return prepare_plan(self, bs, activation, beta1, beta2, save_type)
         if capturing is None:
             capturing = self._stream_is_capturing()
         if call_backend is None:

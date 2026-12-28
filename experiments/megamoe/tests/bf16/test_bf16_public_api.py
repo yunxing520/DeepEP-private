@@ -28,11 +28,19 @@ def buffer(monkeypatch):
             self.ranks_per_node = ranks_per_node
             plans.append(self)
 
-        def prepare(self, *args):
-            self.spec = args
+        def prepare(self, bs, hidden, intermediate, topk, local_experts, capacity, beta1, mode, fp32, activation, beta2):
+            self.mode = mode
+            self.activation_params = (activation, beta1, beta2)
+            self.fp32 = fp32
 
-        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True):
-            calls.append((p.dtype, mode, self.before, limit))
+        def forward(
+            self, out, x, ids, p, w1, w2, capacity, beta1, mode, capture_timer,
+            save_dispatched_x=True, activation="swiglu", beta2=0.0,
+        ):
+            assert mode == self.mode
+            assert (activation, beta1, beta2) == self.activation_params
+            assert (p.dtype == torch.float32) == self.fp32
+            calls.append((p.dtype, mode, self.before, beta1))
             out.copy_(x)
             return SimpleNamespace(
                 y=out,
@@ -42,8 +50,13 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer):
-            assert mode == self.spec[-2]
+        def backward(
+            self, dy, p, w1, w2, counts, saved, dispatch, capacity, beta1, mode, capture_timer,
+            activation="swiglu", beta2=0.0,
+        ):
+            assert mode == self.mode
+            assert (activation, beta1, beta2) == self.activation_params
+            assert (p.dtype == torch.float32) == self.fp32
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
@@ -163,6 +176,21 @@ def test_queued_graphs_snapshot_plan_dtype_and_save_type(buffer):
         assert p.grad.dtype == p.dtype and torch.equal(x.grad, torch.ones_like(x))
 
 
+def test_queued_graphs_keep_their_activation_parameters(buffer):
+    b, _, plans = buffer
+    _, _, w1, w2 = inputs(b)
+    b._prepare(3)
+    first = call(b, w1, w2, activation="situglu", activation_clamp=(4.0, 25.0))
+    second = call(b, w1, w2, activation="situglu", activation_clamp=(4.0, 0.0))
+    assert [plan.activation_params for plan in plans] == [
+        ("swiglu", 0.0, 0.0),
+        ("situglu", 4.0, 25.0),
+        ("situglu", 4.0, 0.0),
+    ]
+    second.sum().backward()
+    first.sum().backward()
+
+
 def test_external_dispatch_is_bound_per_microbatch(buffer):
     b, _, _ = buffer
     b.save_dispatched_x = False
@@ -259,7 +287,7 @@ def test_inference_is_postweighted_and_rejects_requested_gradient(buffer):
     x, p, w1, w2 = inputs(b, grad=False)
     b.gmm1_save_type = "mxfp8"
     b._prepare(3)
-    assert plans[0].spec[-2] == "none"
+    assert plans[0].mode == "none"
     y = call(b, w1, w2)
     assert len(plans) == 1
     assert calls[-1][1:3] == ("none", False) and not y.requires_grad
