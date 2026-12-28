@@ -5,6 +5,7 @@ The existing ``deep_ep_experimental.megamoe`` API remains available for its
 original FP8 paths.
 """
 
+import os
 import threading
 
 from deep_ep._native import npu_api
@@ -58,7 +59,9 @@ class SymmBuffer:
             check_config(group, *shape, quant_spec, schedule)
         except (TypeError, ValueError, RuntimeError) as failure:
             error = str(failure)
-        signature = (shape, schedule, tuple(vars(s) for s in quant_spec), timeout) if error is None else None
+        # 在申请对称窗口之前对齐全部卡的元数据格式，避免运行期间更换配置。
+        self.variant = os.getenv("DEEPEP_EP16_TRIAL", "base")
+        signature = (shape, schedule, self.variant, tuple(vars(s) for s in quant_spec), timeout) if error is None else None
         collective_check(group, "integer configuration", error, signature)
 
         self.group = group
@@ -84,7 +87,7 @@ class SymmBuffer:
             kernels = UrmaKernels(group_k=group_k)
             # 4. 按最大批量计算对称窗口的字节数，覆盖握手信号、专家前缀表、分发区和回传区。
             # 不同 BS 共用同一窗口，切换批量时仍能按固定边界找到回传区。
-            capacity = symmetric_bytes(rows, hidden, num_experts)
+            capacity = symmetric_bytes(rows, hidden, num_experts, self.variant)
         except Exception as failure:
             error = str(failure)
         # 任一卡分配输入或加载内核失败时，各卡一起退出，避免其余卡进入建链流程后一直等待。

@@ -71,7 +71,7 @@ struct Wire {
     {
         const int stripe = source - (source > receiver);
         // 跳过 16 份整数输入，找到这张卡保存专家行数和缩放系数的起点。
-        return Inbox() + 16 * slots * width + stripe * (slots + 32) * sizeof(int32_t);
+        return Inbox() + 16 * slots * width + stripe * (fieldsPerRow * slots + 32) * sizeof(int32_t);
     }
 
     // 计算 16 张卡的专家总数，作为全局路由表的行跨度。
@@ -89,7 +89,7 @@ struct Wire {
     __aicore__ inline int Return() const
     {
         // 按最大批量预留接收区，这样切换批量时也不会覆盖上一批没用完的回传结果。
-        return Inbox() + 16 * capacitySlots * (width + 4);
+        return Inbox() + 16 * capacitySlots * (width + 4 * fieldsPerRow);
     }
 };
 
@@ -201,7 +201,7 @@ __aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends
     if (w.merged) {
         // 把对方负责的专家边界和行缩放系数一起发过去，让对方先排好接收位置。
         PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, prefixSignal, sequence, w.MetaOffset(w.rank, peer),
-                                                  scales + (first + peer * 32) * 4, (32 + rows) * 4);
+                                                  scales + (fieldsPerRow * first + peer * 32) * 4, (32 + fieldsPerRow * rows) * 4);
     } else {
         const int begin = peer * w.local;
         const int start = begin ? (begin - 1) / 8 * 8 : 0;
@@ -746,7 +746,7 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
 __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int32_t* inverse, __gm__ int32_t* ends,
                                                                       __ubuf__ int32_t* starts,
                                                                       __ubuf__ uint16_t* counts, __gm__ int32_t* scales,
-                                                                      __ubuf__ const int32_t* rowScales, int stripe,
+                                                                      __ubuf__ const int32_t* rowScales, __gm__ const int32_t* weights, int stripe,
                                                                       int slots)
 {
     // 数清本组内每个线程负责的编号，分头统计同一批路由。
@@ -805,34 +805,63 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int
         // 取前面几组专家的累计行数，转换成本组在整批中的起点。
         const int left = Simt::WarpShflSync(before, chunk ? chunk - 1 : 0);
         const int origin = (chunk ? left : 0) + starts[base] - (block ? counts[maxExperts + base] : 0);
-        auto* header = scales + origin + 32 * peer;
+        auto* header = scales + fieldsPerRow * origin + 32 * peer;
         const int column = tid - base;
         if (column < 8) header[column] = column == 7 ? origin : 0;
         header[column + 8] = end;
     }
-    if (tid >= stripe * 4) return;
-    // 同一专家收到多行时按原输入顺序摆放，被屏蔽的位置统一排在最后。
-    const int i = tid / 4;
-    const int key = keys[i];
-    const int sublane = tid % 4;
-    int ordinal = 0;
-#pragma unroll
-    for (int j = 0; j < routeStripe; j += 4) {
-        ordinal += (j + sublane < i) && (keys[j + sublane] == key);
+    if (tid < stripe * 4) {
+        // 同一专家收到多行时按原输入顺序摆放，被屏蔽的位置统一排在最后。
+        const int i = tid / 4;
+        const int key = keys[i];
+        const int sublane = tid % 4;
+        int ordinal = 0;
+    #pragma unroll
+        for (int j = 0; j < routeStripe; j += 4) {
+            ordinal += (j + sublane < i) && (keys[j + sublane] == key);
+        }
+        // 汇合四个线程找到的相同编号，算出当前输入在同一专家中的次序。
+        ordinal += Simt::WarpShflDownSync(ordinal, 2);
+        // 再合并相邻线程的计数，得到当前行在同一专家中的排位。
+        ordinal += Simt::WarpShflDownSync(ordinal, 1);
+        const int bin = key / 32;
+        // 取前面几组专家的累计行数，转换成本组在整批中的起点。
+        const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
+        const int start = (bin ? earlier : 0) + (key == 384 ? first - validBefore : starts[key]);
+        if (!sublane && first + i < slots) {
+            const int row = start + ordinal;
+            inverse[first + i] = row;
+            starts[mapOffset / sizeof(int32_t) + i] = key == 384 ? slots : row;
+            if (key < 384) {
+                // 路由表已经给出了目标行，按相同行序携带 FP32 权重。
+                const int field = fieldsPerRow * row + 32 * (key / 24 + 1);
+                scales[field] = rowScales[(i / 8) * 8];
+                if constexpr (earlyWeight) scales[field + 1] = weights[first + i];
+            }
+        }
     }
-    // 汇合四个线程找到的相同编号，算出当前输入在同一专家中的次序。
-    ordinal += Simt::WarpShflDownSync(ordinal, 2);
-    // 再合并相邻线程的计数，得到当前行在同一专家中的排位。
-    ordinal += Simt::WarpShflDownSync(ordinal, 1);
-    const int bin = key / 32;
-    // 取前面几组专家的累计行数，转换成本组在整批中的起点。
-    const int earlier = Simt::WarpShflSync(before, bin ? bin - 1 : 0);
-    const int start = (bin ? earlier : 0) + (key == 384 ? first - validBefore : starts[key]);
-    if (!sublane && first + i < slots) {
-        const int row = start + ordinal;
-        inverse[first + i] = row;
-        starts[mapOffset / sizeof(int32_t) + i] = key == 384 ? slots : row;
-        if (key < 384) scales[row + 32 * (key / 24 + 1)] = rowScales[(i / 8) * 8];
+    if constexpr (shareInput) {
+        // TopK 的八条路由在同一条带中。找出同卡上最早发起 GET 的专家及其源行。
+        Simt::ThreadBarrier();
+        if (tid < stripe && first + tid < slots && keys[tid] < 384) {
+            const int id = keys[tid];
+            const int peer = id / 24;
+            auto* mapped = starts + mapOffset / sizeof(int32_t);
+            const int row = mapped[tid];
+            int anchor = row;
+            int expert = id % 24;
+#pragma unroll
+            for (int slot = 0; slot < 8; ++slot) {
+                const int j = (tid / 8) * 8 + slot;
+                const int candidate = keys[j] - peer * 24;
+                if (candidate >= pushedExperts && candidate < 24 && mapped[j] < anchor) {
+                    anchor = mapped[j];
+                    expert = candidate;
+                }
+            }
+            // 仅复用一定属于 GET 的行。跨越首批推送边界时仍走原协议。
+            scales[2 * row + 32 * (peer + 1) + 1] = anchor == row ? 0 : (expert << 16) | anchor;
+        }
     }
 }
 
@@ -984,7 +1013,7 @@ template <typename Input>
 __schedmode__(1) __global__ __aicore__
     void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, __gm__ Input* x,
                          __gm__ float* smooth, __gm__ int8_t* packed, __gm__ float* packedScale, int experts, int slots,
-                         int width, __gm__ uint8_t* base, int rank LIQUID_TRACE_PARAM)
+                         int width, __gm__ uint8_t* base, int rank, __gm__ int32_t* weights LIQUID_TRACE_PARAM)
 {
     // 这一步只安排向量核处理数据，矩阵核无需参与。
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -1131,7 +1160,7 @@ __schedmode__(1) __global__ __aicore__
                 // 从专家计数算出目标行，同时填好发往各卡的行边界和缩放系数。
                 Simt::VF_CALL<ScanMergedStripe>(Simt::Dim3{384}, inverse, ends, histogram, counts,
                                                 reinterpret_cast<__gm__ int32_t*>(packedScale),
-                                                reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset), stripe, slots);
+                                                reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset), weights, stripe, slots);
             } else if (stripe == 32) {
                 // 本核负责 32 个路由位置，给每个位置算出按专家排列后的行号。
                 Simt::VF_CALL<RouteLarge<32>>(Simt::Dim3{threads}, ids, inverse, ends, histogram,
@@ -1259,17 +1288,17 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
 {
     // 输入是浮点数，把按通道调整、逐行量化和按专家打包放在同一次任务中。
     LiquidRoutePack<bfloat16_t><<<blocks, nullptr, stream>>>(ids, inverse, ends, x, smooth, packed, packedScale,
-                                                             experts, slots, width, nullptr, 0 LIQUID_TRACE_ARG);
+                                                             experts, slots, width, nullptr, 0, nullptr LIQUID_TRACE_ARG);
 }
 
 // 已经量化的输入走这个入口，沿用每行的比例。指定共享区时，打包过程中还会发送首批数据。
 extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, int8_t* x,
                                        float* scales, int8_t* packed, float* packedScale, int experts, int slots,
-                                       int width, uint8_t* base, int rank LIQUID_TRACE_HOST_PARAM)
+                                       int width, uint8_t* base, int rank, int32_t* weights LIQUID_TRACE_HOST_PARAM)
 {
     // 输入已经量化，直接按专家打包。传入跨卡共享区时还会发出首批数据。
     LiquidRoutePack<int8_t><<<blocks, nullptr, stream>>>(ids, inverse, ends, x, scales, packed, packedScale, experts,
-                                                         slots, width, base, rank LIQUID_TRACE_ARG);
+                                                         slots, width, base, rank, weights LIQUID_TRACE_ARG);
 }
 
 }  // namespace row_quant
@@ -1287,7 +1316,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     const int lane = Simt::GetThreadIdx<0>() % 32;
     const int experts = local * 16;
     const int base = rank * local;
-    const int stride = merged ? slots + 32 : experts;
+    const int stride = merged ? fieldsPerRow * slots + 32 : experts;
     // 按线程组分配专家和来源卡的组合，让各组可以一起建表。
     for (int pair = writer * 8 + Simt::GetThreadIdx<0>() / 32; pair < local * 16; pair += writers * 8) {
         // 把同一个热门专家的 16 个来源分给多个核，避免某一个核独自搬完全部行。
@@ -1394,9 +1423,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
                 route |= pullBit;
             }
             if (merged) {
-                const int field = (src - (src > rank)) * stride + first - sendBase + i;
-                dstS[target] = src == rank ? localS[first + i + 32 * (rank + 1)] : wireS[field];
+                const int field = (src - (src > rank)) * stride + fieldsPerRow * (first - sendBase + i);
+                const int own = fieldsPerRow * (first + i) + 32 * (rank + 1);
+                dstS[target] = src == rank ? localS[own] : wireS[field];
+                // 中间激活的行比例和路由权重各用一段，与 FC2 输出行一一对应。
+                if constexpr (earlyWeight)
+                    dstS[2 * maxRoutes + target] = src == rank ? localS[own + 1] : wireS[field + 1];
             }
+            if (localReturn && src == rank) route |= localBit;
             index[target] = route;
             expertId[target] = e;
         }
@@ -1527,7 +1561,7 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
                 const int mapped = route & routeMask;
                 const int peer = mapped / w.slots;
                 const bool local = peer == w.rank;
-                const int run = (route & ~pullBit) >> routeBits;
+                const int run = (route & ~(pullBit | localBit)) >> routeBits;
                 const bool pull = route & pullBit;
                 const int count = run < stop - row ? run : stop - row;
                 const uint32_t bit = 1U << peer;
@@ -1904,18 +1938,19 @@ struct ReturnRows {
 
 // 一条输入需要存八行整数、八个缩放系数和八个路由权重。
 constexpr int metaBytes = 9 * 32;
+constexpr int contributionBytes = localReturn ? 2 : 1;
 
 // 按原来选择专家的顺序，取回这一段结果和配套的比例。本卡算出的部分直接从本地读。
 __aicore__ inline int FetchContributions(const ReturnRows& src, int token, LocalTensor<int8_t> codes, int first,
                                          int last, __ubuf__ const int32_t* rows)
 {
     // 将整数行后面的空间按浮点数使用，存放缩放系数和模型给出的权重。
-    auto meta = codes[8 * src.length].ReinterpretCast<float>();
+    auto meta = codes[8 * contributionBytes * src.length].ReinterpretCast<float>();
     GlobalTensor<float> weights;
     // 从当前输入对应的八个权重开始读，防止和下一行混用。
     weights.SetGlobalBuffer(src.weights + token * 8);
     // 一次取出该输入选中的 8 个专家各占多大权重，所有输出通道共用。
-    DataCopy(meta[64], weights, 8);
+    if constexpr (!earlyWeight) DataCopy(meta[64], weights, 8);
     int active = 0;
     for (int s = first; s < last; ++s) {
         const int j = rows ? rows[s] : src.inverse[token * 8 + s];
@@ -1925,13 +1960,20 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
         GlobalTensor<int8_t> data;
         GlobalTensor<float> scale;
         // 本地专家直接取计算结果，远端专家从收件区取同一行的对应列。
+        if (localReturn && local) {
+            // 用高八位记录本卡 BF16 槽位，低八位仍表示有效性。
+            data.SetGlobalBuffer(src.localQ + (maxRoutes + 2 * (row % maxPeerRows)) * src.width);
+            DataCopy(codes[2 * s * src.length], data, 2 * src.length);
+            active |= 257 << s;
+            continue;
+        }
         data.SetGlobalBuffer((local ? src.localQ : src.remoteQ) + row * src.width + src.column);
         // 按相同来源和行号找到还原这些数所需的缩放系数。
         scale.SetGlobalBuffer((local ? src.localScale : src.remoteScale) + row);
         // 这段数据只经过一次，直接搬运可以给反复使用的内容腾出缓存。
         if (rows) data.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         // 只读本核要处理的那部分输出通道，放在该专家对应的位置。
-        DataCopy(codes[s * src.length], data, src.length);
+        DataCopy(codes[s * contributionBytes * src.length], data, src.length);
         // 取回这一行的缩放系数，用于把整数恢复成实际数值。
         DataCopyPad(meta[s * 8], scale, {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
         active |= 1 << s;
@@ -1953,6 +1995,61 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
 
 #ifdef __DAV_C310_VEC__
 // 先按比例还原专家输出，再按模型精度舍入，最后乘路由权重。把两个乘法合起来会改变舍入结果。
+// 同一行可能同时命中多个本卡专家，每次处理一个槽位，保证加法顺序固定。
+template <bool own>
+__simd_vf__ inline void AddContribution(__ubuf__ int8_t* data, __ubuf__ float* meta, __ubuf__ float* sums,
+                                       __ubuf__ bfloat16_t* output, int slot, int width, bool valid, bool start, bool finish)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> factor, weight;
+    if (!own && valid) LoadAlign<float, LoadDist::DIST_BRC_B32>(factor, meta + 8 * slot);
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, meta + 64 + slot);
+    RegTensor<uint32_t> exponent;
+    Duplicate(exponent, 0x4b000080U);
+    for (uint16_t v = 0; v < width / 64; ++v) {
+        RegTensor<float> value, sum;
+        if (!valid) Duplicate(value, 0.0f);
+        else if constexpr (own) {
+            RegTensor<bfloat16_t> raw;
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(
+                raw, reinterpret_cast<__ubuf__ bfloat16_t*>(data) + v * 64);
+            Cast<float, bfloat16_t, row_quant::fromBf16>(value, raw, mask);
+        } else {
+            RegTensor<int8_t> packed;
+            RegTensor<uint32_t> decoded;
+            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, data + v * 64);
+            Xor(decoded, reinterpret_cast<RegTensor<uint32_t>&>(packed), exponent, mask);
+            Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
+            Mul(value, value, factor, mask);
+            row_quant::RoundBF16(value, mask);
+        }
+        if (valid) Mul(value, value, weight, mask);
+        if (start) Duplicate(sum, 0.0f);
+        else LoadAlign(sum, sums + v * 64);
+        Add(sum, sum, value, mask);
+        if (finish) {
+            RegTensor<bfloat16_t> rounded;
+            Cast<bfloat16_t, float, row_quant::toBf16>(rounded, sum, mask);
+            StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(output + v * 64, rounded, mask);
+        } else {
+            StoreAlign(sums + v * 64, sum, mask);
+        }
+    }
+}
+
+__aicore__ inline void CombineMixed(__ubuf__ int8_t* data, __ubuf__ bfloat16_t* output, int active,
+                                   int width, __ubuf__ float* sums, int first, int last)
+{
+    auto* meta = reinterpret_cast<__ubuf__ float*>(data + 16 * width);
+    for (int s = first; s < last; ++s) {
+        auto* row = data + 2 * s * width;
+        if (active & (256 << s)) AddContribution<true>(row, meta, sums, output, s, width, active & (1 << s), s == 0, s == 7);
+        else AddContribution<false>(row, meta, sums, output, s, width, active & (1 << s), s == 0, s == 7);
+        PipeBarrier<PIPE_V>();
+    }
+}
+
 template <bool masked, int first = 0, int last = 8>
 __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width,
                                    __ubuf__ float* partial = nullptr)
@@ -1960,7 +2057,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
     using namespace AscendC::Reg;
     // 同一组浮点通道都需要参加计算，先把它们全部选中。
     auto mask = CreateMask<float, MaskPattern::ALL>();
-    auto* meta = reinterpret_cast<__ubuf__ float*>(codes + 8 * width);
+    auto* meta = reinterpret_cast<__ubuf__ float*>(codes + 8 * contributionBytes * width);
     RegTensor<float> scales[8], weights[8];
 #pragma unroll
     for (int s = first; s < last; ++s) {
@@ -1968,7 +2065,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
         // 让这一组通道共用同一个行缩放系数，便于还原整数值。
         LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
         // 取出模型为这个专家给出的权重，后面用它计算该专家占多少。
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
+        if constexpr (!earlyWeight) LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
     }
     // 将一个带符号字节还原成浮点数时，先给它加上可精确表示的固定偏移，再把偏移减掉。
     RegTensor<uint32_t> exponent;
@@ -1989,18 +2086,13 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
             RegTensor<uint32_t> decoded;
             RegTensor<float> value;
             // 一次读入该专家 64 个通道的整数结果，并为每个数留出计算空间。
-            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, codes + s * width + v * 64);
-            // 翻转符号位并补上固定高位，方便下一步直接得到浮点数。
+            auto* row = codes + s * contributionBytes * width;
+            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(packed, row + v * 64);
             Xor(decoded, reinterpret_cast<RegTensor<uint32_t>&>(packed), exponent, mask);
-            // 减去刚才引入的固定偏移，恢复原来的正负整数值。
             Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
-            // 乘上这一行的缩放系数，恢复专家输出的数值范围。
             Mul(value, value, scales[s], mask);
-            // 先按模型约定舍入到 BF16 精度，保证随后加权的数值与参考结果一致。
             row_quant::RoundBF16(value, mask);
-            // 乘以模型分给这个专家的权重，得到它对最终结果的贡献。
-            Mul(value, value, weights[s], mask);
-            // 按原始路由顺序把这一项加到总和中，避免到达顺序改变舍入结果。
+            if constexpr (!earlyWeight) Mul(value, value, weights[s], mask);
             Add(sum, sum, value, mask);
         }
         if constexpr (last == 8) {
@@ -2090,8 +2182,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
     constexpr int mapBytes = maxTokens * 8 * sizeof(int32_t);
     constexpr int partials = 2 * mapBytes + 16 * 32;
     constexpr int arena = partials + maxTokens * width * sizeof(float);
-    constexpr int bankBytes = 10 * width + 512;
-    constexpr int banks = 2;
+    constexpr int bankBytes = (8 * contributionBytes + 2) * width + 512;
+    constexpr int banks = localReturn ? 1 : 2;
     static_assert(arena + banks * bankBytes <= 248 * 1024);
     GlobalTensor<bfloat16_t> dst;
     // 把最终的加权结果直接写到调用方提供的输出张量。
@@ -2169,6 +2261,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
 #endif
     // 标记求和所需的专家编号和位置表已经准备好。
     LIQUID_TRACE_MARK(2);
+    // 每个发送队列只确认一次。没有可做的规约时，利用等待时间处理发送确认。
+    bool drainPending = owner < 15;
     if (rowFrontier) {
         // 只检查仍有输入依赖的来源卡。已到齐的行可以先算，部分到齐的行可以先保存前几项的和。
         uint32_t pendingPeers[maxTokens] = {};
@@ -2274,7 +2368,15 @@ extern "C" __schedmode__(1) __global__ __aicore__
                     else if (prefixEnabled && !waitingForPrefix && !(savedPrefixes & tokenBit))
                         readyPrefixes |= tokenBit;
                 }
-                if (!(ready | readyPrefixes)) continue;
+                if (!(ready | readyPrefixes)) {
+#ifdef DEEPEP_EP16_QUIET
+                    if (drainPending) {
+                        MegaMoeUrma::Quiet(sender.peer);
+                        drainPending = false;
+                    }
+#endif
+                    continue;
+                }
             }
             const bool complete = ready != 0;
             const uint32_t candidates = complete ? ready : readyPrefixes;
@@ -2300,9 +2402,9 @@ extern "C" __schedmode__(1) __global__ __aicore__
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             // 留出最多八份专家结果和相应系数的空间。
-            LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
+            LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * contributionBytes * width + metaBytes);
             // 给当前行的最终结果单独留出位置，让输入和输出能同时搬运。
-            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
+            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * contributionBytes * width + 512, width);
             // 先确认上一次求和已用完这块输入空间，才能装入下一行。
             WaitFlag<HardEvent::V_MTE2>(bank);
             // 已经算过的部分直接跳过，只读从上次停下的位置到目前已就绪的专家。
@@ -2316,7 +2418,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
             auto* sum = partial + i * width;
             if (!complete) {
                 // 后几个专家还没返回，先按顺序累加前几项，并保留高精度的部分和。
-                CombineRow<false, 0, earlySlots>(q, nullptr, mask, width, sum);
+                if constexpr (localReturn)
+                    CombineMixed(q, nullptr, mask, width, sum, 0, earlySlots);
+                else
+                    CombineRow<false, 0, earlySlots>(q, nullptr, mask, width, sum);
                 // 本次计算已用完输入，允许下一次读取覆盖原来的位置。
                 SetFlag<HardEvent::V_MTE2>(bank);
                 savedPrefixes |= bit;
@@ -2330,7 +2435,9 @@ extern "C" __schedmode__(1) __global__ __aicore__
             WaitFlag<HardEvent::MTE3_V>(bank);
             // 指向本次求和的输出位置，避免覆盖前面保留的部分和。
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            if (cut) {
+            if constexpr (localReturn) {
+                CombineMixed(q, yRow, mask, width, sum, cut, 8);
+            } else if (cut) {
                 // 确认前面保存的部分和已经写完，再从它继续加。
                 PipeBarrier<PIPE_V>();
                 // 从先前存下的部分和继续加上剩下的专家结果。
@@ -2375,7 +2482,7 @@ extern "C" __schedmode__(1) __global__ __aicore__
         // 标记收到对方最后一条通知的时刻。
         LIQUID_TRACE_MARK(11);
         // 本卡已能完成求和，此时再确认发给对方的所有数据都已写完。
-        if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
+        if (drainPending) MegaMoeUrma::Quiet(sender.peer);
         // 标记本卡向对方发送的请求全部完成。
         LIQUID_TRACE_MARK(8);
         return;
@@ -2448,6 +2555,12 @@ extern "C" __schedmode__(1) __global__ __aicore__
                     // 取出这张卡应当返回的轮次，排除上轮还留在原位置的通知。
                     const uint64_t sequence = epochs.GetValue(peer * epochStride);
                     // 等这张卡发回本轮结果，确认一次后其他行也能直接使用。
+#ifdef DEEPEP_EP16_QUIET
+                    if (drainPending && !SourceReady(base, peer, returnSignal)) {
+                        MegaMoeUrma::Quiet(sender.peer);
+                        drainPending = false;
+                    }
+#endif
                     MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
                     missing &= missing - 1;
                 }
@@ -2465,9 +2578,9 @@ extern "C" __schedmode__(1) __global__ __aicore__
             const int bank = issued++ % banks;
             const int addr = arena + bank * bankBytes;
             // 留出最多八份专家结果和相应系数的空间。
-            LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * width + metaBytes);
+            LocalTensor<int8_t> codes(TPosition::VECCALC, addr, 8 * contributionBytes * width + metaBytes);
             // 给当前行的最终结果单独留出位置，让输入和输出能同时搬运。
-            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * width + 512, width);
+            LocalTensor<bfloat16_t> out(TPosition::VECCALC, addr + 8 * contributionBytes * width + 512, width);
             // 等上一条输入的计算结束再用这块空间接收新结果。
             WaitFlag<HardEvent::V_MTE2>(bank);
             // 根据上一轮算到的位置，只取当前还需要的专家结果。
@@ -2481,7 +2594,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
             auto* row = partial + i * width;
             if (!phase) {
                 // 先加前几项，把部分和留在片上，等后面的专家结果到齐。
-                CombineRow<false, 0, prefixSlots>(q, nullptr, current, width, row);
+                if constexpr (localReturn)
+                    CombineMixed(q, nullptr, current, width, row, 0, prefixSlots);
+                else
+                    CombineRow<false, 0, prefixSlots>(q, nullptr, current, width, row);
                 // 本次计算已用完输入，允许下一次读取覆盖原来的位置。
                 SetFlag<HardEvent::V_MTE2>(bank);
                 continue;
@@ -2490,7 +2606,9 @@ extern "C" __schedmode__(1) __global__ __aicore__
             WaitFlag<HardEvent::MTE3_V>(bank);
             // 指向本次求和的输出位置，避免覆盖前面保留的部分和。
             auto* yRow = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            if (cut) {
+            if constexpr (localReturn) {
+                CombineMixed(q, yRow, current, width, row, cut, 8);
+            } else if (cut) {
                 // 读出先前的部分和，按原顺序加上剩余专家的结果。
                 CombineRow<false, prefixSlots, 8>(q, yRow, current, width, row);
             } else if (current == 255) {
@@ -2533,7 +2651,7 @@ extern "C" __schedmode__(1) __global__ __aicore__
     // 标记收到对方最后一条通知的时刻。
     LIQUID_TRACE_MARK(11);
     // 在本地求和之后收尾，确认发往对方的写入全部完成。
-    if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
+    if (drainPending) MegaMoeUrma::Quiet(sender.peer);
     // 标记本卡向对方发送的请求全部完成。
     LIQUID_TRACE_MARK(8);
 #endif
@@ -2832,9 +2950,60 @@ __aicore__ inline uint32_t ReadQp(int group, bool split)
     return split ? 1 + ((group - 1) & 1) : MegaMoeUrma::kCommunicationQp;
 }
 
+// 每个通信核只跟踪自己负责的来源卡。容量用尽时回退到连续读取。
+struct SharedRows {
+    static constexpr int capacity = shareInput ? 64 : 1;
+    uint32_t copies[capacity];
+    int size = 0;
+
+    __aicore__ inline void Fetch(__gm__ uint8_t* dst, __gm__ uint8_t* src, int count, int width,
+                                int peer, uint32_t qp, int rank, int first, int row,
+                                __gm__ int32_t* table, __gm__ int32_t* rowEnds)
+    {
+        int begin = 0;
+        const int offset = rank ? ReadGmBypassDCache(table - 1) : 0;
+        for (int i = 0; i < count && size < capacity; ++i) {
+            const int id = ReadGmBypassDCache(table + 24 + 2 * (first + i - offset) + 1);
+            if (!id) continue;
+            const int e = id >> 16;
+            const int anchor = ReadGmBypassDCache(rowEnds + 16 * e + peer) -
+                               ReadGmBypassDCache(table + e) + (id & routeMask);
+            if (anchor < 0 || anchor >= row + i) continue;
+            if (i > begin) {
+                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+                    dst + begin * width, src + begin * width, nullptr, (i - begin) * width, peer, qp, 0U);
+            }
+            copies[size++] = (static_cast<uint32_t>(anchor) << 16) | (row + i);
+            begin = i + 1;
+        }
+        if (count > begin) {
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+                dst + begin * width, src + begin * width, nullptr, (count - begin) * width, peer, qp, 0U);
+        }
+    }
+
+    // 同源的首份输入已通过 quiet 确认可读。只复制激活，保留各专家自己的行号和路由权重。
+    __aicore__ inline void Restore(__gm__ int8_t* x, int width)
+    {
+        if (!size) return;
+        GlobalTensor<int8_t> rows;
+        rows.SetGlobalBuffer(x);
+        LocalTensor<int8_t> buffer(TPosition::VECCALC, 0, width);
+        for (int i = 0; i < size; ++i) {
+            DataCopy(buffer, rows[(copies[i] >> 16) * width], width);
+            SetFlag<HardEvent::MTE2_MTE3>(0);
+            WaitFlag<HardEvent::MTE2_MTE3>(0);
+            DataCopy(rows[(copies[i] & routeMask) * width], buffer, width);
+            SetFlag<HardEvent::MTE3_MTE2>(0);
+            WaitFlag<HardEvent::MTE3_MTE2>(0);
+        }
+        size = 0;
+    }
+};
+
 // 每个专家在各张卡上的行范围已经算好。负责这张卡的核按表取数，随后由同一个核确认读取结束。
 __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x, int group, int worker,
-                                     bool stream LIQUID_TRACE_PARAM)
+                                     bool stream, SharedRows* shared LIQUID_TRACE_PARAM)
 {
     // 选出负责这组读取的通信队列，尽量让相邻两组可以各自推进。
     const uint32_t qp = ReadQp(group, stream && w.splitReads);
@@ -2882,8 +3051,12 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
         auto* dst = output + row * w.width;
         auto* src = input + first * w.width;
         // 直接请通信设备把对方的连续输入读到第一层计算位置，当前核继续安排后面的专家。
-        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(dst, src, nullptr, count * w.width,
+        if (shareInput && shared) {
+            shared->Fetch(dst, src, count, w.width, peer, qp, w.rank, first, row, table, rowEnds);
+        } else {
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(dst, src, nullptr, count * w.width,
                                                                                 peer, qp, 0U);
+        }
         first = next;
     }
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2894,7 +3067,7 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
 
 // 只取下一批第一层需要的行。用来源卡和本地的两组行边界就能找到它们，无需再扫描全部专家编号。
 __aicore__ inline void PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x, __gm__ int64_t* ends,
-                                    int begin, int end, int slot, int worker LIQUID_TRACE_PARAM)
+                                    int begin, int end, int slot, int worker, SharedRows* shared LIQUID_TRACE_PARAM)
 {
     constexpr int qp = MegaMoeUrma::kCommunicationQp;
     // 找到当前来源卡发来的行边界表，它决定每个专家的数据从哪里取。
@@ -2933,8 +3106,12 @@ __aicore__ inline void PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm
                 auto* dst = output + lower * w.width;
                 auto* src = input + (first + lower - start) * w.width;
                 // 只读本批第一层确实要用的那几行，让剩余输入稍后再传。
-                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+                if (shareInput && shared) {
+                    shared->Fetch(dst, src, upper - lower, w.width, peer, qp, w.rank, first + lower - start, lower, table, rowEnds);
+                } else {
+                    aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
                     dst, src, nullptr, (upper - lower) * w.width, peer, qp, 0U);
+                }
             }
         }
         if (end <= ends[expert]) break;
@@ -3072,7 +3249,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
     for (int step = 0; step < streamExperts + streamLead; ++step) {
         if (w.splitReads && worker < 15 && nextSubmit < readGroups && step == postAt[nextSubmit]) {
             // 在当前专家计算期间就开始取下一组输入，用计算时间覆盖传输。
-            PrefetchGroup(base, w, peer, x, nextSubmit, worker, true LIQUID_TRACE_ARG);
+            PrefetchGroup(base, w, peer, x, nextSubmit, worker, true, nullptr LIQUID_TRACE_ARG);
             ++nextSubmit;
         }
         if (nextRead < readGroups && step == releaseAt[nextRead]) {
@@ -3081,7 +3258,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             ++nextRead;
             if (!w.splitReads && worker < 15 && nextRead < readGroups)
                 // 只有一条队列时，等上一组读完再发起下一组，避免连后面的数据也一起等。
-                PrefetchGroup(base, w, peer, x, nextRead, worker, true LIQUID_TRACE_ARG);
+                PrefetchGroup(base, w, peer, x, nextRead, worker, true, nullptr LIQUID_TRACE_ARG);
         }
         const int upcoming = step + 3;
         if (worker < peerOwners && upcoming >= streamLead && upcoming < streamExperts)
@@ -3283,6 +3460,7 @@ __schedmode__(1) __global__ __aicore__
                                  static_cast<uint32_t>(k),
                                  static_cast<uint32_t>(k),
                                  static_cast<uint32_t>(column)};
+                if constexpr (fixUp) local.channelParams = channels;
                 uint32_t pos = 0;
 #ifdef DEEPEP_LIQUID_TRACE
                 auto* mark =
@@ -3573,6 +3751,7 @@ __schedmode__(1) __global__ __aicore__
             }
         }
 #endif
+        SharedRows shared;
         int submittedGroup = 0;
         int settledGroup = 0;
         // 根据本波结束行确定必须完成的最末 GET 组，已由推送覆盖的前缀无需拉取。
@@ -3587,7 +3766,7 @@ __schedmode__(1) __global__ __aicore__
             if (required > submittedGroup && !submittedGroup) WaitSource(base, owner, headSignal);
             for (; submittedGroup < required;)
                 // 从上一组结束的位置接着发起读取，直到补齐本轮需要的组。
-                PrefetchGroup(base, w, owner, x, ++submittedGroup, worker, false LIQUID_TRACE_ARG);
+                PrefetchGroup(base, w, owner, x, ++submittedGroup, worker, false, &shared LIQUID_TRACE_ARG);
         };
         // 同一张卡的补发和后续读取由同一个核按顺序提交。
         if (demandReads && !exact) {
@@ -3603,7 +3782,7 @@ __schedmode__(1) __global__ __aicore__
             // 开始取下一组之前，先核对远端输入和比例属于本轮。
             WaitSource(base, owner, headSignal);
             // 提前发起第一组远端读取，让它和首批专家计算同时进行。
-            PrefetchGroup(base, w, owner, x, 1, worker, true LIQUID_TRACE_ARG);
+            PrefetchGroup(base, w, owner, x, 1, worker, true, nullptr LIQUID_TRACE_ARG);
         }
         if (stream) {
 #ifdef DEEPEP_LIQUID_TRACE
@@ -3665,7 +3844,7 @@ __schedmode__(1) __global__ __aicore__
                     WaitSource(base, owner, headSignal);
                 }
                 // 根据本批起止行精确取数，避免为了算其中几行而提前读完整个专家。
-                PrefetchRows(base, w, owner, x, ends, from, end, cut + 1, worker LIQUID_TRACE_ARG);
+                PrefetchRows(base, w, owner, x, ends, from, end, cut + 1, worker, &shared LIQUID_TRACE_ARG);
             }
             int signal = tailSignal;
             if (end <= headRows)
@@ -3698,6 +3877,7 @@ __schedmode__(1) __global__ __aicore__
                 // 等本卡向该来源发起的读取结束，保证对应行已经写到计算区。
                 MegaMoeUrma::Quiet(owner);
                 settledGroup = submittedGroup;
+                if constexpr (shareInput) shared.Restore(x, w.width);
                 // 把刚才核对的进度交给负责发布消息的单元，确保它按顺序通知其他核。
                 SetFlag<HardEvent::S_MTE3>(0);
                 // 将输入就绪通知排在读取确认之后。
@@ -3946,6 +4126,8 @@ __schedmode__(1) __global__ __aicore__
                       static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k),
                       static_cast<uint32_t>(worker)};
+    if constexpr (fixUp) up.channelParams = channels;
+    if constexpr (fixDown) reduce.channelParams = downChannels;
     uint32_t sequence = 0;
     if (stream) {
         // 按专家交错计算两层，前一个专家可以算第二层时就穿插执行。
