@@ -274,7 +274,11 @@ class SymmBuffer:
             urma_clos,
         )
         if integer_mode and error is None:
-            config += (schedule, tuple(vars(spec) for spec in quant_spec))
+            import os
+
+            # 路由权重随行发送时，所有卡需在分配对称区之前选定相同的报文格式。
+            self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "0") if schedule == "static" else "0"
+            config += (schedule, tuple(vars(spec) for spec in quant_spec), self.ep16_fixpipe)
         collective_check(group, "configuration", error, config)
         ext = None if integer_mode else _extension()
         mte_symm_bytes = 0
@@ -402,7 +406,7 @@ class SymmBuffer:
                     from .int4_urma import UrmaKernels, symmetric_bytes
 
                     kernels = UrmaKernels(fused=schedule == "static", group_k=quant_spec[0].group_k)
-                    capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts)
+                    capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts, self.ep16_fixpipe == "joint")
                 else:
                     runtime = EagerRuntime(npu_api().current_stream(self._device), schedule, quant_spec[0].group_k)
             except Exception as failure:

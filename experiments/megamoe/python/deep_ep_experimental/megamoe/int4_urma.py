@@ -12,9 +12,11 @@ PACKET_MAX_BS = 16
 
 
 # 根据容量、隐藏维和专家数计算各卡必须一致的收发窗口大小。
-def symmetric_bytes(capacity, hidden, experts):
+def symmetric_bytes(capacity, hidden, experts, route_weights=False):
     # Handshake slots, source prefixes, 16 dispatch segments and one return segment.
     size = 4096 + 16 * experts * 4 + 17 * capacity * 8 * (hidden + 4)
+    if route_weights:
+        size += 16 * capacity * 8 * 4
     # Direct short returns align the FP32 scale and next W4A8 packet independently.
     if hidden == 3840 and experts == 384:
         size += 28 * min(capacity, PACKET_MAX_BS) * 8
@@ -27,8 +29,8 @@ class UrmaKernels(LiquidKernels):
     packet_batch_sizes = range(1, PACKET_MAX_BS + 1)
 
     # 绑定 URMA 通信及融合前向入口，使 Python 按设备库的参数约定发起调用。
-    def __init__(self, *, fused=False, trace=False, group_k=256):
-        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k)
+    def __init__(self, *, fused=False, trace=False, group_k=256, fixpipe=False):
+        super().__init__(urma=True, fused=fused, trace=trace, group_k=group_k, fixpipe=fixpipe)
         for func, pointers, integers in (
             (self.lib.liquid_barrier, 2, 1),
             (self.lib.liquid_send, 5, 6),
@@ -51,7 +53,7 @@ class UrmaKernels(LiquidKernels):
             self.lib.liquid_route.restype = None
             self.lib.liquid_route_pack.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3
             self.lib.liquid_route_pack.restype = None
-            self.lib.liquid_route_pack_int8.argtypes = [*self.lib.liquid_route_pack.argtypes, ctypes.c_void_p, ctypes.c_int]
+            self.lib.liquid_route_pack_int8.argtypes = [*self.lib.liquid_route_pack.argtypes, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
             self.lib.liquid_route_pack_int8.restype = None
             self.lib.liquid_pack_dispatch.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3
             self.lib.liquid_pack_dispatch.restype = None
@@ -91,6 +93,9 @@ class UrmaPlan:
         # Fifteen peer headers (32 words each) share the sixteenth scale stripe.
         self.hybrid = (self.kernels.fused and bs * 8 >= 15 * 32 and self.local == 24 and
                        os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic")
+        # 仅在明确选用 FP16 中间结果时加载对应的库，普通库仍处理其他输入和批量。
+        self.fixpipe = buf.ep16_fixpipe if self.hybrid and buf.ep16_fixpipe in ("1", "joint") else None
+        self.fixpipe_kernels = {}
         self.small = bs in SMALL_BATCHES
         if self.kernels.fused:
             self.small = bs * 8 <= self.kernels.lib.liquid_standalone_slots(self.local)
@@ -159,6 +164,15 @@ class UrmaPlan:
         # All ranks must use the same wire layout even when callers use
         # different index widths. Preflight bounds the IDs to [-1, 383].
         send_in_pack = self.hybrid and not fuse_smooth
+        use_fixpipe = self.fixpipe and send_in_pack and weights.w1.spec.group_k == 64
+        weighted = use_fixpipe and self.fixpipe == "joint"
+        if use_fixpipe:
+            trace = timer is not None
+            if trace not in self.fixpipe_kernels:
+                self.fixpipe_kernels[trace] = UrmaKernels(fused=True, trace=trace, group_k=64, fixpipe=self.fixpipe)
+            lib = self.fixpipe_kernels[trace].lib
+        up_scales = weights.w1.fixpipe_scales if use_fixpipe else weights.w1.scales
+        down_scales = weights.w2.fixpipe_scales if use_fixpipe else weights.w2.scales
         if send_in_pack:
             ids = ids.int()
         route_pack = kernels.fused and ids.element_size() == 4
@@ -191,13 +205,13 @@ class UrmaPlan:
             # Each peer's scale slice starts with a 32-word route header.
             if send_in_pack:
                 dispatch_q = self.base + 4096 + 16 * experts * 4 + rank * slots * width
-                packed = None, scales.new_empty(slots + 16 * 32)
+                packed = None, scales.new_empty((2 if weighted else 1) * slots + 16 * 32)
             else:
                 packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
                 dispatch_q = packed[0].data_ptr()
             if route_pack:
                 pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
-                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
+                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank, buf.topk_weights.data_ptr())
                 pack(
                     torch.npu.current_stream(self.device).npu_stream, ids.data_ptr(), inverse.data_ptr(), ends.data_ptr(),
                     data.data_ptr(), scales.data_ptr(), dispatch_q, packed[1].data_ptr(),
@@ -256,7 +270,13 @@ class UrmaPlan:
             # Only the short MIX needs a GM counter for activation readiness.
             completion = index.new_empty((1, 32)) if gather_in_map else None
             rx_q = torch.empty((rows, width), dtype=torch.int8, device=self.device)
-            rx_s = packed[1].new_empty(rows)
+            if weighted:
+                # 行号使用 16 位编码，三段分别存放输入比例、中间比例与路由权重。
+                max_routes = 1 << 16
+                storage = packed[1].new_empty(3 * max_routes)
+                rx_s = storage[:rows]
+            else:
+                rx_s = packed[1].new_empty(rows)
         if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         stats_ptr = None if stats is None else stats.data_ptr()
@@ -271,24 +291,24 @@ class UrmaPlan:
             tx = torch.empty_like(rx_q), torch.empty_like(rx_s)
             intermediate = buf.intermediate_hidden
             qa = rx_q.new_empty((rows, intermediate))
-            sa = torch.empty_like(rx_s)
+            sa = storage[max_routes:max_routes + rows] if weighted else torch.empty_like(rx_s)
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream, rx_q.data_ptr(), weights.w1.tiles.data_ptr(),
-                weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), weights.w1.scales.data_ptr(),
+                weights.w1.params.data_ptr(), groups.data_ptr(), dot.data_ptr(), up_scales.data_ptr(),
                 rx_s.data_ptr(), row_experts.data_ptr(), weights.w2.smooth.data_ptr(), qa.data_ptr(), sa.data_ptr(),
                 completion.data_ptr() if gather_in_map else stats_ptr, self.base, ends.data_ptr(),
                 dispatch_q, packed[1].data_ptr(),
                 tx[0].data_ptr(), tx[1].data_ptr(), index.data_ptr(), weights.w2.tiles.data_ptr(),
-                weights.w2.params.data_ptr(), weights.w2.scales.data_ptr(), *self.wire, send_in_pack, *trace_args,
+                weights.w2.params.data_ptr(), down_scales.data_ptr(), *self.wire, send_in_pack, *trace_args,
             )
             del completion
             if gather_in_map:
                 send(tx, True)
             elif send_in_pack:
                 lib.liquid_combine_return(
-                    *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
+                    *context(), dot.data_ptr(), down_scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
                     groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), inverse.data_ptr(),
                     ends.data_ptr(), buf.topk_weights.data_ptr(), y.data_ptr(), ids.data_ptr(),
                     *self.wire, send_in_pack, *trace_args,
@@ -296,7 +316,7 @@ class UrmaPlan:
                 return
             else:
                 lib.liquid_return(
-                    *context(), dot.data_ptr(), weights.w2.scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
+                    *context(), dot.data_ptr(), down_scales.data_ptr(), sa.data_ptr(), row_experts.data_ptr(),
                     groups.data_ptr(), index.data_ptr(), tx[0].data_ptr(), tx[1].data_ptr(), *self.wire, send_in_pack, *trace_args,
                 )
         else:

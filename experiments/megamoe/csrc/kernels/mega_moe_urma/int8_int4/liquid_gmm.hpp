@@ -25,7 +25,8 @@ constexpr uint32_t outputBanks = single ? 3 : banks;
 // Give the producer one additional L1 tile to absorb short waits for
 // activation rows. The activation reader needs only one tile of lookahead.
 constexpr uint32_t stages = 5;
-constexpr uint32_t actBanks = 8 - stages;
+// 预取激活继续使用双缓冲。最后一个 64 KiB 区域留给按列打包的缩放系数。
+constexpr uint32_t actBanks = (fixUp || fixDown ? 7 : 8) - stages;
 constexpr uint32_t emptyFlag = stages;
 // Four row waves. Shrink a heavy peer's head to the first expert.
 constexpr int parts = 4;
@@ -382,6 +383,7 @@ struct Projection {
     uint32_t k;
     uint32_t stride;
     uint32_t task;
+    __gm__ float* channelParams = nullptr;
     bool shortPrime = false;
     bool smallRank = false;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -396,6 +398,7 @@ template <uint32_t banks, bool single>
 __aicore__ inline void OpenRing()
 {
 #ifdef __DAV_C310_CUBE__
+    if constexpr (fixUp || fixDown) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
     for (uint32_t slot = 0; slot < actBanks; ++slot)
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
     for (uint32_t slot = 0; slot < stages; ++slot) {
@@ -424,6 +427,7 @@ __aicore__ inline void CloseRing()
     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
     AscendC::SetMMColumnMajor();
     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
+    if constexpr (fixUp || fixDown) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
     for (uint32_t slot = 0; slot < actBanks; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
 #else
     for (uint32_t bank = 0; bank < inputBanks<banks, single>; ++bank) {
@@ -535,6 +539,20 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     const uint32_t k = projection.k;
     const uint32_t groups = k / tile;
 #ifdef __DAV_C310_CUBE__
+    auto* scaleBuffer = reinterpret_cast<__cbuf__ uint8_t*>(7 * tileBytes);
+    if (projection.channelParams) {
+        // 同一列的系数对该专家的所有行相同，和输入一起预取，读取结束后交给 FIX。
+        auto* channel = reinterpret_cast<__gm__ uint64_t*>(projection.channelParams) + e * projection.n + col * tile;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
+        asc_copy_gm2l1_align(scaleBuffer, reinterpret_cast<__gm__ uint8_t*>(channel), 1, tile * 8, 0, 0, false,
+                            asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 0, 0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_FIX>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_FIX>(0);
+        copy_cbuf_to_fbuf(reinterpret_cast<__fbuf__ uint64_t*>(0), reinterpret_cast<__cbuf__ uint64_t*>(scaleBuffer),
+                          1, tile * 8 / 64, 0, 0);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
+        set_fpc(0);
+    }
     auto* x = projection.input;
     LoadActivation(x + row * k, k, m, sequence);
 #else
@@ -619,6 +637,15 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
     // consumed the entire part, FC2 can overwrite exactly those rows.
     const uint32_t stride = projection.stride;
+    if (projection.channelParams) {
+        // 行起点与原 INT32 工作区一致，避免两层交错时覆盖其他行；每行只写一半字节。
+        auto* output = reinterpret_cast<__gm__ half*>(dot + row * stride) + col * tile;
+        asc_copy_l0c2gm(output, reinterpret_cast<__cc__ int32_t*>(0), tile, m, stride * 2,
+                        (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                        asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::VDEQF16,
+                        asc_relu_pre_mode::NONE, false, true, false, false);
+        return;
+    }
     asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0),
         tile, m, stride, (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         asc_unit_flag_mode::ENABLE_UPDATE, QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);

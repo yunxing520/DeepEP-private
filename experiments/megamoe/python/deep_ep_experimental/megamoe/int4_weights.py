@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 from typing import TYPE_CHECKING
 
@@ -76,6 +77,7 @@ class Int4Projection:
 
     # 恢复序列化权重，并在图捕获前将旧版 K32 布局一次性转换为当前布局。
     def __setstate__(self, state):
+        state.pop("fixpipe_scales", None)
         # Upgrade previously serialized K32 pairs once, before graph capture.
         tiles = state["tiles"]
         if state["spec"].group_k == 64 and tiles.ndim == 7:
@@ -83,6 +85,13 @@ class Int4Projection:
             packed = tiles.permute(0, 1, 4, 5, 2, 3, 6).reshape(experts, nb * 256, groups * 128)
             state["tiles"] = _pack_g64(packed)
         self.__dict__.update(state)
+
+    @cached_property
+    def fixpipe_scales(self):
+        # 预热时将每列系数转换为 Fixpipe 接收的 64 位格式，图回放直接使用。
+        import torch_npu
+
+        return torch_npu.npu_trans_quant_param(self.scales.flatten()).contiguous()
 
     # 返回本层投影持有的设备张量，便于统一管理存储和生命周期。
     def tensors(self):

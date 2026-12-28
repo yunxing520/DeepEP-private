@@ -74,7 +74,7 @@ struct Wire {
     __aicore__ inline int MetaOffset(int source, int receiver) const
     {
         const int stripe = source - (source > receiver);
-        return Inbox() + 16 * slots * width + stripe * (slots + 32) * sizeof(int32_t);
+        return Inbox() + 16 * slots * width + stripe * (fieldsPerRow * slots + 32) * sizeof(int32_t);
     }
 
     // 计算 16 张卡的专家总数，作为全局路由表的行跨度。
@@ -84,7 +84,7 @@ struct Wire {
     // Combine may still be reading the previous return while a faster peer
     // starts Dispatch with a different batch size. Keep the two ranges disjoint.
     // 用最大容量划定回传区起点，避免下一批改变 BS 后覆盖尚在归并的结果。
-    __aicore__ inline int Return() const { return Inbox() + 16 * capacitySlots * (width + 4); }
+    __aicore__ inline int Return() const { return Inbox() + 16 * capacitySlots * (width + 4 * fieldsPerRow); }
 };
 
 // 让各卡在复用对称窗口前交换就绪状态。
@@ -213,7 +213,7 @@ __aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends
     asc_sync_data_barrier(DSB_DDR);
     if (w.merged) {
         PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, prefixSignal, sequence,
-            w.MetaOffset(w.rank, peer), scales + (first + peer * 32) * 4, (32 + rows) * 4);
+            w.MetaOffset(w.rank, peer), scales + (fieldsPerRow * first + peer * 32) * 4, (32 + fieldsPerRow * rows) * 4);
     } else {
         const int begin = peer * w.local;
         const int start = begin ? (begin - 1) / 8 * 8 : 0;
@@ -650,7 +650,7 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
 __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
     __gm__ int32_t* inverse, __gm__ int32_t* ends,
     __ubuf__ int32_t* starts, __ubuf__ uint16_t* counts, __gm__ int32_t* scales, __ubuf__ const int32_t* rowScales,
-    int stripe, int slots)
+    __gm__ const int32_t* weights, int stripe, int slots)
 {
     const int tid = Simt::GetThreadIdx<0>();
     const int lane = tid % 32;
@@ -700,7 +700,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
         const int chunk = base / 32;
         const int left = Simt::WarpShflSync(before, chunk ? chunk - 1 : 0);
         const int origin = (chunk ? left : 0) + starts[base] - (block ? counts[maxExperts + base] : 0);
-        auto* header = scales + origin + 32 * peer;
+        auto* header = scales + fieldsPerRow * origin + 32 * peer;
         const int column = tid - base;
         if (column < 8) header[column] = column == 7 ? origin : 0;
         header[column + 8] = end;
@@ -725,7 +725,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(
         const int row = start + ordinal;
         inverse[first + i] = row;
         starts[mapOffset / sizeof(int32_t) + i] = key == 384 ? slots : row;
-        if (key < 384) scales[row + 32 * (key / 24 + 1)] = rowScales[(i / 8) * 8];
+        if (key < 384) {
+            // 行号和目标专家已经确定，随 INT8 行比例一起发送原始 FP32 路由权重。
+            const int field = fieldsPerRow * row + 32 * (key / 24 + 1);
+            scales[field] = rowScales[(i / 8) * 8];
+            if constexpr (earlyWeight) scales[field + 1] = weights[first + i];
+        }
     }
 }
 
@@ -974,7 +979,7 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
 template <typename Input>
 __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inverse,
     __gm__ int32_t* ends, __gm__ Input* x, __gm__ float* smooth, __gm__ int8_t* packed,
-    __gm__ float* packedScale, int experts, int slots, int width, __gm__ uint8_t* base, int rank LIQUID_TRACE_PARAM)
+    __gm__ float* packedScale, int experts, int slots, int width, __gm__ uint8_t* base, int rank, __gm__ int32_t* weights LIQUID_TRACE_PARAM)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
@@ -1085,7 +1090,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidRoutePack(__gm__ int32_t* ids,
             if (base) {
                 Simt::VF_CALL<ScanMergedStripe>(Simt::Dim3{384}, inverse, ends,
                     histogram, counts, reinterpret_cast<__gm__ int32_t*>(packedScale),
-                    reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset), stripe, slots);
+                    reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset), weights, stripe, slots);
             } else if (stripe == 32) {
                 Simt::VF_CALL<RouteLarge<int32_t, 32, true>>(Simt::Dim3{threads}, ids, inverse, ends,
                     histogram, experts, slots, counts);
@@ -1173,16 +1178,16 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
     bfloat16_t* x, float* smooth, int8_t* packed, float* packedScale, int experts, int slots, int width LIQUID_TRACE_HOST_PARAM)
 {
     LiquidRoutePack<bfloat16_t><<<blocks, nullptr, stream>>>(
-        ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width, nullptr, 0 LIQUID_TRACE_ARG);
+        ids, inverse, ends, x, smooth, packed, packedScale, experts, slots, width, nullptr, 0, nullptr LIQUID_TRACE_ARG);
 }
 
 // 将已有 INT8 激活及比例接入融合路由流程，允许在打包时向对端发布元数据。
 extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends,
     int8_t* x, float* scales, int8_t* packed, float* packedScale, int experts, int slots, int width,
-    uint8_t* base, int rank LIQUID_TRACE_HOST_PARAM)
+    uint8_t* base, int rank, int32_t* weights LIQUID_TRACE_HOST_PARAM)
 {
     LiquidRoutePack<int8_t><<<blocks, nullptr, stream>>>(
-        ids, inverse, ends, x, scales, packed, packedScale, experts, slots, width, base, rank LIQUID_TRACE_ARG);
+        ids, inverse, ends, x, scales, packed, packedScale, experts, slots, width, base, rank, weights LIQUID_TRACE_ARG);
 }
 
 // The layer shares one Smooth vector. Quantize once per token and fan out
@@ -1267,7 +1272,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     const int lane = Simt::GetThreadIdx<0>() % 32;
     const int experts = local * 16;
     const int base = rank * local;
-    const int stride = merged ? slots + 32 : experts;
+    const int stride = merged ? fieldsPerRow * slots + 32 : experts;
     for (int pair = writer * 8 + Simt::GetThreadIdx<0>() / 32;
          pair < local * 16; pair += writers * 8) {
         // Distribute the sixteen sources of a hot expert across blocks.
@@ -1378,8 +1383,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             }
 #endif
             if (merged) {
-                const int field = (src - (src > rank)) * stride + first - sendBase + i;
-                dstS[target] = src == rank ? localS[first + i + 32 * (rank + 1)] : wireS[field];
+                const int field = (src - (src > rank)) * stride + fieldsPerRow * (first - sendBase + i);
+                const int own = fieldsPerRow * (first + i) + 32 * (rank + 1);
+                dstS[target] = src == rank ? localS[own] : wireS[field];
+                // 从输入比例首址偏移两段，定位当前输出行配套的路由权重。
+                if constexpr (earlyWeight)
+                    dstS[2 * maxRoutes + target] = src == rank ? localS[own + 1] : wireS[field + 1];
             }
             index[target] = route;
             expertId[target] = e;
@@ -1844,7 +1853,7 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
     auto meta = codes[8 * src.length].ReinterpretCast<float>();
     GlobalTensor<float> weights;
     weights.SetGlobalBuffer(src.weights + token * 8);
-    DataCopy(meta[64], weights, 8);
+    if constexpr (!earlyWeight) DataCopy(meta[64], weights, 8);
     int active = 0;
     for (int s = first; s < last; ++s) {
         const int j = rows ? rows[s] : src.inverse[token * 8 + s];
@@ -1889,7 +1898,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
     for (int s = first; s < last; ++s) {
         if (masked && !(active & (1 << s))) continue;
         LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
+        if constexpr (!earlyWeight) LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
     }
     // Flip the sign bit in each zero-extended byte. The FP32 mantissa
     // then represents 2^23 + 128 + signed_code exactly.
@@ -1910,7 +1919,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
             Adds(value, reinterpret_cast<RegTensor<float>&>(decoded), -8388736.0f, mask);
             Mul(value, value, scales[s], mask);
             row_quant::RoundBF16(value, mask);
-            Mul(value, value, weights[s], mask);
+            if constexpr (!earlyWeight) Mul(value, value, weights[s], mask);
             Add(sum, sum, value, mask);
         }
         if constexpr (last == 8) {
@@ -2036,6 +2045,8 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     asc_store_dev(timer.record + 10, static_cast<int64_t>(prefixRows));
 #endif
     LIQUID_TRACE_MARK(2);
+    // 若规约暂时无事可做，先确认一次本卡已发完，退出前只处理尚未确认的队列。
+    bool drainPending = owner < 15;
     if (rowFrontier) {
         uint32_t pendingPeers[maxTokens] = {};
         int startAt[16], readyUntil[16];
@@ -2125,7 +2136,15 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                     else if (prefixEnabled && !waitingForPrefix && !(savedPrefixes & tokenBit))
                         readyPrefixes |= tokenBit;
                 }
-                if (!(ready | readyPrefixes)) continue;
+                if (!(ready | readyPrefixes)) {
+#ifdef DEEPEP_EP16_JOINT
+                    if (drainPending) {
+                        MegaMoeUrma::Quiet(sender.peer);
+                        drainPending = false;
+                    }
+#endif
+                    continue;
+                }
             }
             const bool complete = ready != 0;
             const uint32_t candidates = complete ? ready : readyPrefixes;
@@ -2191,7 +2210,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
         LIQUID_TRACE_MARK(7);
         if (owner < 15 && !(finalPeers & (1U << sender.peer))) WaitSource(base, sender.peer, returnSignal);
         LIQUID_TRACE_MARK(11);
-        if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
+        if (drainPending) MegaMoeUrma::Quiet(sender.peer);
         LIQUID_TRACE_MARK(8);
         return;
     }
@@ -2249,6 +2268,12 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
                 while (missing) {
                     const int peer = GetBitCount<1>((missing & -missing) - 1);
                     const uint64_t sequence = epochs.GetValue(peer * epochStride);
+#ifdef DEEPEP_EP16_JOINT
+                    if (drainPending && !SourceReady(base, peer, returnSignal)) {
+                        MegaMoeUrma::Quiet(sender.peer);
+                        drainPending = false;
+                    }
+#endif
                     MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
                     missing &= missing - 1;
                 }
@@ -2305,7 +2330,7 @@ extern "C" __schedmode__(1) __global__ __aicore__ void LiquidCombineReturn(
     asc_store_dev(timer.record + 16 + 3 * waits, static_cast<int64_t>(0));
 #endif
     LIQUID_TRACE_MARK(11);
-    if (owner < 15) MegaMoeUrma::Quiet(sender.peer);
+    if (drainPending) MegaMoeUrma::Quiet(sender.peer);
     LIQUID_TRACE_MARK(8);
 #endif
 }
@@ -2919,6 +2944,7 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                 Projection local{reinterpret_cast<__gm__ int8_t*>(localQ) + start * k, packed, params,
                                  static_cast<uint32_t>(n), static_cast<uint32_t>(k),
                                  static_cast<uint32_t>(k), static_cast<uint32_t>(column)};
+                if constexpr (fixUp) local.channelParams = channels;
                 uint32_t pos = 0;
 #ifdef DEEPEP_LIQUID_TRACE
                 auto* mark = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker)
@@ -3413,6 +3439,8 @@ __schedmode__(1) __global__ __aicore__ void LiquidGmmActivation(
                   static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
     Projection reduce{codes, down, downParams, static_cast<uint32_t>(k), static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k), static_cast<uint32_t>(worker)};
+    if constexpr (fixUp) up.channelParams = channels;
+    if constexpr (fixDown) reduce.channelParams = downChannels;
     uint32_t sequence = 0;
     if (stream) {
         StreamGmm<banks>(up, reduce, ends, dot, sequence LIQUID_TRACE_ARG);
