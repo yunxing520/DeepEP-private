@@ -25,7 +25,7 @@ from moe_comm_bench.paths import DEFAULT_CACHE_FLUSH_LIB
 from moe_comm_bench.runner import build_runner, profile_runner
 
 import deep_ep_experimental.megamoe as current
-from ep16_reference import G64_PATH, TARGETS, TOPK, WORLD, g64_reference, load_g64, reference, routes
+from ep16_reference import G64_PATH, TARGETS, TOPK, WORLD, check_fixpipe_quality, g64_reference, load_g64, reference, routes
 from liquid_ep16 import SHAPES, projection
 
 CALLS = 23
@@ -113,6 +113,10 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         api.int8_int4_mega_moe(y, weights, buf, x=activation, timer=timer)
         return y
 
+    fixpipe = getattr(buf._plan, 'fixpipe', None) if activation is None else None
+    use_fixpipe = fixpipe in ('1', 'joint')
+    # 显式要求逐位比对 G64 时保留严格模式。默认以 BF16 回传为精度基准。
+    compare_quality = use_fixpipe and GOLDEN_MODE in ('both', 'legacy')
     records = []
     for load in loads:
         ids, profile = route_fn(bs, local, load)
@@ -122,7 +126,15 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
         exact_short = (case == 'case3' and bs in packet_bs and buf._runtime.kernels.fused and
                        hasattr(buf._runtime.kernels.lib, 'liquid_short_input_quant'))
         use_npu = GOLDEN_MODE == 'npu' or (exact_short and GOLDEN_MODE != 'legacy')
-        if use_npu:
+        if compare_quality:
+            expected = None
+            if GOLDEN_MODE == 'both':
+                g64 = g64_reference(load_g64(), *inputs, bf16=True)
+            else:
+                g64 = None
+                expected = reference(*inputs)
+            direct = forward().cpu()
+        elif use_npu:
             from npu_g64_reference import reference_npu
             q, sf = (codes, scales) if INPUT_MODE == 'int8' else (None, None)
             golden_y, _ = reference_npu(device_x, ids[rank], probs, *smooth, local_experts=local, codes=q, scales=sf)
@@ -154,6 +166,10 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
                          g64_mismatches=int((actual.view(torch.int16) != g64.view(torch.int16)).sum()),
                          g64_max_abs=float((actual.float() - g64.float()).abs().max()),
                          golden_sha256=load_g64().sha256)
+        if compare_quality:
+            check['cosine'], check['snr_db'] = check_fixpipe_quality(actual, target)
+            # 容许 Fixpipe 的 FP16 舍入，同时要求普通前向与图回放逐位一致。
+            mismatches = int((actual.view(torch.int16) != direct.view(torch.int16)).sum())
         if trace_output or paired:
             errors = [None] * WORLD
             dist.all_gather_object(errors, mismatches)
@@ -165,6 +181,10 @@ def measure(api, buf, weights, case, bs, cpu_weights, smooth, align, l2, icache,
             timer.cpu().numpy().tofile(directory / f'rank{rank:02d}.bin')
             if not paired:
                 continue
+        if use_fixpipe:
+            binary = buf._plan.fixpipe_kernels[timer is not None].lib._name
+            check['binary_sha256'] = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+            check['fixpipe'] = fixpipe
         records.append(dict(case=case, bs=bs, load=load, input_mode=INPUT_MODE, group_k=weights.w1.spec.group_k, route=profile,
                             mismatches=mismatches, golden_mode=GOLDEN_MODE, **check,
                             clock=windows, prefetch=prefetch.metadata(), backend=buf.last_launched_backend))
@@ -192,7 +212,7 @@ def collect_results(folder, records, output, library_hash, l2, icache):
             percentiles = statistics.quantiles(samples, n=100, method='inclusive')
             record.update(per_rank_us=per_rank, samples=samples, mismatches=errors,
                           p50=statistics.median(samples), p90=percentiles[89], p95=percentiles[94],
-                          p99=percentiles[98], l2=l2.metadata(), icache=icache.metadata(), binary_sha256=library_hash)
+                          p99=percentiles[98], l2=l2.metadata(), icache=icache.metadata(), binary_sha256=record.get('binary_sha256', library_hash))
             with (output / 'results.jsonl').open('a') as stream:
                 print(json.dumps(record), file=stream)
             print('RESULT', *key, record['p50'], record['p95'], flush=True)
@@ -235,7 +255,11 @@ def trace_check(api, buf, weights, case, references, smooth, align, l2, icache, 
         metrics[arm] = dict(p50=statistics.median(values),
                             p95=statistics.quantiles(values, n=100, method='inclusive')[94],
                             count=len(values))
-    for arm, kernels in [('A', buf._runtime.kernels), ('B', buf._runtime.trace_kernels)]:
+    if INPUT_MODE == 'int8' and getattr(buf._plan, 'fixpipe', None) in ('1', 'joint'):
+        libraries = (buf._plan.fixpipe_kernels[False], buf._plan.fixpipe_kernels[True])
+    else:
+        libraries = (buf._runtime.kernels, buf._runtime.trace_kernels)
+    for arm, kernels in zip('AB', libraries):
         metrics[arm]['sha256'] = hashlib.sha256(Path(kernels.lib._name).read_bytes()).hexdigest()
     errors = {key: 100 * (metrics['B'][key] / metrics['A'][key] - 1) for key in ('p50', 'p95')}
     result = dict(case=case, bs=TRACE_BS, load='balanced', input_mode=INPUT_MODE,
@@ -372,13 +396,13 @@ def publish(output, builds, trace, batches, loads, *, board=False):
         f"范式 SHA-256 `{os.getenv('MEGA_PROTOCOL_SHA')}`，moe-comm-bench `{os.getenv('MEGA_BENCH_REV')}`。", '',
         f'PyTorch `{torch.__version__}`，torch_npu `{torch_npu.__version__}`。', '',
     ]
-    detail = ['## 逐场景明细', '', '| 版本 | 用例 | BS | 路由 | P50 | P90 | P95 | P99 | 校验错误数 | G64 差异元素 | G64 最大绝对差 |',
-              '|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|']
+    detail = ['## 逐场景明细', '', '| 版本 | 用例 | BS | 路由 | P50 | P90 | P95 | P99 | 校验错误数 | G64 差异元素 | G64 最大绝对差 | Fixpipe | 余弦 | SNR (dB) |',
+              '|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|']
     routes_seen = {}
     files = []
     summary = [['version', 'case', 'bs', 'load', 'p50_us', 'p90_us', 'p95_us', 'p99_us',
                 'peak_mean', 'hot_share', 'top_fifth_share', 'mismatches', 'route_sha256', 'binary_sha256', 'group_k',
-                'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256', 'input_mode']]
+                'golden_mode', 'g64_mismatches', 'g64_max_abs', 'golden_sha256', 'input_mode', 'fixpipe', 'cosine', 'snr_db']]
     extra_fields = ()
     if board:
         from case3_board import BOUNDS
@@ -406,12 +430,14 @@ def publish(output, builds, trace, batches, loads, *, board=False):
                 raise ValueError(f'Missing per-rank G64 comparisons for {key}')
             differences = sum(g64_errors) if g64_errors is not None else ''
             maximum = row.get('g64_max_abs', '')
-            detail.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {values} | {sum(row["mismatches"])} | {differences} | {maximum} |')
+            quality = [row.get(k, '') for k in ('fixpipe', 'cosine', 'snr_db')]
+            quality_text = ' | '.join(map(str, quality))
+            detail.append(f'| {name} | {key[0]} | {key[1]} | {key[2]} | {values} | {sum(row["mismatches"])} | {differences} | {maximum} | {quality_text} |')
             route = row['route']
             summary.append([name, *key, *(f'{row[k]:.6f}' for k in ('p50', 'p90', 'p95', 'p99')),
                             route['peak_mean'], route['hot_share'], route['top_fifth_share'],
                             sum(row['mismatches']), route['route_sha256'], row['binary_sha256'], row['group_k'],
-                            mode, differences, maximum, row.get('golden_sha256', ''), row['input_mode']])
+                            mode, differences, maximum, row.get('golden_sha256', ''), row['input_mode'], *quality])
             if board:
                 summary[-1].extend([*(route[k] for k in extra_fields),
                                     ','.join(route['outside']) if row['load'] == 'p99' else '',
@@ -420,10 +446,13 @@ def publish(output, builds, trace, batches, loads, *, board=False):
     if len(contracts) != 1:
         raise ValueError('Mixed Golden contracts in the same report')
     (mode, golden_hash), = contracts
+    if mode in ('both', 'legacy'):
+        target = 'G64 BF16 回传' if mode == 'both' else 'legacy'
+        lines.extend(['', f'Fixpipe 按 {target} 参考检查全局余弦相似度 > 0.999、信噪比 > 35 dB。'
+                      '该路径的校验错误数统计普通前向与图回放的逐位差异。'
+                      '其他路径保留逐位校验，both 模式短包对照 NPU G64，常规路径对照 legacy。'])
     if mode != 'legacy':
-        rule = '按 G64 逐元素验收' if mode in ('g64', 'npu') else 'case3 已修正短批按 NPU G64 逐位验收；旧路径按 legacy 验收并另列 G64 差异'
-        lines.extend(['', f'{rule}。G64 按卡做 FP32 加权、INT8 量化和升序 FP32 归并。'
-                      f'小算子脚本 SHA-256 `{golden_hash}`。'])
+        lines.extend(['', f'G64 小算子脚本 SHA-256 `{golden_hash}`。'])
     table = output / 'summary.csv'
     with table.open('w', newline='') as stream:
         csv.writer(stream).writerows(summary)

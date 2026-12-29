@@ -16,9 +16,9 @@ from deep_ep_experimental.megamoe import (
     int8_int4_mega_moe,
     prepare_int8_int4_weights,
 )
-from deep_ep_experimental.megamoe.int4_runtime import Exchange, Routes, SHAPES
+from deep_ep_experimental.megamoe.int4_runtime import SHAPES
 
-from ep16_reference import cpu_projection, digest, g64_projection, quant, reference
+from ep16_reference import check_fixpipe_quality, cpu_projection, digest, g64_projection, quant, reference
 
 
 def projection(n, k, local, rank, seed, *, group_k=64, golden=None):
@@ -33,18 +33,6 @@ def projection(n, k, local, rank, seed, *, group_k=64, golden=None):
         raw.append(value.npu().repeat(local, n // 8, 1))
     channel = scales.chunk(16)[rank].npu().repeat(1, n // 8)
     return (raw[0], channel, raw[1], raw[2]), cpu_weights
-
-
-def check_tags(ids, rank, local, group):
-    routes = Routes.build(ids, 16, local)
-    exchange = Exchange.build(routes.counts, group, torch.device(f"npu:{rank}"))
-    tags = routes.slots + rank * ids.numel()
-    data = ((tags[:, None] >> torch.arange(0, 24, 8)) & 255).to(torch.int8).npu()
-    scale = (tags.float() + 1).npu()
-    for payload in (data, scale):
-        rx = exchange.transfer(payload, group)
-        returned = exchange.transfer(rx, group, returning=True)
-        assert torch.equal(returned.cpu(), payload.cpu())
 
 
 def balanced_routes(bs, rank, local):
@@ -113,7 +101,6 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0):
             x = torch.randn((bs, h), generator=rng).bfloat16()
             probs = torch.randn((bs, 8), generator=rng) / 8
             ids = balanced_routes(bs, rank, local)
-            check_tags(ids, rank, local, group)
             buf.topk_idx[:bs].copy_(ids)
             buf.topk_weights[:bs].copy_(probs)
             y = torch.empty_like(x, device=buf.x.device)
@@ -149,31 +136,30 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0):
                 print(json.dumps(reports), flush=True)
             assert all(r["mismatches"] == 0 for r in reports), "EP16 golden mismatch"
 
-            if schedule in ("urma", "static"):
-                graph = torch.npu.NPUGraph()
-                with torch.npu.graph(graph):
-                    int8_int4_mega_moe(y, weights, buf, x=device_x, cumulative_local_expert_recv_stats=stats)
-                torch.npu.synchronize()
-                for shift in (1, 5, 0):
-                    replay_ids = ids.roll(shift, 1)
-                    # Change the active experts as well as the order of the slots.
-                    replay_ids = replay_ids // local * local + (replay_ids + shift) % local
-                    buf.topk_idx[:bs].copy_(replay_ids)
-                    buf.topk_weights[:bs].copy_(probs.roll(shift, 1))
-                    y.fill_(float("nan"))
-                    stats.zero_()
-                    graph.replay()
-                    target = expected_for(replay_ids, probs.roll(shift, 1))
-                    assert torch.equal(y.cpu(), target)
-                    assert torch.equal(stats.cpu().long(), counts.roll(shift))
-                stats.add_(1)
-                del graph
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                int8_int4_mega_moe(y, weights, buf, x=device_x, cumulative_local_expert_recv_stats=stats)
+            torch.npu.synchronize()
+            for shift in (1, 5, 0):
+                replay_ids = ids.roll(shift, 1)
+                # Change the active experts as well as the order of the slots.
+                replay_ids = replay_ids // local * local + (replay_ids + shift) % local
+                buf.topk_idx[:bs].copy_(replay_ids)
+                buf.topk_weights[:bs].copy_(probs.roll(shift, 1))
+                y.fill_(float("nan"))
+                stats.zero_()
+                graph.replay()
+                target = expected_for(replay_ids, probs.roll(shift, 1))
+                assert torch.equal(y.cpu(), target)
+                assert torch.equal(stats.cpu().long(), counts.roll(shift))
+            stats.add_(1)
+            del graph
+            if rank == 0:
+                print(f"ACLGraph {name} BS={bs} PASS", flush=True)
+            if iters:
+                timing = time_forward(buf, weights, device_x, y, expected, group, iters)
                 if rank == 0:
-                    print(f"ACLGraph {name} BS={bs} PASS", flush=True)
-                if iters:
-                    timing = time_forward(buf, weights, device_x, y, expected, group, iters)
-                    if rank == 0:
-                        print(json.dumps(dict(case=name, bs=bs, **timing)), flush=True)
+                    print(json.dumps(dict(case=name, bs=bs, **timing)), flush=True)
 
             # Reuse the capacity and check masks, caller-quantized input and cumulative stats.
             ids[:2] = -1
@@ -188,7 +174,11 @@ def run_case(name, rank, group, schedule, batches, capacity, iters=0):
                 expected = expected_for(ids, probs, buf.x[:bs], buf.x_sf[:bs])
             else:
                 expected[:2] = 0
-            assert torch.equal(y.cpu(), expected)
+            if buf._plan.fixpipe != "0":
+                check_fixpipe_quality(y.cpu(), expected)
+                assert not y[:2].count_nonzero().item()
+            else:
+                assert torch.equal(y.cpu(), expected)
             assert (stats.cpu() - 1).sum() == 2 * bs * 8 - min(bs, 2) * 8
     finally:
         buf.destroy()
@@ -203,9 +193,9 @@ if __name__ == "__main__":
     selection.add_argument("--bs", type=int, nargs="+")
     selection.add_argument("--full", action="store_true", help="Check every supported BS in capacity")
     args = parser.parse_args()
-    schedule = os.environ.get("LIQUID_SCHEDULE", "grouped")
-    if args.iters and (args.iters < 4 or schedule not in ("urma", "static")):
-        parser.error("--iters requires at least four iterations with LIQUID_SCHEDULE=urma or static")
+    schedule = os.environ.get("LIQUID_SCHEDULE", "static")
+    if args.iters and args.iters < 4:
+        parser.error("--iters requires at least four iterations")
     batches = [*range(1, 11), *range(448, 513)] if args.full else [1, 3, 10, 448, 449, 480, 511, 512, 1]
     batches = args.bs or [bs for bs in batches if bs <= args.capacity]
     rank = int(os.environ["LOCAL_RANK"])

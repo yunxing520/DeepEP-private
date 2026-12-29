@@ -161,13 +161,19 @@ class SymmBuffer:
             if not integer_mode and (quant_spec is not None or schedule is not None):
                 raise ValueError("quant_spec and schedule require int8xint4")
             if integer_mode:
+                import os
+
+                from .int4_native import FIXPIPE_MODES
                 from .int4_runtime import check_config
 
-                schedule = "eager" if schedule is None else schedule
+                schedule = "static" if schedule is None else schedule
                 check_config(
                     group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, quant_spec, schedule
                 )
-                session_backend = "urma" if schedule in ("urma", "static") else f"hccl_{schedule}"
+                self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "joint")
+                if self.ep16_fixpipe not in FIXPIPE_MODES:
+                    raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
+                session_backend = "urma"
                 mte_capable = False
             elif bf16:
                 if hidden % 256 or intermediate_hidden % 256:
@@ -274,10 +280,7 @@ class SymmBuffer:
             urma_clos,
         )
         if integer_mode and error is None:
-            import os
-
             # 路由权重随行发送时，所有卡需在分配对称区之前选定相同的报文格式。
-            self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "0") if schedule == "static" else "0"
             config += (schedule, tuple(vars(spec) for spec in quant_spec), self.ep16_fixpipe)
         collective_check(group, "configuration", error, config)
         ext = None if integer_mode else _extension()
@@ -398,24 +401,20 @@ class SymmBuffer:
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
         if integer_mode:
-            from .int4_runtime import EagerRuntime
+            from .int4_urma import UrmaKernels, symmetric_bytes
 
             error = None
             try:
-                if session_backend == "urma":
-                    from .int4_urma import UrmaKernels, symmetric_bytes
-
-                    kernels = UrmaKernels(fused=schedule == "static", group_k=quant_spec[0].group_k)
-                    capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts, self.ep16_fixpipe == "joint")
-                else:
-                    runtime = EagerRuntime(npu_api().current_stream(self._device), schedule, quant_spec[0].group_k)
+                kernels = UrmaKernels(group_k=quant_spec[0].group_k)
+                capacity = symmetric_bytes(num_max_tokens_per_rank, hidden, num_experts, self.ep16_fixpipe == "joint")
             except Exception as failure:
                 error = str(failure)
             collective_check(group, "integer kernel preparation", error)
-            if session_backend == "urma":
-                runtime = _MegaRuntime(group, capacity, timeout, backend="urma", debug_collectives=debug_collectives)
-                runtime.kernels = kernels
-                runtime.trace_kernels = None
+            runtime = _MegaRuntime(group, capacity, timeout, backend="urma", debug_collectives=debug_collectives)
+            runtime.kernels = kernels
+            runtime.trace_kernels = None
+            # 同一缓冲区内所有批量共享常规版和打点版设备库。
+            runtime.fixpipe_kernels = {}
             self._runtime = runtime
             return
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
@@ -612,27 +611,25 @@ class SymmBuffer:
                 if self.mma_type == "int8xint4":
                     from .int4_runtime import check_batch
 
-                    check_batch(bs, self.num_max_tokens_per_rank, schedule=self.schedule)
+                    check_batch(bs, self.num_max_tokens_per_rank)
                 else:
                     integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
             collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
             if self.mma_type == "int8xint4":
-                if self._session_backend == "urma":
-                    from .int4_urma import UrmaPlan
+                from .int4_urma import UrmaPlan
 
-                    key = (bs, self.quant_spec, self.schedule)
-                    plan = self._plans_by_key.get(key)
-                    try:
-                        if plan is None:
-                            plan = UrmaPlan(self, bs)
-                    except Exception as failure:
-                        error = str(failure)
-                    # All peers must agree before using compact headers and GETs.
-                    collective_check(self.group, "integer URMA plan", error, None if error else plan.hybrid)
-                    self._plans_by_key[key] = self._plan = plan
-                    self._plan_key = key
+                plan = self._plans_by_key.get(bs)
+                try:
+                    if plan is None:
+                        plan = UrmaPlan(self, bs)
+                except Exception as failure:
+                    error = str(failure)
+                # 所有卡在首轮分发前必须采用相同的收发格式。
+                collective_check(self.group, "integer URMA plan", error, None if error else plan.hybrid)
+                self._plans_by_key[bs] = self._plan = plan
+                self._plan_key = bs
                 self._plan_bs = bs
                 return self
             try:
@@ -721,7 +718,7 @@ class SymmBuffer:
     @property
     def timer_enabled(self) -> bool:
         if self.mma_type == "int8xint4":
-            return self.schedule == "static"
+            return True
         return self.mma_type == "fp8xfp4" and bool(_extension().timer_enabled)
 
     # 按当前后端的打点协议分配并清零诊断张量。
@@ -733,10 +730,8 @@ class SymmBuffer:
         if self.mma_type == "int8xint4":
             from .int4_runtime import TRACE_SHAPE, check_batch
 
-            if not self.timer_enabled:
-                raise RuntimeError("INT8xINT4 tracing requires schedule='static'")
             if bs is not None:
-                check_batch(bs, self.num_max_tokens_per_rank, schedule=self.schedule)
+                check_batch(bs, self.num_max_tokens_per_rank)
             return torch.zeros(TRACE_SHAPE, dtype=torch.int64, device=self._device)
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
@@ -827,7 +822,7 @@ class SymmBuffer:
     # 释放已准备的执行计划和跨卡资源。
     def destroy(self):
         with self._lock:
-            if self.mma_type == "int8xint4" and self._session_backend == "urma" and not self._runtime.closed:
+            if self.mma_type == "int8xint4" and not self._runtime.closed:
                 npu_api().synchronize(self._device)
             seen = set()
             plans = []

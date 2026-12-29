@@ -75,6 +75,10 @@ class Int4Projection:
     smooth: Tensor | None = None
     smooth_hash: str = ""
 
+    def __getstate__(self):
+        # 只保存模型权重。与设备相关的列系数在加载后的首次预热时生成。
+        return {key: value for key, value in vars(self).items() if key != "fixpipe_scales"}
+
     # 恢复序列化权重，并在图捕获前将旧版 K32 布局一次性转换为当前布局。
     def __setstate__(self, state):
         state.pop("fixpipe_scales", None)

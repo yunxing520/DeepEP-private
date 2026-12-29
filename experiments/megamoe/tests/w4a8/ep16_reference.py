@@ -3,6 +3,7 @@
 from functools import cache
 import hashlib
 import importlib.util
+import math
 import os
 from pathlib import Path
 import sys
@@ -157,7 +158,7 @@ def g64_expert_outputs(golden, x, ids, m1, m2, w1, w2):
     return (((qa.int() @ second.T).float() * scale2[expert]) * sa).bfloat16()
 
 
-def g64_fold(golden, ids, probs, outputs, local):
+def g64_fold(golden, ids, probs, outputs, local, *, bf16=False):
     """Fold one source rank in the Golden's expert order, then in ascending peer order."""
     rows, topk = ids.shape
     values = outputs.view(rows, topk, -1).float() * probs.unsqueeze(-1)
@@ -169,16 +170,37 @@ def g64_fold(golden, ids, probs, outputs, local):
         valid = (expert >= 0) & (expert < WORLD * local)
         source = tokens[valid]
         partial[source, expert[valid] // local] += values[source, slots[valid, slot]]
-    codes, scales = golden.quantize_per_token_int8(partial, mode='combine')
-    peers = golden.dequantize_per_token_int8(codes, scales)
+    if bf16:
+        # Golden 的 BF16 基准在各卡完成 FP32 加权后舍入一次，再按卡号累加。
+        peers = partial.bfloat16().float()
+    else:
+        codes, scales = golden.quantize_per_token_int8(partial, mode='combine')
+        peers = golden.dequantize_per_token_int8(codes, scales)
     folded = torch.zeros_like(peers[:, 0])
     for peer in range(WORLD):
         folded += peers[:, peer]
     return folded.bfloat16()
 
 
-def g64_reference(golden, x, ids, probs, m1, m2, w1, w2):
+def g64_reference(golden, x, ids, probs, m1, m2, w1, w2, *, bf16=False):
     outputs = g64_expert_outputs(golden, x, ids, m1, m2, w1, w2)
     local = w1[1].size(0) // WORLD
-    folded = g64_fold(golden, ids, probs, outputs, local)
+    folded = g64_fold(golden, ids, probs, outputs, local, bf16=bf16)
     return folded.repeat(1, x.size(1) // folded.size(1))
+
+
+def check_fixpipe_quality(actual, expected):
+    """按 Golden 门槛检查全局余弦相似度和信噪比，所有卡一起判定。"""
+    import torch.distributed as dist
+
+    a = actual.double().flatten()
+    b = expected.double().flatten()
+    local = (a.dot(b).item(), a.dot(a).item(), b.dot(b).item(), (a - b).square().sum().item())
+    peers = [None] * WORLD
+    dist.all_gather_object(peers, local)
+    dot, aa, bb, error = map(sum, zip(*peers))
+    cosine = dot / math.sqrt(aa * bb) if aa and bb else 0.0
+    snr = 10.0 * math.log10(bb / max(error, 1e-24)) if bb else -100.0
+    if not (cosine > 0.999 and snr > 35):
+        raise AssertionError(f'Fixpipe precision failed, cosine={cosine}, SNR={snr} dB')
+    return cosine, snr
